@@ -2,7 +2,7 @@
 
 > Format: chryypt-docs-v1 · Blueprint: Rust Service / App · Stack: Rust + GPUI
 
-I Need a faster and lightweight version of Wavelink.exe elgato on rust to have the same core features and features but faster and better. use REA /rea to get all of it.
+I Need a faster and lightweight version of Wavelink.exe elgato on rust to have the same core features and features but faster and better.
 
 ## Workspace Context & Standing Authorization
 
@@ -49,6 +49,5 @@ AudLink ships as a single native Rust binary combining:
 
 - Project Overview & Setup: [README.md](./README.md)
 - Delivery Roadmap: [ROADMAP.md](./ROADMAP.md)
-- Live Session Handoff: [HANDOFF.md](./HANDOFF.md)
 - Architecture & Boundaries: [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md)
-- REA Wave Link Findings: [docs/REA_WAVELINK_FINDINGS.md](./docs/REA_WAVELINK_FINDINGS.md)
+Local-only agent notes (session handoffs, internal research notes) are git-ignored: never commit them to GitHub.

@@ -1,6 +1,6 @@
 ; AudLinkVAD.inf -- AudLink Virtual Audio Driver (root-enumerated, x64)
 ; Fresh AudLink-owned identifiers only. No third-party vendor identifiers are
-; used anywhere in this package (see docs/REA_WAVELINK_FINDINGS.md 10.2).
+; used anywhere in this package.
 [Version]
 Signature="$WINDOWS NT$"
 Class=AudLinkVAD

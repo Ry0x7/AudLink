@@ -34,8 +34,7 @@ Install this driver only when you want AudLink endpoints to appear as
 | AudLink Aux Mix | Capture | secondary virtual output |
 
 Hardware ID `ROOT\AUDLINK_VAD`. All GUIDs in `AudLinkVAD.inf` /
-`endpoints.h` / `driver.cpp` are fresh AudLink-owned values; see
-`docs/REA_WAVELINK_FINDINGS.md` §10.2 — nothing here collides with any
+`endpoints.h` / `driver.cpp` are fresh AudLink-owned values — nothing here collides with any
 other vendor's hardware IDs, setup-class GUIDs, device-interface GUIDs, or
 MediaCategories GUIDs.
 

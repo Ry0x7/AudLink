@@ -31,3 +31,8 @@ graphify-out/
 .graphify_*
 .chryypt/
 .t3/
+
+# Local agent notes (kept off GitHub)
+HANDOFF.md
+docs/REA_WAVELINK_FINDINGS.md
+docs/REA_*_FINDINGS.md

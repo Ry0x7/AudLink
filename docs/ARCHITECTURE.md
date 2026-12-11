@@ -19,8 +19,7 @@ AudLink is a 100% standalone, native Windows desktop audio mixer and multi-bus r
 AudLink/
 ├── Cargo.toml                    # Rust + GPUI 0.3, Axum 0.8, wasapi 0.28, windows 0.62, nnnoiseless, tray-icon, libloading
 ├── docs/
-│   ├── ARCHITECTURE.md           # Canonical architecture, contracts, and invariants (this file)
-│   └── REA_WAVELINK_FINDINGS.md  # Read-only REA analysis of installed Elgato WaveLinkDriver stack
+│   └── ARCHITECTURE.md           # Canonical architecture, contracts, and invariants (this file)
 ├── drivers/audlink-vad/          # Optional root-enumerated WDK WaveRT 9-endpoint virtual audio driver (ROOT\AUDLINK_VAD)
 ├── installer/                    # Per-user PowerShell install/uninstall, portable zip bundler, Inno Setup script
 ├── src/
@@ -58,7 +57,7 @@ AudLink/
 │   │   ├── app_discovery.rs      # Live Windows process + active WASAPI audio session enumeration
 │   │   ├── app_routing.rs        # WinRT AudioPolicyConfig per-app virtual sink auto-isolation (MTA helper)
 │   │   ├── process_loopback.rs   # Windows PROCESS_LOOPBACK_MODE_INCLUDE/EXCLUDE_TARGET_PROCESS_TREE capture
-│   │   ├── elgato.rs             # REA-aligned Elgato Wave Link / Wave hardware endpoint classification
+│   │   ├── elgato.rs             # Elgato Wave Link / Wave hardware endpoint classification
 │   │   ├── mixer_engine.rs       # Zero-alloc 5-bus + 8-Custom-Mix AudioMixerEngine (solo, audition, dual-out, FFT, limiters)
 │   │   ├── extras.rs             # Shared backend extras (PluginRack + Soundboard engine attachment)
 │   │   ├── soundboard.rs         # 6 built-in synths + WAV file soundboard & recording playback/management
@@ -103,7 +102,7 @@ AudLink/
 │       └── spectrum_view.rs      # Event-driven 32-band logarithmic FFT spectrum visualizer (Master Dock & EQ backdrop)
 └── tests/
     ├── api_integration.rs        # End-to-end Axum HTTP, JSON persistence, apps/mixes & live WebSocket tests
-    ├── adversarial_invariants.rs # DSP extreme abuse/determinism, REA parity, multi-thread & storage resilience tests
+    ├── adversarial_invariants.rs # DSP extreme abuse/determinism, endpoint parity, multi-thread & storage resilience tests
     ├── banana_backend.rs         # Multi-bus A1-A3/B1-B2, Voice Preset & end-to-end WAV Tape Recorder tests
     ├── plugins_and_dsp_live.rs   # RNNoise, 8-band EQ, De-Esser, real VST3/VST2 scan+process, Soundboard, icons, tray, settings, startup
     └── wasapi_live_capture.rs    # Live Windows app discovery, process-loopback, multi-output & hot-rebind smoke test
@@ -166,7 +165,7 @@ Bound locally by default (`127.0.0.1:1824`, configurable via `AUDLINK_BIND_ADDR`
 ## Packaging & Optional Kernel Driver
 
 - **Per-User Windows Installer (`installer/`)**: `install-audlink.ps1` / `uninstall-audlink.ps1` (no admin required, safe `LOCALAPPDATA`/`APPDATA`/`Desktop` fallbacks, Start Menu + optional Desktop shortcut, Apps & Features registration, optional `--minimized` startup entry), `build-installer.ps1` producing `installer/dist/AudLink-0.1.0-win64-portable.zip`, and `AudLinkSetup.iss` for Inno Setup 6.
-- **Optional Virtual Audio Driver (`drivers/audlink-vad/`)**: Root-enumerated WDK WaveRT miniport skeleton (`ROOT\AUDLINK_VAD`, 9 AudLink-owned endpoints with clean GUIDs per `docs/REA_WAVELINK_FINDINGS.md`). Not required for standalone per-app loopback; intended only if exposing AudLink mixes as system-wide Windows Sound endpoints (requires WDK build + test-signing or WHQL attestation signing).
+- **Optional Virtual Audio Driver (`drivers/audlink-vad/`)**: Root-enumerated WDK WaveRT miniport skeleton (`ROOT\AUDLINK_VAD`, 9 AudLink-owned endpoints with fresh AudLink-owned GUIDs). Not required for standalone per-app loopback; intended only if exposing AudLink mixes as system-wide Windows Sound endpoints (requires WDK build + test-signing or WHQL attestation signing).
 
 ## Verification Strategy
 

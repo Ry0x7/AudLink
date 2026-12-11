@@ -5,7 +5,7 @@
 ## Phase 1 - Foundation & Skeleton
 
 - [x] Initialize Rust Service / App workspace and install dependencies (`Rust + GPUI 0.3` + `gpui_platform` + `Tokio/Axum 0.8` + `wasapi 0.28`)
-- [x] Complete read-only REA analysis of installed Elgato `WaveLinkDriver` stack ([docs/REA_WAVELINK_FINDINGS.md](./docs/REA_WAVELINK_FINDINGS.md))
+- [x] Map Elgato Virtual Audio endpoints for compatible device classification
 - [x] Establish layered module structure (`domain`, `dsp`, `audio`, `storage`, `api`, `ui`, `config`, `error`) documented in [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md)
 - [x] Verify baseline formatting (`cargo fmt --check`), linting (`cargo clippy --all-targets -j 2 -- -D warnings`), build (`cargo build -j 2`), and tests (`cargo test -j 2`)
 
@@ -13,11 +13,11 @@
 
 - [x] Implement pure `MixerService` domain coordinator, dual-bus Monitor/Stream routing, offset-preserving linked faders, Monitor-only Solo, and edge validation
 - [x] Implement zero-allocation real-time per-channel DSP chain and lock-free stereo metering
-- [x] Implement Windows shared-mode `WasapiAudioBackend`, REA-aligned Elgato endpoint classification (`src/audio/elgato.rs`), and deterministic `MockAudioBackend`
+- [x] Implement Windows shared-mode `WasapiAudioBackend`, Elgato Virtual Audio endpoint classification (`src/audio/elgato.rs`), and deterministic `MockAudioBackend`
 - [x] Implement `InMemoryProfileRepository` and atomic `JsonFileProfileRepository` with path-traversal and corruption safeguards
 - [x] Implement embedded Axum 0.8 HTTP REST + WebSocket control API (`build_router`, `serve_listener`, `serve_http`) with graceful shutdown
 - [x] Implement native GPUI 0.3 studio console (`gpui_platform = "0.3.0"`) with frameless window controls, event-driven updates (zero idle polling), and keyboard shortcuts
-- [x] Add automated unit, HTTP/WebSocket integration (`tests/api_integration.rs`), and adversarial boundary/REA parity/concurrency (`tests/adversarial_invariants.rs`) suites
+- [x] Add automated unit, HTTP/WebSocket integration (`tests/api_integration.rs`), and adversarial boundary/endpoint parity/concurrency (`tests/adversarial_invariants.rs`) suites
 
 ## Wave 4 - Apple-Pro Studio UX & Voicemeeter Banana Pack
 
@@ -42,5 +42,5 @@
 ## Post-Wave 6 Follow-Ups (Optional)
 
 - [ ] **WHQL-Signed `AudLinkVAD` Driver Completion**: Finish full 9-endpoint KS topology/filter publication & user-mode mixer bridge in `drivers/audlink-vad/` against the WDK SysVAD reference and submit for Microsoft Hardware Dev Center attestation signing
-- [ ] **Inno Setup `.exe` Release Packaging**: Compile `installer/AudLinkSetup.iss` with Inno Setup 6 (`ISCC.exe`) on a build host to ship `AudLink-Setup-0.1.0-x64.exe` alongside the portable zip
+- [x] **Inno Setup `.exe` Release Packaging**: Compiled `installer/AudLinkSetup.iss` with Inno Setup 6 and shipped `AudLink-Setup-0.1.1-x64.exe` alongside the portable zip in `v0.1.1`
 - [ ] **Elgato Stream Deck WebSocket Plugin**: First-party Stream Deck plugin targeting `/api/v1/ws` for hardware dial gain control, mute/solo LEDs, soundboard triggers, audition toggle, and profile switching

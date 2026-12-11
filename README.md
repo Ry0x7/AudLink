@@ -41,8 +41,9 @@
 
 ### Virtual Audio Sinks (Optional — Free via VB-Cable or Existing Wave Link Driver)
 
-- **Zero-Driver by Default**: AudLink captures per-app audio out of the box via Windows `PROCESS_LOOPBACK` — no kernel driver needed and 100% anti-cheat safe.
-- **Auto-Detected WHQL Virtual Sinks**: Install free WHQL **VB-Cable** ([vb-audio.com/Cable](https://vb-audio.com/Cable/)) or keep your existing **Elgato Virtual Audio** (Wave Link), **Voicemeeter**, **Virtual Audio Cable**, **SteelSeries Sonar**, or **AudLink VAD** endpoints — AudLink auto-detects them for `AudioPolicyConfig` per-app isolation and 1-click **Stream Mix → Discord/OBS MicFX** routing (never bundles third-party drivers).
+- **Zero-Driver out of the box**: per-app capture via Windows `PROCESS_LOOPBACK` needs no driver (and is anti-cheat safe).
+- **Already have Elgato Wave Link, Voicemeeter, or SteelSeries Sonar installed?** You can close their apps completely — AudLink automatically detects their installed WHQL virtual endpoints, isolates apps per channel via Windows `AudioPolicyConfig`, and uses them with zero bloat.
+- **Need a free virtual cable for Discord/OBS MicFX?** Install free WHQL **VB-Cable** ([vb-audio.com/Cable](https://vb-audio.com/Cable/)) or Voicemeeter's virtual cables, click **Refresh Devices** in AudLink's Routing tab, and click **Route Stream Mix → &lt;Sink&gt;**. AudLink never bundles third-party drivers.
 
 ## Quick Download & Install (Windows 10/11 x64)
 
