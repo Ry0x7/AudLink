@@ -31,22 +31,169 @@ pub fn format_policy_device_id(device_id: &str) -> String {
     format!(r"\\?\SWD#MMDEVAPI#{trimmed}#{DEVINTERFACE_AUDIO_RENDER_STR}")
 }
 
-/// True when an output device is a virtual app input sink (AudLink VAD or Elgato Wave Link
-/// virtual input), excluding physical speakers and output mix/mic endpoints.
+/// Recognized WHQL-signed virtual audio sink providers auto-detected on the host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum VirtualSinkProvider {
+    AudLinkVad,
+    ElgatoWaveLink,
+    VbCable,
+    Voicemeeter,
+    VirtualAudioCable,
+    SteelSeriesSonar,
+}
+
+impl VirtualSinkProvider {
+    pub const ALL: [Self; 6] = [
+        Self::AudLinkVad,
+        Self::ElgatoWaveLink,
+        Self::VbCable,
+        Self::Voicemeeter,
+        Self::VirtualAudioCable,
+        Self::SteelSeriesSonar,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::AudLinkVad => "AudLink VAD",
+            Self::ElgatoWaveLink => "Elgato Virtual Audio",
+            Self::VbCable => "VB-Cable",
+            Self::Voicemeeter => "Voicemeeter",
+            Self::VirtualAudioCable => "Virtual Audio Cable",
+            Self::SteelSeriesSonar => "SteelSeries Sonar",
+        }
+    }
+}
+
+/// Summary of auto-detected virtual audio sinks for per-app isolation and Discord/OBS routing.
+#[derive(Debug, Clone, Default)]
+pub struct VirtualSinkSummary {
+    /// Virtual render sinks available for automatic per-app isolation (`AudioPolicyConfig`).
+    pub available_sinks: Vec<(AudioDeviceInfo, VirtualSinkProvider)>,
+    /// Best virtual output sink to route `Stream Mix (B1)` into so Discord/OBS can capture
+    /// the matching virtual microphone input.
+    pub recommended_discord_output: Option<(AudioDeviceInfo, VirtualSinkProvider)>,
+}
+
+impl VirtualSinkSummary {
+    /// Exact human-readable device name to select inside Discord/OBS (`Input Device`)
+    /// corresponding to `recommended_discord_output`.
+    pub fn discord_capture_hint(&self) -> Option<String> {
+        let (dev, provider) = self.recommended_discord_output.as_ref()?;
+        Some(match provider {
+            VirtualSinkProvider::VbCable => replace_input_with_output(&dev.name)
+                .unwrap_or_else(|| "CABLE Output (VB-Audio Virtual Cable)".to_owned()),
+            VirtualSinkProvider::Voicemeeter => {
+                replace_input_with_output(&dev.name).unwrap_or_else(|| dev.name.clone())
+            }
+            VirtualSinkProvider::AudLinkVad
+            | VirtualSinkProvider::ElgatoWaveLink
+            | VirtualSinkProvider::VirtualAudioCable
+            | VirtualSinkProvider::SteelSeriesSonar => dev.name.clone(),
+        })
+    }
+
+    /// Per-provider sink counts in canonical display order for UI summary pills.
+    pub fn provider_counts(&self) -> Vec<(VirtualSinkProvider, usize)> {
+        VirtualSinkProvider::ALL
+            .into_iter()
+            .filter_map(|provider| {
+                let mut count = self
+                    .available_sinks
+                    .iter()
+                    .filter(|(_, p)| *p == provider)
+                    .count();
+                if count == 0
+                    && self
+                        .recommended_discord_output
+                        .as_ref()
+                        .is_some_and(|(_, p)| *p == provider)
+                {
+                    count = 1;
+                }
+                (count > 0).then_some((provider, count))
+            })
+            .collect()
+    }
+}
+
+/// Classifies a WASAPI endpoint into a known WHQL-signed virtual audio sink provider,
+/// or `None` for physical DACs, headphones, speakers, and microphones.
+pub fn classify_virtual_sink(device: &AudioDeviceInfo) -> Option<VirtualSinkProvider> {
+    let lower = device.name.to_ascii_lowercase();
+    if lower.contains("audlink") {
+        return Some(VirtualSinkProvider::AudLinkVad);
+    }
+    if device.is_elgato_virtual || elgato::is_elgato_virtual(&device.name) {
+        return Some(VirtualSinkProvider::ElgatoWaveLink);
+    }
+    if [
+        "voicemeeter input",
+        "voicemeeter aux input",
+        "voicemeeter vaio",
+        "voicemeeter aux",
+        "voicemeeter output",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+    {
+        return Some(VirtualSinkProvider::Voicemeeter);
+    }
+    if [
+        "vb-audio virtual cable",
+        "vb-audio cable",
+        "cable input",
+        "cable-a input",
+        "cable-b input",
+        "cable-c input",
+        "cable-d input",
+        "hi-fi cable",
+        "cable output",
+        "cable-a output",
+        "cable-b output",
+        "cable-c output",
+        "cable-d output",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+    {
+        return Some(VirtualSinkProvider::VbCable);
+    }
+    if lower.contains("virtual audio cable") {
+        return Some(VirtualSinkProvider::VirtualAudioCable);
+    }
+    if lower.contains("steelseries sonar") {
+        return Some(VirtualSinkProvider::SteelSeriesSonar);
+    }
+    None
+}
+
+fn replace_input_with_output(name: &str) -> Option<String> {
+    // `to_ascii_lowercase` preserves UTF-8 byte offsets 1:1.
+    let pos = name.to_ascii_lowercase().find(" input")?;
+    let mut out = String::with_capacity(name.len() + 1);
+    out.push_str(&name[..pos]);
+    out.push_str(" Output");
+    out.push_str(&name[pos + " input".len()..]);
+    Some(out)
+}
+
+/// True when an output device is a virtual app input sink across supported WHQL virtual audio
+/// providers, excluding physical speakers, Windows default playback, and output mix/mic endpoints.
 fn is_virtual_app_sink(device: &AudioDeviceInfo) -> bool {
     if device.direction != AudioDirection::Output || device.is_default {
         return false;
     }
-    let lower = device.name.to_ascii_lowercase();
-    let is_audlink = lower.contains("audlink");
-    let is_elgato = device.is_elgato_virtual || elgato::is_elgato_virtual(&device.name);
-    if !is_audlink && !is_elgato {
+    if classify_virtual_sink(device).is_none() {
         return false;
     }
+    let lower = device.name.to_ascii_lowercase();
     // Never steal output mixes or microphone endpoints as per-app isolation sinks.
     let excluded = [
         "wave link stream",
         "wave link monitor",
+        "audlink stream",
+        "audlink mic",
+        "sonar - stream",
         "stream mix",
         "monitor mix",
         "record mix",
@@ -57,57 +204,178 @@ fn is_virtual_app_sink(device: &AudioDeviceInfo) -> bool {
         "wave mic",
         "xlr mic",
         "headphones",
+        "cable output",
     ];
     !excluded.iter().any(|bad| lower.contains(bad))
 }
 
+fn inferred_sink_kind(lower: &str, provider: VirtualSinkProvider) -> Option<ChannelKind> {
+    match provider {
+        VirtualSinkProvider::ElgatoWaveLink => elgato::suggested_channel_kind(lower),
+        VirtualSinkProvider::AudLinkVad => {
+            if lower.contains("music") {
+                Some(ChannelKind::Music)
+            } else if lower.contains("voice") || lower.contains("chat") {
+                Some(ChannelKind::VoiceChat)
+            } else if lower.contains("browser") {
+                Some(ChannelKind::Browser)
+            } else if lower.contains("game") {
+                Some(ChannelKind::Game)
+            } else if lower.contains("sfx") {
+                Some(ChannelKind::Sfx)
+            } else if lower.contains("aux") {
+                Some(ChannelKind::Aux)
+            } else if lower.contains("system") {
+                Some(ChannelKind::System)
+            } else {
+                None
+            }
+        }
+        VirtualSinkProvider::SteelSeriesSonar => {
+            if lower.contains("gaming") || lower.contains("game") {
+                Some(ChannelKind::Game)
+            } else if lower.contains("chat") || lower.contains("voice") {
+                Some(ChannelKind::VoiceChat)
+            } else if lower.contains("media") || lower.contains("music") {
+                Some(ChannelKind::Music)
+            } else if lower.contains("aux") {
+                Some(ChannelKind::Aux)
+            } else {
+                None
+            }
+        }
+        VirtualSinkProvider::VbCable
+        | VirtualSinkProvider::Voicemeeter
+        | VirtualSinkProvider::VirtualAudioCable => None,
+    }
+}
+
 fn score_virtual_sink(device: &AudioDeviceInfo, app_stem: &str, desired_kind: ChannelKind) -> u32 {
+    let Some(provider) = classify_virtual_sink(device) else {
+        return 0;
+    };
     let lower = device.name.to_ascii_lowercase();
-    let is_audlink = lower.contains("audlink");
-    let device_kind = elgato::suggested_channel_kind(&device.name).or_else(|| {
-        if !is_audlink {
-            return None;
-        }
-        if lower.contains("music") {
-            Some(ChannelKind::Music)
-        } else if lower.contains("voice") || lower.contains("chat") {
-            Some(ChannelKind::VoiceChat)
-        } else if lower.contains("browser") {
-            Some(ChannelKind::Browser)
-        } else if lower.contains("game") {
-            Some(ChannelKind::Game)
-        } else if lower.contains("sfx") {
-            Some(ChannelKind::Sfx)
-        } else if lower.contains("aux") {
-            Some(ChannelKind::Aux)
-        } else if lower.contains("system") {
-            Some(ChannelKind::System)
-        } else {
-            None
-        }
-    });
+    let is_audlink = provider == VirtualSinkProvider::AudLinkVad;
+    let device_kind = inferred_sink_kind(&lower, provider);
 
     // Highest priority: virtual endpoint named specifically for this app (e.g. "Spotify", "Discord").
     if app_stem.len() >= 3 && lower.contains(app_stem) {
         return if is_audlink { 110 } else { 100 };
     }
-    // Next: kind-matched virtual sink, preferring AudLink VAD over Elgato Wave Link.
+    // Next: kind-matched virtual sink, preferring AudLink VAD > Elgato Wave Link > SteelSeries Sonar.
     if device_kind == Some(desired_kind) && desired_kind != ChannelKind::Custom {
-        return if is_audlink { 90 } else { 80 };
+        return match provider {
+            VirtualSinkProvider::AudLinkVad => 90,
+            VirtualSinkProvider::ElgatoWaveLink => 80,
+            _ => 75,
+        };
     }
     // Next: any free AudLink VAD endpoint.
     if is_audlink {
         return 60;
     }
-    // Next: generic Aux virtual sinks before repurposing another role's named sink.
+    // Next: generic Aux virtual sinks before generic cables or repurposing another role's named sink.
     if device_kind == Some(ChannelKind::Aux) {
         return 40;
     }
-    // Avoid repurposing "System" unless no other virtual sink is free.
-    if device_kind == Some(ChannelKind::System) {
-        return 10;
+    match provider {
+        VirtualSinkProvider::VbCable => 35,
+        VirtualSinkProvider::VirtualAudioCable => 32,
+        VirtualSinkProvider::Voicemeeter => 30,
+        _ if device_kind == Some(ChannelKind::System) => 10,
+        _ => 25,
     }
-    25
+}
+
+fn score_discord_output(device: &AudioDeviceInfo, provider: VirtualSinkProvider) -> Option<u32> {
+    if device.direction != AudioDirection::Output {
+        return None;
+    }
+    let lower = device.name.to_ascii_lowercase();
+    let is_audlink_mic =
+        provider == VirtualSinkProvider::AudLinkVad && lower.contains("audlink mic");
+    let excluded = [
+        "wave link monitor",
+        "monitor mix",
+        "headphones",
+        "cable output",
+        "wave mic",
+        "xlr mic",
+    ];
+    if excluded.iter().any(|bad| lower.contains(bad))
+        || (!is_audlink_mic && lower.contains("microphone"))
+    {
+        return None;
+    }
+    let base: u32 = match provider {
+        VirtualSinkProvider::AudLinkVad => {
+            if is_audlink_mic || lower.contains("audlink stream") || lower.contains("stream mix") {
+                100
+            } else {
+                65
+            }
+        }
+        VirtualSinkProvider::VbCable => {
+            if lower.contains("cable input") || lower.contains("vb-audio virtual cable") {
+                95
+            } else {
+                90
+            }
+        }
+        VirtualSinkProvider::ElgatoWaveLink => {
+            if lower.contains("wave link stream") {
+                85
+            } else {
+                50
+            }
+        }
+        VirtualSinkProvider::Voicemeeter => {
+            if lower.contains("voicemeeter input") || lower.contains("voicemeeter vaio") {
+                75
+            } else {
+                72
+            }
+        }
+        VirtualSinkProvider::VirtualAudioCable => 70,
+        VirtualSinkProvider::SteelSeriesSonar => {
+            if lower.contains("sonar - stream") {
+                45
+            } else {
+                30
+            }
+        }
+    };
+    Some(if device.is_default {
+        base.saturating_sub(20)
+    } else {
+        base
+    })
+}
+
+/// Detects all available per-app isolation virtual sinks and the best virtual output sink
+/// for routing `Stream Mix (B1)` into Discord or OBS.
+pub fn detect_virtual_sink_summary(devices: &[AudioDeviceInfo]) -> VirtualSinkSummary {
+    let available_sinks = devices
+        .iter()
+        .filter(|d| is_virtual_app_sink(d))
+        .filter_map(|d| classify_virtual_sink(d).map(|p| (d.clone(), p)))
+        .collect();
+
+    let recommended_discord_output = devices
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, d)| {
+            let provider = classify_virtual_sink(d)?;
+            let score = score_discord_output(d, provider)?;
+            Some((idx, score, d, provider))
+        })
+        .max_by(|(idx_a, sa, _, _), (idx_b, sb, _, _)| sa.cmp(sb).then_with(|| idx_b.cmp(idx_a)))
+        .map(|(_, _, d, p)| (d.clone(), p));
+
+    VirtualSinkSummary {
+        available_sinks,
+        recommended_discord_output,
+    }
 }
 
 /// Selects the best unused virtual playback endpoint for isolating `app_name` (`channel_kind`).
@@ -510,6 +778,378 @@ mod tests {
                 .id,
             "elgato-discord"
         );
+    }
+
+    #[test]
+    fn classifies_all_supported_virtual_sink_providers() {
+        let cases = [
+            (
+                "AudLink Music",
+                AudioDirection::Output,
+                false,
+                Some(VirtualSinkProvider::AudLinkVad),
+            ),
+            (
+                "Wave Link Stream (Elgato Virtual Audio)",
+                AudioDirection::Output,
+                true,
+                Some(VirtualSinkProvider::ElgatoWaveLink),
+            ),
+            (
+                "CABLE Input (VB-Audio Virtual Cable)",
+                AudioDirection::Output,
+                false,
+                Some(VirtualSinkProvider::VbCable),
+            ),
+            (
+                "CABLE-A Input (VB-Audio Cable A)",
+                AudioDirection::Output,
+                false,
+                Some(VirtualSinkProvider::VbCable),
+            ),
+            (
+                "CABLE-D Input (VB-Audio Cable D)",
+                AudioDirection::Output,
+                false,
+                Some(VirtualSinkProvider::VbCable),
+            ),
+            (
+                "Hi-Fi Cable Input (VB-Audio Hi-Fi Cable)",
+                AudioDirection::Output,
+                false,
+                Some(VirtualSinkProvider::VbCable),
+            ),
+            (
+                "CABLE Output (VB-Audio Virtual Cable)",
+                AudioDirection::Input,
+                false,
+                Some(VirtualSinkProvider::VbCable),
+            ),
+            (
+                "VoiceMeeter Input (VB-Audio VoiceMeeter VAIO)",
+                AudioDirection::Output,
+                false,
+                Some(VirtualSinkProvider::Voicemeeter),
+            ),
+            (
+                "VoiceMeeter Aux Input (VB-Audio VoiceMeeter AUX VAIO)",
+                AudioDirection::Output,
+                false,
+                Some(VirtualSinkProvider::Voicemeeter),
+            ),
+            (
+                "Line 1 (Virtual Audio Cable)",
+                AudioDirection::Output,
+                false,
+                Some(VirtualSinkProvider::VirtualAudioCable),
+            ),
+            (
+                "SteelSeries Sonar - Gaming (SteelSeries Sonar Virtual Audio Device)",
+                AudioDirection::Output,
+                false,
+                Some(VirtualSinkProvider::SteelSeriesSonar),
+            ),
+            (
+                "Speakers (Focusrite USB Audio)",
+                AudioDirection::Output,
+                false,
+                None,
+            ),
+            (
+                "Analogue 1 + 2 (Focusrite USB Audio)",
+                AudioDirection::Input,
+                false,
+                None,
+            ),
+        ];
+
+        for (name, dir, is_elgato, expected) in cases {
+            let d = dev(name, name, dir, false, is_elgato);
+            assert_eq!(classify_virtual_sink(&d), expected, "device: {name}");
+        }
+    }
+
+    #[test]
+    fn pick_virtual_sink_supports_vbcable_voicemeeter_vac_and_sonar() {
+        let vb_devices = vec![
+            dev(
+                "default-hp",
+                "Headphones (Focusrite USB Audio)",
+                AudioDirection::Output,
+                true,
+                false,
+            ),
+            dev(
+                "vb-main",
+                "CABLE Input (VB-Audio Virtual Cable)",
+                AudioDirection::Output,
+                false,
+                false,
+            ),
+            dev(
+                "vb-a",
+                "CABLE-A Input (VB-Audio Cable A)",
+                AudioDirection::Output,
+                false,
+                false,
+            ),
+            dev(
+                "vb-cap",
+                "CABLE Output (VB-Audio Virtual Cable)",
+                AudioDirection::Input,
+                false,
+                false,
+            ),
+        ];
+
+        let first = pick_virtual_sink_for_app(&vb_devices, &[], "Spotify.exe", ChannelKind::Music)
+            .expect("vb-cable main");
+        assert_eq!(first.id, "vb-main");
+        let second = pick_virtual_sink_for_app(
+            &vb_devices,
+            &["vb-main".to_owned()],
+            "Discord.exe",
+            ChannelKind::VoiceChat,
+        )
+        .expect("vb-cable A");
+        assert_eq!(second.id, "vb-a");
+
+        // Voicemeeter & VAC sinks.
+        let vm_vac = vec![
+            dev(
+                "vm-in",
+                "VoiceMeeter Input (VB-Audio VoiceMeeter VAIO)",
+                AudioDirection::Output,
+                false,
+                false,
+            ),
+            dev(
+                "vac-1",
+                "Line 1 (Virtual Audio Cable)",
+                AudioDirection::Output,
+                false,
+                false,
+            ),
+        ];
+        assert_eq!(
+            pick_virtual_sink_for_app(&vm_vac, &[], "brave.exe", ChannelKind::Browser)
+                .unwrap()
+                .id,
+            "vac-1"
+        );
+        assert_eq!(
+            pick_virtual_sink_for_app(
+                &vm_vac,
+                &["vac-1".to_owned()],
+                "brave.exe",
+                ChannelKind::Browser,
+            )
+            .unwrap()
+            .id,
+            "vm-in"
+        );
+
+        // SteelSeries Sonar matches roles and excludes Microphone / Stream mixes.
+        let sonar = vec![
+            dev(
+                "sonar-mic",
+                "SteelSeries Sonar - Microphone (SteelSeries Sonar Virtual Audio Device)",
+                AudioDirection::Output,
+                false,
+                false,
+            ),
+            dev(
+                "sonar-stream",
+                "SteelSeries Sonar - Stream (SteelSeries Sonar Virtual Audio Device)",
+                AudioDirection::Output,
+                false,
+                false,
+            ),
+            dev(
+                "sonar-game",
+                "SteelSeries Sonar - Gaming (SteelSeries Sonar Virtual Audio Device)",
+                AudioDirection::Output,
+                false,
+                false,
+            ),
+            dev(
+                "sonar-chat",
+                "SteelSeries Sonar - Chat (SteelSeries Sonar Virtual Audio Device)",
+                AudioDirection::Output,
+                false,
+                false,
+            ),
+            dev(
+                "sonar-media",
+                "SteelSeries Sonar - Media (SteelSeries Sonar Virtual Audio Device)",
+                AudioDirection::Output,
+                false,
+                false,
+            ),
+        ];
+        assert_eq!(
+            pick_virtual_sink_for_app(&sonar, &[], "Discord.exe", ChannelKind::VoiceChat)
+                .unwrap()
+                .id,
+            "sonar-chat"
+        );
+        assert_eq!(
+            pick_virtual_sink_for_app(&sonar, &[], "Valorant.exe", ChannelKind::Game)
+                .unwrap()
+                .id,
+            "sonar-game"
+        );
+        assert_eq!(
+            pick_virtual_sink_for_app(&sonar, &[], "Spotify.exe", ChannelKind::Music)
+                .unwrap()
+                .id,
+            "sonar-media"
+        );
+        let sonar_used: Vec<String> = ["sonar-game", "sonar-chat", "sonar-media"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        assert!(
+            pick_virtual_sink_for_app(&sonar, &sonar_used, "Spotify.exe", ChannelKind::Music)
+                .is_none(),
+            "Sonar Microphone and Stream must never be stolen for app isolation"
+        );
+    }
+
+    #[test]
+    fn detect_virtual_sink_summary_and_discord_capture_hints() {
+        // 1. VB-Cable installed: recommends CABLE Input -> hint CABLE Output.
+        let vb = vec![
+            dev(
+                "hp",
+                "Headphones (Focusrite USB Audio)",
+                AudioDirection::Output,
+                true,
+                false,
+            ),
+            dev(
+                "vb-in",
+                "CABLE Input (VB-Audio Virtual Cable)",
+                AudioDirection::Output,
+                false,
+                false,
+            ),
+        ];
+        let vb_sum = detect_virtual_sink_summary(&vb);
+        assert_eq!(vb_sum.available_sinks.len(), 1);
+        assert_eq!(
+            vb_sum
+                .recommended_discord_output
+                .as_ref()
+                .map(|(d, p)| (d.id.as_str(), *p)),
+            Some(("vb-in", VirtualSinkProvider::VbCable))
+        );
+        assert_eq!(
+            vb_sum.discord_capture_hint().as_deref(),
+            Some("CABLE Output (VB-Audio Virtual Cable)")
+        );
+        assert_eq!(
+            vb_sum.provider_counts(),
+            vec![(VirtualSinkProvider::VbCable, 1)]
+        );
+
+        // 2. Elgato Wave Link installed: recommends Wave Link Stream -> same capture hint.
+        let elgato = vec![
+            dev(
+                "wl-music",
+                "Wave Link Music (Elgato Virtual Audio)",
+                AudioDirection::Output,
+                false,
+                true,
+            ),
+            dev(
+                "wl-stream",
+                "Wave Link Stream (Elgato Virtual Audio)",
+                AudioDirection::Output,
+                false,
+                true,
+            ),
+        ];
+        let el_sum = detect_virtual_sink_summary(&elgato);
+        assert_eq!(el_sum.available_sinks.len(), 1);
+        assert_eq!(
+            el_sum
+                .recommended_discord_output
+                .as_ref()
+                .map(|(d, p)| (d.id.as_str(), *p)),
+            Some(("wl-stream", VirtualSinkProvider::ElgatoWaveLink))
+        );
+        assert_eq!(
+            el_sum.discord_capture_hint().as_deref(),
+            Some("Wave Link Stream (Elgato Virtual Audio)")
+        );
+
+        // 3. Voicemeeter installed: recommends VoiceMeeter Input -> VoiceMeeter Output.
+        let vm = vec![dev(
+            "vm-vaio",
+            "VoiceMeeter Input (VB-Audio VoiceMeeter VAIO)",
+            AudioDirection::Output,
+            false,
+            false,
+        )];
+        let vm_sum = detect_virtual_sink_summary(&vm);
+        assert_eq!(
+            vm_sum.discord_capture_hint().as_deref(),
+            Some("VoiceMeeter Output (VB-Audio VoiceMeeter VAIO)")
+        );
+
+        // 4. AudLink VAD beats others when present.
+        let audlink = vec![
+            dev(
+                "vb-in",
+                "CABLE Input (VB-Audio Virtual Cable)",
+                AudioDirection::Output,
+                false,
+                false,
+            ),
+            dev(
+                "al-stream",
+                "AudLink Stream Mix",
+                AudioDirection::Output,
+                false,
+                false,
+            ),
+        ];
+        let al_sum = detect_virtual_sink_summary(&audlink);
+        assert_eq!(
+            al_sum
+                .recommended_discord_output
+                .as_ref()
+                .map(|(d, p)| (d.id.as_str(), *p)),
+            Some(("al-stream", VirtualSinkProvider::AudLinkVad))
+        );
+        assert_eq!(
+            al_sum.discord_capture_hint().as_deref(),
+            Some("AudLink Stream Mix")
+        );
+
+        // 5. Physical-only machine: Zero-Driver mode.
+        let physical_only = vec![
+            dev(
+                "hp",
+                "Headphones (Focusrite USB Audio)",
+                AudioDirection::Output,
+                true,
+                false,
+            ),
+            dev(
+                "mic",
+                "Analogue 1 + 2 (Focusrite USB Audio)",
+                AudioDirection::Input,
+                true,
+                false,
+            ),
+        ];
+        let none_sum = detect_virtual_sink_summary(&physical_only);
+        assert!(none_sum.available_sinks.is_empty());
+        assert!(none_sum.recommended_discord_output.is_none());
+        assert!(none_sum.discord_capture_hint().is_none());
+        assert!(none_sum.provider_counts().is_empty());
     }
 
     #[cfg(windows)]

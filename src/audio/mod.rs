@@ -15,7 +15,8 @@ pub mod wasapi_backend;
 
 pub use app_discovery::{infer_kind_for_process, list_audio_apps};
 pub use app_routing::{
-    pick_virtual_sink_for_app, reset_app_output_endpoint, set_app_output_endpoint,
+    classify_virtual_sink, detect_virtual_sink_summary, pick_virtual_sink_for_app,
+    reset_app_output_endpoint, set_app_output_endpoint, VirtualSinkProvider, VirtualSinkSummary,
 };
 pub use elgato::{is_elgato_virtual, suggested_channel_kind};
 pub use extras::BackendExtras;

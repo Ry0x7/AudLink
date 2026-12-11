@@ -8,6 +8,7 @@ use gpui::{
     Stateful,
 };
 
+use crate::audio::app_routing::{detect_virtual_sink_summary, VirtualSinkProvider};
 use crate::domain::models::{
     AudioDeviceInfo, AudioDirection, BananaBus, CustomMixState, MixKind, MAX_CUSTOM_MIXES,
 };
@@ -26,28 +27,6 @@ use crate::ui::theme::{
     alpha, device_display_name, format_db, format_percent, gain_db_to_ratio, parse_hex_color,
     ratio_to_gain_db, tabular_nums, Palette, RADIUS_CARD, RADIUS_CONTROL, RADIUS_PILL,
 };
-
-const VAD_ENDPOINTS: [&str; 9] = [
-    "AudLink System",
-    "AudLink Game",
-    "AudLink Music",
-    "AudLink Voice Chat",
-    "AudLink Browser",
-    "AudLink SFX",
-    "AudLink Mic FX",
-    "AudLink Stream Mix",
-    "AudLink Aux Mix",
-];
-
-/// Counts installed AudLink virtual driver endpoints and Wave Link virtual endpoints.
-pub(crate) fn detect_virtual_driver_endpoints(devices: &[AudioDeviceInfo]) -> (usize, usize) {
-    let audlink = devices
-        .iter()
-        .filter(|d| d.name.to_ascii_lowercase().contains("audlink"))
-        .count();
-    let elgato = devices.iter().filter(|d| d.is_elgato_virtual).count();
-    (audlink, elgato)
-}
 
 impl MixerView {
     pub(crate) fn render_routing_page(&self, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -747,53 +726,146 @@ impl MixerView {
     }
 
     fn render_vad_status_card(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
-        let (audlink_cnt, elgato_cnt) = detect_virtual_driver_endpoints(&self.devices);
-        let installed = audlink_cnt > 0;
-        let (badge_txt, badge_color) = if installed {
-            (format!("Installed · {audlink_cnt} endpoints"), p.mint)
-        } else if elgato_cnt > 0 {
-            (
-                format!("Using Process Loopback + {elgato_cnt} Wave Link endpoints"),
-                p.blue,
-            )
-        } else {
-            (
-                "Optional Driver Not Installed (Process Loopback Active)".to_owned(),
-                p.amber,
-            )
-        };
+        let summary = detect_virtual_sink_summary(&self.devices);
+        let providers = summary.provider_counts();
+        let has_sinks = !providers.is_empty();
+        let accent = if has_sinks { p.mint } else { p.amber };
 
-        let mut chips = div().flex().flex_wrap().gap(px(6.0));
-        for ep in VAD_ENDPOINTS {
-            let live = self.devices.iter().any(|d| {
-                d.name
-                    .to_ascii_lowercase()
-                    .contains(&ep.to_ascii_lowercase())
-            });
-            chips = chips.child(
+        let mut provider_pills = div().flex().flex_wrap().gap(px(6.0));
+        if providers.is_empty() {
+            provider_pills = provider_pills.child(sink_provider_pill(
+                "Zero-Driver Loopback Mode".to_owned(),
+                p.amber,
+            ));
+        } else {
+            for (provider, count) in providers {
+                let unit = if count == 1 { "sink" } else { "sinks" };
+                let label = format!("{} · {count} {unit}", provider.label());
+                let color = match provider {
+                    VirtualSinkProvider::AudLinkVad => p.mint,
+                    VirtualSinkProvider::ElgatoWaveLink | VirtualSinkProvider::VbCable => p.blue,
+                    _ => p.mint,
+                };
+                provider_pills = provider_pills.child(sink_provider_pill(label, color));
+            }
+        }
+
+        let companion = if let Some((sink, _provider)) = summary.recommended_discord_output.clone()
+        {
+            let capture_hint = summary
+                .discord_capture_hint()
+                .unwrap_or_else(|| sink.name.clone());
+            let already_routed =
+                self.state.master.stream.output_device_id.as_deref() == Some(sink.id.as_str());
+            let sink_id = sink.id.clone();
+            let sink_name = sink.name.clone();
+            let hint_for_click = Some(capture_hint.clone());
+
+            let action: gpui::AnyElement = if already_routed {
                 div()
-                    .px(px(8.0))
-                    .h(px(22.0))
+                    .px(px(10.0))
+                    .h(px(28.0))
                     .flex()
                     .items_center()
-                    .gap(px(5.0))
-                    .rounded(px(RADIUS_PILL))
-                    .bg(p.inset)
+                    .gap(px(6.0))
+                    .rounded(px(RADIUS_CONTROL))
+                    .bg(alpha(p.mint, 0.14))
                     .border_1()
-                    .border_color(if live { alpha(p.mint, 0.4) } else { p.subtle })
-                    .child(div().size(px(5.0)).rounded(px(RADIUS_PILL)).bg(if live {
-                        p.mint
-                    } else {
-                        p.ink3
-                    }))
-                    .child(
-                        div()
-                            .text_size(px(11.0))
-                            .text_color(if live { p.ink } else { p.ink3 })
-                            .child(ep),
-                    ),
-            );
-        }
+                    .border_color(alpha(p.mint, 0.45))
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.mint)
+                    .child(icon(CHECK, 13.0, p.mint))
+                    .child(format!("Stream Mix → {}", sink.name))
+                    .into_any_element()
+            } else {
+                primary_button(
+                    "rt-route-stream-virtual",
+                    format!("Route Stream Mix → {}", sink.name),
+                    p,
+                )
+                .h(px(28.0))
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    view.route_stream_to_virtual_sink(
+                        sink_id.clone(),
+                        sink_name.clone(),
+                        hint_for_click.clone(),
+                        cx,
+                    );
+                }))
+                .into_any_element()
+            };
+
+            div()
+                .p(px(12.0))
+                .rounded(px(RADIUS_CONTROL))
+                .bg(p.inset)
+                .border_1()
+                .border_color(if already_routed {
+                    alpha(p.mint, 0.45)
+                } else {
+                    p.subtle
+                })
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.ink)
+                                .child("Discord & OBS Processed-Mic Routing"),
+                        )
+                        .child(action),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(p.ink2)
+                        .child(format!(
+                            "Then select \"{capture_hint}\" as your Input Device in Discord or OBS to send your RNNoise + EQ + VST3 voice live."
+                        )),
+                )
+        } else {
+            div()
+                .p(px(12.0))
+                .rounded(px(RADIUS_CONTROL))
+                .bg(p.inset)
+                .border_1()
+                .border_color(alpha(p.amber, 0.35))
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(p.ink2)
+                        .child("AudLink works right now in Zero-Driver mode (100% anti-cheat safe via Windows Process Loopback). Install free WHQL-signed VB-Cable to unlock full per-app isolation and 1-click Discord/OBS MicFX in 30 seconds for $0."),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            primary_button("rt-get-vbcable", "Get Free VB-Cable (WHQL)", p)
+                                .h(px(28.0))
+                                .on_click(cx.listener(|view, _, _, cx| view.open_vb_cable_page(cx))),
+                        )
+                        .child(
+                            button("rt-vad-refresh", Some(REFRESH), "Refresh Devices", p)
+                                .on_click(cx.listener(|view, _, _, cx| view.refresh_devices(cx))),
+                        ),
+                )
+        };
 
         div()
             .p(px(16.0))
@@ -803,7 +875,7 @@ impl MixerView {
             .border_color(p.hairline)
             .flex()
             .flex_col()
-            .gap(px(10.0))
+            .gap(px(12.0))
             .child(
                 div()
                     .flex()
@@ -823,8 +895,8 @@ impl MixerView {
                                     .items_center()
                                     .justify_center()
                                     .rounded(px(RADIUS_CONTROL))
-                                    .bg(alpha(badge_color, 0.16))
-                                    .child(icon(SPEAKER, 15.0, badge_color)),
+                                    .bg(alpha(accent, 0.16))
+                                    .child(icon(SPEAKER, 15.0, accent)),
                             )
                             .child(
                                 div()
@@ -835,51 +907,48 @@ impl MixerView {
                                         div()
                                             .text_size(px(13.5))
                                             .font_weight(FontWeight::SEMIBOLD)
-                                            .child("AudLink Virtual Audio Driver"),
+                                            .child("Virtual Audio Sinks & Discord/OBS Routing"),
                                     )
                                     .child(
                                         div()
                                             .text_size(px(11.5))
                                             .text_color(p.ink2)
-                                            .child("Per-app WASAPI capture works out of the box; install the optional WaveRT driver for virtual Windows devices."),
+                                            .child(if has_sinks {
+                                                "Auto-detected WHQL virtual sinks for per-app AudioPolicyConfig isolation and Discord/OBS MicFX."
+                                            } else {
+                                                "Zero-Driver WASAPI Process Loopback active — add optional WHQL virtual cables anytime."
+                                            }),
                                     ),
                             ),
                     )
                     .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .px(px(10.0))
-                                    .h(px(24.0))
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .rounded(px(RADIUS_PILL))
-                                    .bg(alpha(badge_color, 0.14))
-                                    .text_size(px(11.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(badge_color)
-                                    .child(
-                                        div()
-                                            .size(px(6.0))
-                                            .rounded(px(RADIUS_PILL))
-                                            .bg(badge_color),
-                                    )
-                                    .child(badge_txt),
-                            )
-                            .child(
-                                button("vad-open-dir", Some(FOLDER), "Driver Folder", p)
-                                    .on_click(cx.listener(|view, _, _, cx| {
-                                        view.open_driver_folder(cx);
-                                    })),
-                            ),
+                        button("vad-open-dir", Some(FOLDER), "Driver Folder", p)
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.open_driver_folder(cx);
+                            })),
                     ),
             )
-            .child(chips)
+            .child(provider_pills)
+            .child(companion)
     }
+}
+
+fn sink_provider_pill(label: String, color: Hsla) -> Div {
+    div()
+        .px(px(10.0))
+        .h(px(24.0))
+        .flex()
+        .items_center()
+        .gap(px(6.0))
+        .rounded(px(RADIUS_PILL))
+        .bg(alpha(color, 0.14))
+        .border_1()
+        .border_color(alpha(color, 0.35))
+        .text_size(px(11.0))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(color)
+        .child(div().size(px(6.0)).rounded(px(RADIUS_PILL)).bg(color))
+        .child(label)
 }
 
 fn matrix_cell(id: ElementId, active: bool, accent: Hsla, p: &Palette) -> gpui::Stateful<Div> {
@@ -911,7 +980,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn virtual_driver_detector_counts_audlink_and_elgato_endpoints() {
+    fn routing_sink_summary_groups_multi_provider_endpoints() {
         let dev = |name: &str, elgato: bool| AudioDeviceInfo {
             id: name.to_owned(),
             name: name.to_owned(),
@@ -925,8 +994,17 @@ mod tests {
             dev("AudLink System", false),
             dev("AudLink Stream Mix", false),
             dev("Wave Link Game", true),
+            dev("CABLE Input (VB-Audio Virtual Cable)", false),
             dev("Speakers (Realtek)", false),
         ];
-        assert_eq!(detect_virtual_driver_endpoints(&list), (2, 1));
+        let summary = detect_virtual_sink_summary(&list);
+        assert_eq!(
+            summary.provider_counts(),
+            vec![
+                (VirtualSinkProvider::AudLinkVad, 1),
+                (VirtualSinkProvider::ElgatoWaveLink, 1),
+                (VirtualSinkProvider::VbCable, 1),
+            ]
+        );
     }
 }

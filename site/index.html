@@ -560,13 +560,14 @@
                     <path d="M14 17.5h7M17.5 14v7" />
                   </svg>
                 </div>
-                <span class="bento-tag mono">AudioPolicyConfig</span>
+                <span class="bento-tag mono">AudioPolicyConfig &middot; VB-Cable / Wave Link</span>
               </div>
               <h3>Per-App Virtual Isolation</h3>
               <p>
-                Automatically routes Spotify, Discord, Brave, and games onto dedicated virtual sinks via Windows
-                <code>AudioPolicyConfig</code>, displays real 64&times;64 <code>.exe</code> app logos, and eliminates
-                Discord screenshare echo.
+                Works zero-driver via Windows <code>PROCESS_LOOPBACK</code>, or auto-detects installed WHQL virtual
+                sinks (<strong>VB-Cable</strong>, <strong>Elgato Virtual Audio</strong>, Voicemeeter, Sonar) for
+                <code>AudioPolicyConfig</code> isolation, real 64&times;64 <code>.exe</code> app logos, and 1-click
+                Discord/OBS MicFX routing.
               </p>
               <div class="bento-visual isolation-diagram mono" aria-hidden="true">
                 <div class="iso-col">
@@ -577,7 +578,7 @@
                 <div class="iso-arrow">&rarr;</div>
                 <div class="iso-bus">
                   <span class="iso-bus-title">ISOLATED SINKS</span>
-                  <span class="iso-bus-sub">Echo-Free Stream Bus</span>
+                  <span class="iso-bus-sub">Zero-Driver or VB-Cable / Wave Link</span>
                 </div>
               </div>
             </article>
@@ -753,7 +754,7 @@
                 </tr>
                 <tr>
                   <th scope="row">Per-App Virtual Isolation</th>
-                  <td class="col-audlink"><span class="cell-good">Built-in</span> (AudioPolicyConfig)</td>
+                  <td class="col-audlink"><span class="cell-good">Built-in</span> (Zero-Driver + VB-Cable / Wave Link)</td>
                   <td>Virtual inputs (Elgato)</td>
                   <td>Manual Windows routing</td>
                 </tr>

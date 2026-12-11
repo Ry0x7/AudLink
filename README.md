@@ -23,7 +23,7 @@
 | :--- | :---: | :---: | :---: |
 | **No Hardware Lock-In** | Any mic, DAC, IEM, or speakers | Requires Elgato Wave / Stream Deck+ | Any device |
 | **Per-App Capture Without Virtual Cables** | Native Windows `PROCESS_LOOPBACK` | Kernel driver required | Kernel driver required |
-| **Wave Link-Style Per-App Auto-Isolation** | WinRT `AudioPolicyConfig` + VAD/Wave endpoints | Built-in | Manual Windows Sound routing |
+| **Wave Link-Style Per-App Auto-Isolation** | WinRT `AudioPolicyConfig` + VB-Cable / Wave Link / VAD | Built-in | Manual Windows Sound routing |
 | **Native VST3 / VST2 / CLAP Plugin Rack** | Native `HWND` editors (VST3, VST2, CLAP) | VST3 / AU | External host (Cantabile / Minihost) |
 | **Built-In Spatial / 8D Audio & FFT Spectrum** | 3D Binaural, Crossfeed, 8D Orbit, 32-band FFT | No | No |
 | **Multi-Bus + Custom Mixes** | `A1`–`A3`, `B1`–`B2` + up to 8 Custom Mixes | Monitor + Stream | `A1`–`A3`, `B1`–`B2` |
@@ -38,6 +38,11 @@
 - **Native VST3 / VST2 / CLAP Hosting**: Scan and run stereo plugins in-process with dedicated STA Win32 `HWND` plugin editor windows and output sanitization (`±4.0` NaN/Inf/subnormal clamp) — tested live with `Elgato VST3`, `MuseFX`, `MONOCORE`, and `Cockos ReaPlugs`.
 - **Apple-Pro GPUI 0.3 Studio Console**: 6 curated studio themes (`Obsidian Pro`, `Studio Light`, `Midnight Slate`, `Warm Carbon`, `Emerald Console`, `Rosewood Studio`), anti-aliased sub-pixel ballistic `gpui::canvas` stereo meters, collapsible sidebar across 6 pages (`Mixer`, `Soundboard`, `Recorder`, `Effects & Plugins`, `Routing`, `Settings`), Vertical/Horizontal Mixer layouts, 1-click `Mini Mode` (`400×560`), 64×64 HD `.exe` app logos, Dual-Output & Audiophile Setup Wizard, Soundboard, lock-free 16-bit WAV Tape Recorder, zero-polling Win32 Global Hotkeys (`RegisterHotKey` + Keybind Recorder), System Tray, `--minimized` launch, Windows Startup (`HKCU\...\Run`), and zero idle CPU spin.
 - **Embedded Local Control API**: Tokio + Axum 0.8 REST & WebSocket server (`127.0.0.1:1824`) for Stream Deck, hotkeys, and desktop automation.
+
+### Virtual Audio Sinks (Optional — Free via VB-Cable or Existing Wave Link Driver)
+
+- **Zero-Driver by Default**: AudLink captures per-app audio out of the box via Windows `PROCESS_LOOPBACK` — no kernel driver needed and 100% anti-cheat safe.
+- **Auto-Detected WHQL Virtual Sinks**: Install free WHQL **VB-Cable** ([vb-audio.com/Cable](https://vb-audio.com/Cable/)) or keep your existing **Elgato Virtual Audio** (Wave Link), **Voicemeeter**, **Virtual Audio Cable**, **SteelSeries Sonar**, or **AudLink VAD** endpoints — AudLink auto-detects them for `AudioPolicyConfig` per-app isolation and 1-click **Stream Mix → Discord/OBS MicFX** routing (never bundles third-party drivers).
 
 ## Quick Download & Install (Windows 10/11 x64)
 

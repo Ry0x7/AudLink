@@ -1406,6 +1406,57 @@ impl MixerView {
         open_path_in_shell(&dir, "driver folder", self, cx);
     }
 
+    pub(crate) fn route_stream_to_virtual_sink(
+        &mut self,
+        device_id: String,
+        device_name: String,
+        capture_hint: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let res = self
+            .service
+            .switch_output_device(OutputBus::Stream, Some(device_id));
+        if self.commit(res, cx).is_some() {
+            let msg = match capture_hint {
+                Some(hint) => format!(
+                    "Stream Mix routed to {device_name} — select \"{hint}\" as Input Device in Discord or OBS."
+                ),
+                None => format!("Stream Mix routed to {device_name}."),
+            };
+            self.push_toast(msg, ToastKind::Success, cx);
+        }
+    }
+
+    pub(crate) fn open_vb_cable_page(&mut self, cx: &mut Context<Self>) {
+        const URL: &str = "https://vb-audio.com/Cable/";
+        #[cfg(windows)]
+        let res = {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            Command::new("cmd")
+                .args(["/C", "start", "", URL])
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn()
+        };
+        #[cfg(target_os = "macos")]
+        let res = Command::new("open").arg(URL).spawn();
+        #[cfg(all(not(windows), not(target_os = "macos")))]
+        let res = Command::new("xdg-open").arg(URL).spawn();
+
+        match res {
+            Ok(_) => self.push_toast(
+                "Opened vb-audio.com/Cable/ — install VB-Cable, then click Refresh Devices.",
+                ToastKind::Info,
+                cx,
+            ),
+            Err(err) => self.push_toast(
+                format!("Couldn't open VB-Cable download page: {err}"),
+                ToastKind::Error,
+                cx,
+            ),
+        }
+    }
+
     // --- Master bus actions ---
 
     pub(crate) fn set_bus_gain(&mut self, bus: BananaBus, gain_db: f32, cx: &mut Context<Self>) {

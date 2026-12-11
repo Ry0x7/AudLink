@@ -13,6 +13,7 @@ use gpui::{
 };
 use tracing::warn;
 
+use crate::audio::app_routing::{classify_virtual_sink, detect_virtual_sink_summary};
 use crate::domain::models::{
     AudioDeviceInfo, AudioDirection, BananaBus, ChannelKind, InputChannelMode, MixerState,
     VoicePreset,
@@ -32,22 +33,11 @@ use crate::ui::theme::{
 
 /// True when an endpoint is a virtual loopback / software cable rather than physical DAC/headphones/speakers.
 pub(crate) fn is_virtual_endpoint(dev: &AudioDeviceInfo) -> bool {
-    if dev.is_elgato_virtual {
+    if classify_virtual_sink(dev).is_some() {
         return true;
     }
     let lower = dev.name.to_ascii_lowercase();
-    [
-        "audlink",
-        "wave link",
-        "elgato virtual",
-        "vb-audio",
-        "voicemeeter",
-        "cable input",
-        "cable output",
-        "virtual audio",
-    ]
-    .iter()
-    .any(|kw| lower.contains(kw))
+    lower.contains("vb-audio") || lower.contains("virtual audio") || lower.contains("cable output")
 }
 
 /// Splits devices into `(physical_first, virtual_endpoints)` preserving enumeration order within each group.
@@ -905,12 +895,65 @@ impl MixerView {
                 },
             ));
 
+        let sink_summary = detect_virtual_sink_summary(&self.devices);
+        let has_virtual_sink = sink_summary.recommended_discord_output.is_some();
+        let (sink_color, sink_text) = match &sink_summary.recommended_discord_output {
+            Some((_, provider)) => {
+                let hint = sink_summary
+                    .discord_capture_hint()
+                    .unwrap_or_else(|| provider.label().to_owned());
+                (
+                    p.mint,
+                    format!(
+                        "Discord MicFX ready ({}) — route Stream Mix in Routing & pick \"{hint}\" in Discord.",
+                        provider.label()
+                    ),
+                )
+            }
+            None => (
+                p.ink3,
+                "Zero-Driver mode active · Optional: get free WHQL VB-Cable in Routing for Discord MicFX."
+                    .to_owned(),
+            ),
+        };
+        let sink_badge = div()
+            .flex_none()
+            .px(px(10.0))
+            .py(px(7.0))
+            .rounded(px(RADIUS_CONTROL))
+            .bg(p.inset)
+            .border_1()
+            .border_color(if has_virtual_sink {
+                alpha(p.mint, 0.35)
+            } else {
+                p.subtle
+            })
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .size(px(6.0))
+                    .flex_none()
+                    .rounded(px(RADIUS_PILL))
+                    .bg(sink_color),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .text_size(px(11.0))
+                    .text_color(p.ink2)
+                    .child(sink_text),
+            );
+
         div()
             .flex()
             .flex_col()
             .gap(px(12.0))
             .child(mic_list)
             .child(xlr_card)
+            .child(sink_badge)
     }
 
     /// Step 3: Workspace Mode (Simple Recommended vs Pro) + explicit opt-in Voicemeeter A1–B2 box.
@@ -1165,6 +1208,33 @@ mod tests {
                 channels: 2,
             },
             AudioDeviceInfo {
+                id: "virt-vb".into(),
+                name: "CABLE Input (VB-Audio Virtual Cable)".into(),
+                direction: AudioDirection::Output,
+                is_default: false,
+                is_elgato_virtual: false,
+                sample_rate: 48_000,
+                channels: 2,
+            },
+            AudioDeviceInfo {
+                id: "virt-vm".into(),
+                name: "VoiceMeeter Input (VB-Audio VoiceMeeter VAIO)".into(),
+                direction: AudioDirection::Output,
+                is_default: false,
+                is_elgato_virtual: false,
+                sample_rate: 48_000,
+                channels: 2,
+            },
+            AudioDeviceInfo {
+                id: "virt-sonar".into(),
+                name: "SteelSeries Sonar - Gaming (SteelSeries Sonar Virtual Audio Device)".into(),
+                direction: AudioDirection::Output,
+                is_default: false,
+                is_elgato_virtual: false,
+                sample_rate: 48_000,
+                channels: 2,
+            },
+            AudioDeviceInfo {
                 id: "out-1".into(),
                 name: "Speakers (Realtek)".into(),
                 direction: AudioDirection::Output,
@@ -1213,8 +1283,11 @@ mod tests {
                 .collect::<Vec<_>>(),
         );
         assert_eq!(phys.len(), 2);
-        assert_eq!(virt.len(), 1);
-        assert_eq!(virt[0].id, "virt-1");
+        assert_eq!(virt.len(), 4);
+        assert_eq!(
+            virt.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(),
+            vec!["virt-1", "virt-vb", "virt-vm", "virt-sonar"]
+        );
 
         let dir = tempfile::tempdir().expect("tempdir");
         let marker = dir.path().join(".audlink-data").join("onboarded");
