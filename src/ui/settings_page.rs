@@ -1,0 +1,973 @@
+//! Apple macOS System Settings-style Settings page backed by `UserSettings` (atomic JSON save).
+
+use std::path::Path;
+use std::rc::Rc;
+
+use gpui::{
+    div, prelude::*, px, Context, Div, ElementId, FontWeight, IntoElement, MouseButton, Stateful,
+};
+
+use crate::domain::models::AudioDirection;
+use crate::plugins::default_scan_dirs;
+use crate::system::hotkeys::format_hotkey_label;
+use crate::system::settings::{HotkeyAction, ThemeId};
+use crate::ui::controls::{
+    button, icon_button, primary_button, segmented, switch, text_input, toggle_pill, TextFieldId,
+    ViewAction,
+};
+use crate::ui::icons::{
+    icon, CHECK, CHEVRON_DOWN, FOLDER, GEAR, PLUS, REFRESH, SPARKLES, SPEAKERS_DUAL, TRASH,
+};
+use crate::ui::mixer_view::MixerView;
+use crate::ui::overlays::PopoverKind;
+use crate::ui::theme::{
+    alpha, device_display_name, tabular_nums, Palette, UiMode, RADIUS_CARD, RADIUS_CONTROL,
+    RADIUS_PILL,
+};
+
+const SAMPLE_RATE_CHOICES: [(u32, &str); 3] =
+    [(44_100, "44.1 kHz"), (48_000, "48 kHz"), (96_000, "96 kHz")];
+const BUFFER_FRAME_CHOICES: [u32; 3] = [128, 256, 512];
+
+fn settings_group(title: &'static str, p: &Palette) -> Div {
+    div()
+        .p(px(16.0))
+        .rounded(px(RADIUS_CARD))
+        .bg(p.card)
+        .border_1()
+        .border_color(p.hairline)
+        .flex()
+        .flex_col()
+        .gap(px(12.0))
+        .child(
+            div()
+                .text_size(px(13.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(p.ink)
+                .child(title),
+        )
+}
+
+fn setting_row(
+    title: &'static str,
+    subtitle: impl Into<gpui::SharedString>,
+    control: impl IntoElement,
+    p: &Palette,
+) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(16.0))
+        .py(px(4.0))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.ink)
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(p.ink3)
+                        .child(subtitle.into()),
+                ),
+        )
+        .child(control)
+}
+
+impl MixerView {
+    pub(crate) fn render_settings_page(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let p = self.palette();
+        let s = &self.settings;
+
+        let header = div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .size(px(34.0))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(9.0))
+                    .bg(alpha(p.blue, 0.14))
+                    .child(icon(GEAR, 18.0, p.blue)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .text_size(px(17.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Settings"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(p.ink2)
+                            .child("Saved automatically to AudLink settings.json"),
+                    ),
+            );
+
+        // 1. Windows Startup & System Tray
+        let startup_card = settings_group("Windows Startup & System Tray", &p)
+            .child(setting_row(
+                "Launch AudLink at Windows startup",
+                "Registers AudLink under current-user login items",
+                switch(
+                    "set-launch-startup",
+                    s.launch_at_startup,
+                    p.blue,
+                    &p,
+                    cx,
+                    |view, cx| view.set_launch_at_startup(!view.settings.launch_at_startup, cx),
+                ),
+                &p,
+            ))
+            .child(setting_row(
+                "Start minimized to tray",
+                "Launch silently in the notification area without opening the main window",
+                switch(
+                    "set-start-min",
+                    s.start_minimized,
+                    p.blue,
+                    &p,
+                    cx,
+                    |view, cx| view.set_start_minimized(!view.settings.start_minimized, cx),
+                ),
+                &p,
+            ))
+            .child(div().h(px(1.0)).w_full().bg(p.subtle))
+            .child(setting_row(
+                "Minimize to system tray",
+                "Hide AudLink to the tray when clicking the minimize button",
+                switch(
+                    "set-min-tray",
+                    s.minimize_to_tray,
+                    p.blue,
+                    &p,
+                    cx,
+                    |view, cx| {
+                        view.settings.minimize_to_tray = !view.settings.minimize_to_tray;
+                        view.save_user_settings();
+                        cx.notify();
+                    },
+                ),
+                &p,
+            ))
+            .child(setting_row(
+                "Close button minimizes to tray",
+                "Keep mixing in the background when closing the window (Quit from tray menu to exit)",
+                switch(
+                    "set-close-tray",
+                    s.close_to_tray,
+                    p.blue,
+                    &p,
+                    cx,
+                    |view, cx| {
+                        view.settings.close_to_tray = !view.settings.close_to_tray;
+                        view.save_user_settings();
+                        cx.notify();
+                    },
+                ),
+                &p,
+            ));
+
+        // 2. Audio Engine
+        let mut sr_row = div().flex().items_center().gap(px(6.0));
+        for (rate, label) in SAMPLE_RATE_CHOICES {
+            sr_row = sr_row.child(
+                toggle_pill(
+                    ElementId::Name(format!("set-sr-{rate}").into()),
+                    label,
+                    self.draft_sample_rate == rate,
+                    p.blue,
+                    &p,
+                )
+                .h(px(26.0))
+                .px(px(10.0))
+                .font_features(tabular_nums())
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    view.draft_sample_rate = rate;
+                    cx.notify();
+                })),
+            );
+        }
+
+        let mut buf_row = div().flex().items_center().gap(px(6.0));
+        for frames in BUFFER_FRAME_CHOICES {
+            let ms = (frames as f32 / self.draft_sample_rate.max(1) as f32) * 1000.0;
+            buf_row = buf_row.child(
+                toggle_pill(
+                    ElementId::Name(format!("set-buf-{frames}").into()),
+                    format!("{frames} ({ms:.1} ms)"),
+                    self.draft_buffer_frames == frames,
+                    p.blue,
+                    &p,
+                )
+                .h(px(26.0))
+                .px(px(10.0))
+                .font_features(tabular_nums())
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    view.draft_buffer_frames = frames;
+                    cx.notify();
+                })),
+            );
+        }
+
+        let engine_dirty = self.draft_sample_rate != self.state.engine.sample_rate
+            || self.draft_buffer_frames != self.state.engine.buffer_frames
+            || self.draft_exclusive_mode != self.state.engine.exclusive_mode;
+
+        let engine_card = settings_group("Audio Engine", &p)
+            .child(setting_row(
+                "Sample Rate",
+                format!("Active: {} Hz", self.engine_status.sample_rate),
+                sr_row,
+                &p,
+            ))
+            .child(setting_row(
+                "Buffer Size",
+                format!("Active: {} frames", self.engine_status.buffer_frames),
+                buf_row,
+                &p,
+            ))
+            .child(setting_row(
+                "Exclusive Mode (WASAPI)",
+                "Lower latency direct hardware access; disables shared desktop playback on that endpoint",
+                switch(
+                    "set-exclusive",
+                    self.draft_exclusive_mode,
+                    p.amber,
+                    &p,
+                    cx,
+                    |view, cx| {
+                        view.draft_exclusive_mode = !view.draft_exclusive_mode;
+                        cx.notify();
+                    },
+                ),
+                &p,
+            ))
+            .child(
+                div()
+                    .pt(px(4.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_features(tabular_nums())
+                            .text_color(p.ink3)
+                            .child(format!(
+                                "Backend: {} · Control API {}",
+                                self.engine_status.backend_name, self.config.bind_addr
+                            )),
+                    )
+                    .child(
+                        primary_button("set-apply-engine", "Apply Engine Settings", &p)
+                            .when(!engine_dirty, |d| d.opacity(0.72))
+                            .on_click(
+                                cx.listener(|view, _, _, cx| view.apply_engine_settings(cx)),
+                            ),
+                    ),
+            );
+
+        // 2b. Listening, Dual Output & Audiophile Mode
+        let outputs = self.devices_in(AudioDirection::Output);
+        let secondary_name = device_display_name(
+            s.secondary_speakers_device_id.as_deref(),
+            &outputs,
+            "Disabled (Single Output)",
+        );
+        let secondary_picker = Self::popover_opener(
+            div()
+                .id("set-sec-speakers")
+                .w(px(230.0))
+                .h(px(28.0))
+                .px(px(10.0))
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .rounded(px(RADIUS_CONTROL))
+                .bg(p.elevated)
+                .border_1()
+                .border_color(p.hairline)
+                .cursor_pointer()
+                .hover(|st| st.bg(p.hover))
+                .child(icon(SPEAKERS_DUAL, 14.0, p.blue))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .text_size(px(12.0))
+                        .text_color(p.ink)
+                        .child(secondary_name),
+                )
+                .child(icon(CHEVRON_DOWN, 11.0, p.ink3)),
+            PopoverKind::SecondarySpeakers,
+            cx,
+        );
+
+        let listening_card = settings_group("Listening & Dual Output", &p)
+            .child(setting_row(
+                "Audiophile Mode",
+                "Bit-transparent 0 dB listening: bypasses coloration on music/listening channels, prefers 48/96 kHz low-jitter playback & optional Exclusive WASAPI",
+                switch(
+                    "set-audiophile",
+                    s.audiophile_mode,
+                    p.mint,
+                    &p,
+                    cx,
+                    |view, cx| view.set_audiophile_mode(!view.settings.audiophile_mode, cx),
+                ),
+                &p,
+            ))
+            .child(div().h(px(1.0)).w_full().bg(p.subtle))
+            .child(setting_row(
+                "Secondary Speakers (Headset / IEM + Speakers)",
+                "Enable instant 1-click IEM | Speakers | Both switching in the Master Dock",
+                secondary_picker,
+                &p,
+            ));
+
+        // 3. VST Plugin Scan Folders
+        let mut default_dirs_col = div().flex().flex_col().gap(px(4.0));
+        for dir in default_scan_dirs() {
+            let exists = dir.is_dir();
+            default_dirs_col = default_dirs_col.child(
+                div()
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .rounded(px(RADIUS_CONTROL - 1.0))
+                    .bg(p.inset)
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(div().size(px(6.0)).rounded(px(RADIUS_PILL)).bg(if exists {
+                        p.mint
+                    } else {
+                        p.ink3
+                    }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .text_size(px(11.5))
+                            .text_color(if exists { p.ink2 } else { p.ink3 })
+                            .child(dir.display().to_string()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(p.ink3)
+                            .child(if exists { "Default" } else { "Not found" }),
+                    ),
+            );
+        }
+
+        let mut custom_dirs_col = div().flex().flex_col().gap(px(4.0));
+        for (idx, path) in s.vst_scan_paths.iter().enumerate() {
+            let exists = Path::new(path).is_dir();
+            let path_rm = path.clone();
+            custom_dirs_col = custom_dirs_col.child(
+                div()
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .rounded(px(RADIUS_CONTROL - 1.0))
+                    .bg(p.inset)
+                    .border_1()
+                    .border_color(p.subtle)
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(div().size(px(6.0)).rounded(px(RADIUS_PILL)).bg(if exists {
+                        p.blue
+                    } else {
+                        p.amber
+                    }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .text_size(px(12.0))
+                            .text_color(p.ink)
+                            .child(path.clone()),
+                    )
+                    .child(
+                        icon_button(
+                            ElementId::Name(format!("set-vst-rm-{idx}").into()),
+                            TRASH,
+                            p.ink3,
+                            &p,
+                        )
+                        .size(px(24.0))
+                        .hover(|s| s.bg(alpha(p.red, 0.14)))
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            view.remove_vst_scan_path(&path_rm, cx);
+                        })),
+                    ),
+            );
+        }
+
+        let vst_card = settings_group("VST / CLAP Plugin Scan Folders", &p)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(div().flex_1().child(text_input(
+                        "set-vst-path-input",
+                        TextFieldId::VstScanPath,
+                        &self.vst_path_draft,
+                        r"Add custom plugin folder (e.g. D:\Audio\VST3)",
+                        Some(FOLDER),
+                        self.focused_field == Some(TextFieldId::VstScanPath),
+                        &p,
+                        cx,
+                    )))
+                    .child(
+                        button("set-vst-add", Some(PLUS), "Add Folder", &p)
+                            .on_click(cx.listener(|view, _, _, cx| view.add_vst_scan_path(cx))),
+                    )
+                    .child(
+                        button(
+                            "set-vst-rescan",
+                            Some(REFRESH),
+                            if self.scanning_plugins {
+                                "Scanning..."
+                            } else {
+                                "Rescan All Plugins"
+                            },
+                            &p,
+                        )
+                        .on_click(cx.listener(|view, _, _, cx| view.scan_plugins_async(cx))),
+                    ),
+            )
+            .when(!s.vst_scan_paths.is_empty(), |d| {
+                d.child(
+                    div()
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.ink3)
+                        .child("Custom Folders"),
+                )
+                .child(custom_dirs_col)
+            })
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.ink3)
+                    .child("Standard System Folders"),
+            )
+            .child(default_dirs_col);
+
+        // 4. Recordings Folder
+        let rec_dir = self.recordings_dir().display().to_string();
+        let recordings_card = settings_group("Recordings", &p).child(setting_row(
+            "Recordings Folder",
+            rec_dir,
+            button("set-open-rec", Some(FOLDER), "Open Recordings Folder", &p)
+                .on_click(cx.listener(|view, _, _, cx| view.open_recordings_folder(cx))),
+            &p,
+        ));
+
+        // 5. Global Keybinds
+        let core_actions: [(HotkeyAction, &str, &str); 6] = [
+            (
+                HotkeyAction::ToggleMicMute,
+                "Toggle Mic Mute",
+                "Mutes or unmutes your Microphone on Stream Mix",
+            ),
+            (
+                HotkeyAction::CycleAudition,
+                "Cycle Audition Mix",
+                "Cycles headphone monitoring: My Mix -> Stream -> Both",
+            ),
+            (
+                HotkeyAction::CycleDualOutput,
+                "Cycle Dual Output",
+                "Cycles speakers/headset output: IEM -> Speakers -> Both",
+            ),
+            (
+                HotkeyAction::ToggleRecording,
+                "Start / Stop Recording",
+                "Starts or stops the WAV tape recorder immediately",
+            ),
+            (
+                HotkeyAction::ToggleMiniMode,
+                "Toggle Mini Mode",
+                "Switches between compact 400×560 mini console and full studio",
+            ),
+            (
+                HotkeyAction::ShowHideWindow,
+                "Show / Hide AudLink",
+                "Shows or hides AudLink from any fullscreen app",
+            ),
+        ];
+
+        let render_keybind_row = |idx_tag: String,
+                                  action: HotkeyAction,
+                                  title: String,
+                                  subtitle: String,
+                                  cx: &mut Context<Self>| {
+            let entry = s.keybinds.iter().find(|k| k.action == action);
+            let bound = entry.is_some_and(|e| e.vk != 0);
+            let recording = self.recording_hotkey == Some(action);
+            let pill_text = if recording {
+                "Press shortcut… (Esc to cancel)".to_owned()
+            } else if let Some(e) = entry.filter(|e| e.vk != 0) {
+                if e.label.trim().is_empty() {
+                    format_hotkey_label(e.modifiers, e.vk)
+                } else {
+                    e.label.clone()
+                }
+            } else {
+                "Click to Record".to_owned()
+            };
+
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .py(px(5.0))
+                .px(px(10.0))
+                .rounded(px(RADIUS_CONTROL))
+                .bg(if recording {
+                    alpha(p.blue, 0.08)
+                } else {
+                    p.inset
+                })
+                .border_1()
+                .border_color(if recording {
+                    alpha(p.blue, 0.45)
+                } else {
+                    p.subtle
+                })
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.0))
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.ink)
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(px(11.0))
+                                .text_color(p.ink3)
+                                .child(subtitle),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .id(ElementId::Name(format!("set-hk-rec-{idx_tag}").into()))
+                                .h(px(28.0))
+                                .px(px(10.0))
+                                .min_w(px(118.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(RADIUS_CONTROL))
+                                .text_size(px(11.5))
+                                .font_features(tabular_nums())
+                                .font_weight(if recording || bound {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::MEDIUM
+                                })
+                                .cursor_pointer()
+                                .map(|d| {
+                                    if recording {
+                                        d.bg(alpha(p.blue, 0.18))
+                                            .border_1()
+                                            .border_color(p.blue)
+                                            .text_color(p.blue)
+                                    } else if bound {
+                                        d.bg(p.elevated)
+                                            .border_1()
+                                            .border_color(p.hairline)
+                                            .text_color(p.ink)
+                                            .hover(|st| st.bg(p.hover))
+                                    } else {
+                                        d.bg(p.card)
+                                            .border_1()
+                                            .border_color(p.subtle)
+                                            .text_color(p.ink3)
+                                            .hover(|st| st.bg(p.hover).text_color(p.ink2))
+                                    }
+                                })
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(move |view, _, _, cx| {
+                                    view.start_recording_hotkey(action, cx);
+                                }))
+                                .child(pill_text),
+                        )
+                        .when(bound, |d| {
+                            d.child(
+                                button(
+                                    ElementId::Name(format!("set-hk-clr-{idx_tag}").into()),
+                                    None,
+                                    "Clear",
+                                    &p,
+                                )
+                                .h(px(28.0))
+                                .px(px(8.0))
+                                .text_color(p.ink2)
+                                .on_click(cx.listener(
+                                    move |view, _, _, cx| {
+                                        view.clear_hotkey(action, cx);
+                                    },
+                                )),
+                            )
+                        }),
+                )
+        };
+
+        let mut keybinds_list = div().flex().flex_col().gap(px(5.0));
+        for (idx, (action, title, subtitle)) in core_actions.into_iter().enumerate() {
+            keybinds_list = keybinds_list.child(render_keybind_row(
+                format!("core-{idx}"),
+                action,
+                title.to_owned(),
+                subtitle.to_owned(),
+                cx,
+            ));
+        }
+        keybinds_list = keybinds_list.child(
+            div()
+                .pt(px(6.0))
+                .pb(px(2.0))
+                .text_size(px(11.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(p.ink3)
+                .child("Soundboard Pads (1–6)"),
+        );
+        for pad_idx in 0u8..6 {
+            let pad_sub = self
+                .sound_pads
+                .get(usize::from(pad_idx))
+                .map(|pad| format!("Triggers \"{}\"", pad.name))
+                .unwrap_or_else(|| "Unassigned soundboard slot".to_owned());
+            keybinds_list = keybinds_list.child(render_keybind_row(
+                format!("pad-{pad_idx}"),
+                HotkeyAction::TriggerSoundPad(pad_idx),
+                format!("Soundboard Pad {}", pad_idx + 1),
+                pad_sub,
+                cx,
+            ));
+        }
+
+        let keybinds_card = div()
+            .p(px(16.0))
+            .rounded(px(RADIUS_CARD))
+            .bg(p.card)
+            .border_1()
+            .border_color(p.hairline)
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_size(px(13.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.ink)
+                                    .child("Global Keybinds"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(p.ink3)
+                                    .child("Click any pill to record a system-wide Windows shortcut (active even while gaming)"),
+                            ),
+                    )
+                    .child(
+                        button("set-hk-reset", Some(REFRESH), "Reset Defaults", &p)
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.reset_hotkeys_to_defaults(cx);
+                            })),
+                    ),
+            )
+            .child(keybinds_list);
+
+        // 6. Appearance (6-Theme Swatch Gallery) & Workspace
+        let active_theme = s.effective_theme();
+        let make_theme_card = |theme: ThemeId, cx: &mut Context<Self>| {
+            let selected = active_theme == theme;
+            let preview = Palette::for_theme(theme);
+            div()
+                .id(ElementId::Name(format!("set-theme-{theme:?}").into()))
+                .flex_1()
+                .min_w(px(155.0))
+                .p(px(10.0))
+                .rounded(px(RADIUS_CONTROL + 2.0))
+                .bg(if selected {
+                    alpha(p.blue, 0.12)
+                } else {
+                    p.inset
+                })
+                .border_1()
+                .border_color(if selected { p.blue } else { p.hairline })
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .cursor_pointer()
+                .hover(|st| {
+                    st.bg(if selected {
+                        alpha(p.blue, 0.16)
+                    } else {
+                        p.hover
+                    })
+                })
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |view, _, _, cx| view.set_theme(theme, cx)))
+                .child(
+                    // Miniature live palette preview bar with 3 accent dots
+                    div()
+                        .w_full()
+                        .h(px(30.0))
+                        .px(px(8.0))
+                        .rounded(px(7.0))
+                        .bg(preview.canvas)
+                        .border_1()
+                        .border_color(preview.hairline)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .w(px(42.0))
+                                .h(px(14.0))
+                                .rounded(px(4.0))
+                                .bg(preview.card)
+                                .border_1()
+                                .border_color(preview.hairline),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .child(
+                                    div()
+                                        .size(px(9.0))
+                                        .rounded(px(RADIUS_PILL))
+                                        .bg(preview.blue),
+                                )
+                                .child(
+                                    div()
+                                        .size(px(9.0))
+                                        .rounded(px(RADIUS_PILL))
+                                        .bg(preview.mint),
+                                )
+                                .child(
+                                    div()
+                                        .size(px(9.0))
+                                        .rounded(px(RADIUS_PILL))
+                                        .bg(preview.amber),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(p.ink)
+                                        .child(theme.display_name()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.0))
+                                        .text_color(p.ink3)
+                                        .child(if theme.is_dark() { "Dark" } else { "Light" }),
+                                ),
+                        )
+                        .when(selected, |d| {
+                            d.child(
+                                div()
+                                    .size(px(18.0))
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(RADIUS_PILL))
+                                    .bg(p.blue)
+                                    .child(icon(CHECK, 11.0, p.white)),
+                            )
+                        }),
+                )
+        };
+
+        let theme_gallery = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.ink)
+                            .child("Studio Theme"),
+                    )
+                    .child(div().text_size(px(11.5)).text_color(p.ink3).child(
+                        "6 curated high-contrast studio surfaces — live preview and instant switch",
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap(px(8.0))
+                    .child(make_theme_card(ThemeId::ObsidianPro, cx))
+                    .child(make_theme_card(ThemeId::StudioLight, cx))
+                    .child(make_theme_card(ThemeId::MidnightSlate, cx)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap(px(8.0))
+                    .child(make_theme_card(ThemeId::WarmCarbon, cx))
+                    .child(make_theme_card(ThemeId::EmeraldConsole, cx))
+                    .child(make_theme_card(ThemeId::RosewoodStudio, cx)),
+            );
+
+        let simple_act: ViewAction = Rc::new(|v, cx| v.set_ui_mode(UiMode::Simple, cx));
+        let pro_act: ViewAction = Rc::new(|v, cx| v.set_ui_mode(UiMode::Pro, cx));
+        let vert_act: ViewAction = Rc::new(|v, cx| v.set_horizontal_mixer(false, cx));
+        let horiz_act: ViewAction = Rc::new(|v, cx| v.set_horizontal_mixer(true, cx));
+
+        let appearance_card = settings_group("Appearance & Workspace", &p)
+            .child(theme_gallery)
+            .child(div().h(px(1.0)).w_full().bg(p.subtle))
+            .child(setting_row(
+                "Workspace Mode",
+                "Simple shows plain-English % sliders and presets; Pro unlocks dB readouts, Solo, Mono, Focusrite XLR input routing, and full DSP",
+                segmented(
+                    "set-ui-mode",
+                    vec![
+                        ("Simple".into(), !self.is_pro(), simple_act),
+                        ("Pro".into(), self.is_pro(), pro_act),
+                    ],
+                    &p,
+                    cx,
+                ),
+                &p,
+            ))
+            .child(setting_row(
+                "Mixer Layout",
+                "Choose vertical console strips or stacked full-width horizontal channel cards",
+                segmented(
+                    "set-mixer-layout",
+                    vec![
+                        ("Vertical".into(), !s.horizontal_mixer, vert_act),
+                        ("Horizontal".into(), s.horizontal_mixer, horiz_act),
+                    ],
+                    &p,
+                    cx,
+                ),
+                &p,
+            ))
+            .child(div().h(px(1.0)).w_full().bg(p.subtle))
+            .child(setting_row(
+                "Voicemeeter Bus Matrix (A1–A3 / B1–B2)",
+                "Opt-in: displays A1–A3 / B1–B2 switches on channel strips and independent A2/A3/B2 outputs in the Master Dock",
+                switch(
+                    "set-voicemeeter-mode",
+                    s.voicemeeter_mode,
+                    p.amber,
+                    &p,
+                    cx,
+                    |view, cx| view.set_voicemeeter_mode(!view.settings.voicemeeter_mode, cx),
+                ),
+                &p,
+            ))
+            .child(setting_row(
+                "Setup Wizard",
+                "Re-configure headphones/speakers, Audiophile Mode, microphone XLR channel, and workspace mode",
+                button("set-rerun-wiz", Some(SPARKLES), "Re-run Setup Wizard", &p)
+                    .on_click(cx.listener(|view, _, _, cx| view.open_onboarding(cx))),
+                &p,
+            ));
+
+        div()
+            .id("settings-page")
+            .flex_1()
+            .min_h(px(0.0))
+            .w_full()
+            .overflow_y_scroll()
+            .p(px(20.0))
+            .flex()
+            .flex_col()
+            .gap(px(16.0))
+            .child(header)
+            .child(startup_card)
+            .child(engine_card)
+            .child(listening_card)
+            .child(keybinds_card)
+            .child(vst_card)
+            .child(recordings_card)
+            .child(appearance_card)
+    }
+}

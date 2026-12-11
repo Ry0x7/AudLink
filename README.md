@@ -1,5 +1,166 @@
-<img src="assets/icon.svg" width="64" height="64" alt="">
+<div align="center">
+  <img src="assets/audlink.svg" alt="AudLink Horizon Cut Logo" width="112" height="112" />
+  <h1>AudLink</h1>
+  <p><strong>Ultra-fast, lightweight Rust + GPUI studio audio mixer, per-app router, and spatial DSP engine for Windows.</strong></p>
+  <p>A 100% standalone native replacement for Elgato Wave Link &amp; Voicemeeter — single ~15 MB executable, ~65 MB RAM, zero idle CPU spin, no account or hardware lock-in.</p>
 
-# Audiorist
+  <p>
+    <a href="https://github.com/Ry0x7/AudLink/releases/latest"><img src="https://img.shields.io/badge/release-v0.1.0-0A84FF?style=flat-square" alt="Release v0.1.0" /></a>
+    <img src="https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-1E2430?style=flat-square&logo=windows&logoColor=white" alt="Windows 10/11 x64" />
+    <img src="https://img.shields.io/badge/stack-Rust%20%2B%20GPUI%200.3-DEA584?style=flat-square&logo=rust&logoColor=black" alt="Rust + GPUI 0.3" />
+    <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-30D158?style=flat-square" alt="MIT License" /></a>
+    <a href="https://Ry0x7.github.io/AudLink/"><img src="https://img.shields.io/badge/website-Live%20Site-5E5CE6?style=flat-square" alt="Live Website" /></a>
+    <a href="https://github.com/sponsors/Ry0x7"><img src="https://img.shields.io/badge/Sponsor-GitHub-EA4AAA?style=flat-square&logo=githubsponsors&logoColor=white" alt="GitHub Sponsors" /></a>
+    <a href="https://ko-fi.com/Ry0x7"><img src="https://img.shields.io/badge/Support-Ko--fi-FF5E5B?style=flat-square&logo=kofi&logoColor=white" alt="Ko-fi" /></a>
+  </p>
+</div>
 
-Created in [Chryypt-OS](https://github.com/Ry0x7/Chryypt-OS).
+---
+
+## Why AudLink?
+
+| Feature | **AudLink** | Elgato Wave Link | Voicemeeter Banana |
+| :--- | :---: | :---: | :---: |
+| **No Hardware Lock-In** | Any mic, DAC, IEM, or speakers | Requires Elgato Wave / Stream Deck+ | Any device |
+| **Per-App Capture Without Virtual Cables** | Native Windows `PROCESS_LOOPBACK` | Kernel driver required | Kernel driver required |
+| **Wave Link-Style Per-App Auto-Isolation** | WinRT `AudioPolicyConfig` + VAD/Wave endpoints | Built-in | Manual Windows Sound routing |
+| **Native VST3 / VST2 / CLAP Plugin Rack** | Native `HWND` editors (VST3, VST2, CLAP) | VST3 / AU | External host (Cantabile / Minihost) |
+| **Built-In Spatial / 8D Audio & FFT Spectrum** | 3D Binaural, Crossfeed, 8D Orbit, 32-band FFT | No | No |
+| **Multi-Bus + Custom Mixes** | `A1`–`A3`, `B1`–`B2` + up to 8 Custom Mixes | Monitor + Stream | `A1`–`A3`, `B1`–`B2` |
+| **UI & Footprint** | Native Rust + GPUI (~15 MB exe, ~65 MB RAM) | Qt / Web (~250+ MB RAM) | Legacy GDI UI |
+| **Local HTTP + WebSocket Control API** | Built-in Axum API (`127.0.0.1:1824`) | Local WebSocket | MacroButtons / VBAN |
+| **License** | **MIT Open Source** | Proprietary | Donationware |
+
+## Key Features
+
+- **100% Standalone Per-App Capture & Multi-Device WASAPI**: Capture any running Windows application directly via `PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE` / `EXCLUDE_TARGET_PROCESS_TREE`, with optional Wave Link-style `AudioPolicyConfig` virtual-sink auto-isolation, Focusrite/XLR `MonoLeft` Ch 1 extraction, 20 ms `JitterQueue` drift smoothing, echo-safe studio defaults, Dual Physical Output (`Out: IEM/Headset | Speakers | Both`), 3-way `Hearing: My Mix | Stream | Both` audition, opt-in Voicemeeter Bus Mode (`A1`–`A3`, `B1`–`B2`), and up to `8` dynamic Custom Mixes.
+- **Zero-Allocation Real-Time DSP & Spatial/8D Audio**: Per-channel RNNoise (`nnnoiseless`, 48 kHz 480-sample framing), HPF + 8-band visual parametric EQ with live 32-band logarithmic FFT spectrum backdrop, split-band De-Esser, 2D Intellipan (`Color`/`Position`) & Mono downmix, 3D Binaural Spatializer / Audiophile Crossfeed / 8D Auto-Orbit (`<120 Hz` bass mono) with interactive 360° Radar, Noise Gate, Feed-Forward Compressor, Brickwall Peak Limiter, and 5 one-click Voice Presets (`Natural`, `Broadcast`, `Podcast Warm`, `Crisp Clear`, `Quiet Room`).
+- **Native VST3 / VST2 / CLAP Hosting**: Scan and run stereo plugins in-process with dedicated STA Win32 `HWND` plugin editor windows and output sanitization (`±4.0` NaN/Inf/subnormal clamp) — tested live with `Elgato VST3`, `MuseFX`, `MONOCORE`, and `Cockos ReaPlugs`.
+- **Apple-Pro GPUI 0.3 Studio Console**: 6 curated studio themes (`Obsidian Pro`, `Studio Light`, `Midnight Slate`, `Warm Carbon`, `Emerald Console`, `Rosewood Studio`), anti-aliased sub-pixel ballistic `gpui::canvas` stereo meters, collapsible sidebar across 6 pages (`Mixer`, `Soundboard`, `Recorder`, `Effects & Plugins`, `Routing`, `Settings`), Vertical/Horizontal Mixer layouts, 1-click `Mini Mode` (`400×560`), 64×64 HD `.exe` app logos, Dual-Output & Audiophile Setup Wizard, Soundboard, lock-free 16-bit WAV Tape Recorder, zero-polling Win32 Global Hotkeys (`RegisterHotKey` + Keybind Recorder), System Tray, `--minimized` launch, Windows Startup (`HKCU\...\Run`), and zero idle CPU spin.
+- **Embedded Local Control API**: Tokio + Axum 0.8 REST & WebSocket server (`127.0.0.1:1824`) for Stream Deck, hotkeys, and desktop automation.
+
+## Quick Download & Install (Windows 10/11 x64)
+
+### Option 1: Portable Release (Recommended, No Admin Needed)
+
+Download `AudLink-0.1.0-win64-portable.zip` (or standalone `audlink.exe`) from [**GitHub Releases**](https://github.com/Ry0x7/AudLink/releases/latest), extract it, and run:
+
+```powershell
+# 1-line per-user install (%LOCALAPPDATA%\Programs\AudLink, Start Menu, optional Desktop + Startup):
+powershell -NoProfile -ExecutionPolicy Bypass -File .\install-audlink.ps1 -DesktopShortcut -Startup
+```
+
+Or download and install directly in PowerShell:
+
+```powershell
+$zip = "$env:TEMP\AudLink-portable.zip"; Invoke-WebRequest "https://github.com/Ry0x7/AudLink/releases/latest/download/AudLink-0.1.0-win64-portable.zip" -OutFile $zip; Expand-Archive $zip "$env:TEMP\AudLink" -Force; & "$env:TEMP\AudLink\install-audlink.ps1" -DesktopShortcut -Startup
+```
+
+Uninstall anytime via **Settings → Apps → AudLink** or `.\uninstall-audlink.ps1` (preserves `%LOCALAPPDATA%\AudLink` unless `-RemoveUserData` is passed).
+
+### Option 2: Build From Source
+
+Requires Rust stable + Visual Studio 2022 Build Tools (C++ workload & Windows SDK). Pass `-j 2` to keep workstation CPU usage responsive:
+
+```powershell
+git clone https://github.com/Ry0x7/AudLink.git
+cd AudLink
+
+# Build & run desktop console + System Tray + embedded HTTP/WS API
+cargo run --release -j 2
+
+# Launch minimized directly to the Windows System Tray
+cargo run --release -j 2 -- --minimized
+
+# Run headless control API server only (no desktop window)
+cargo run --release -j 2 -- --headless
+
+# Quality & test verification
+cargo fmt --check
+cargo clippy --all-targets -j 2 -- -D warnings
+cargo test -j 2 -- --test-threads=1
+
+# Build portable release archive
+powershell -NoProfile -ExecutionPolicy Bypass -File installer\build-installer.ps1
+```
+
+## Keyboard Shortcuts & Global Hotkeys
+
+| Shortcut | Scope | Action |
+| :--- | :--- | :--- |
+| `Space` | App | Toggle Monitor / Stream audition mix |
+| `M` | App | Toggle Monitor mute on selected channel |
+| `Shift+M` | App | Toggle Stream mute on selected channel |
+| `S` | App | Toggle Solo on selected channel (Monitor bus only) |
+| `L` | App | Toggle Linked Faders on selected channel |
+| `B` | App | Toggle DSP Bypass on selected channel |
+| `Up` / `Down` | App | Adjust selected channel Monitor gain (`±1.5 dB`) |
+| `Left` / `Right` | App | Select previous / next channel strip |
+| `Esc` | App | Dismiss active popover, `Sound FX` sheet, or setup wizard |
+| `Ctrl+Shift+M` | Global | Toggle Mic Mute *(rebindable in Settings)* |
+| `Ctrl+Shift+H` | Global | Toggle Audition Mix *(rebindable in Settings)* |
+| `Ctrl+Shift+O` | Global | Cycle Dual Output (`IEM/Headset` / `Speakers` / `Both`) |
+| `Ctrl+Shift+R` | Global | Start / Stop WAV Recording |
+| `Ctrl+Shift+W` | Global | Toggle Mini Mode (`400×560`) |
+| `Ctrl+Shift+A` | Global | Show / Hide AudLink from any fullscreen app |
+
+## Environment Variables (`AUDLINK_*`)
+
+All settings have safe local-first defaults and require zero secrets:
+
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `AUDLINK_BIND_ADDR` | `127.0.0.1:1824` | Local HTTP/WebSocket control API socket address |
+| `AUDLINK_AUDIO_BACKEND` | `auto` | Audio backend selector: `auto`, `wasapi`, or `mock` |
+| `AUDLINK_PROFILES_DIR` | *(unset: in-memory)* | Directory for atomic JSON profile files (`<name>.json`) |
+| `AUDLINK_HEADLESS` | `false` | Run without GPUI desktop window (`true`/`1`/`yes`/`on`, or `--headless`) |
+| `AUDLINK_SAMPLE_RATE` | `48000` | Sample rate in Hz (`44100`, `48000`, `88200`, `96000`, `192000`) |
+| `AUDLINK_BUFFER_FRAMES` | `256` | Audio buffer size in frames (`32..=4096`) |
+| `AUDLINK_LOG_FILTER` | `audlink=info,tower_http=info` | `tracing_subscriber` env-filter directive |
+
+## Local HTTP & WebSocket Control API
+
+AudLink embeds a local Axum 0.8 server on `http://127.0.0.1:1824` (errors serialize as `{ "error": { "code", "message", "field" } }`):
+
+| Method | Endpoint | Purpose |
+| :--- | :--- | :--- |
+| `GET` | `/health` | Liveness, version, active backend, running state, xrun count, channel count |
+| `GET` | `/api/v1/state` | Full `MixerState` snapshot |
+| `GET` | `/api/v1/devices`, `/api/v1/apps` | Enumerated WASAPI devices & live Windows apps with active audio sessions |
+| `GET`, `POST` | `/api/v1/channels`, `/from-app`, `/reorder` | List, create, auto-isolate per-app channels, or reorder strips |
+| `GET`, `PATCH`, `DELETE` | `/api/v1/channels/{id}` | Inspect, update (honoring `linked_faders`), or remove a channel |
+| `PUT`, `POST` | `/api/v1/channels/{id}/{source,dsp,spatial,preset}` | Bind source, replace DSP chain, configure Spatial/8D, or apply Voice Preset |
+| `GET`, `POST`, `PATCH`, `DELETE` | `/api/v1/mixes`, `/api/v1/buses/{bus}` | Manage dynamic Custom Mixes (up to 8) and `a1`–`a3` / `b1`–`b2` buses |
+| `GET`, `POST`, `PATCH`, `DELETE` | `/api/v1/plugins`, `/scan`, `/channels/{id}/plugins*` | Scan VST3/VST2/CLAP catalog, load slots, tweak params, open native `HWND` editor |
+| `GET`, `POST`, `DELETE` | `/api/v1/soundboard/*`, `/api/v1/recorder/*` | Trigger Soundboard pads; start/stop/list/preview/delete WAV recordings |
+| `PUT` | `/api/v1/master/{audition,dual-output}`, `/engine/config` | Switch audition bus, dual physical outputs, or sample rate/buffer size |
+| `GET`, `POST`, `PUT`, `DELETE` | `/api/v1/profiles*` | List, save, delete, and atomically restore named studio profiles |
+| `GET` | `/api/v1/ws` | Real-time `state`/`meter`/`event` stream + `ping`, `set_gain`, `toggle_mute`, `set_audition`, `activate_profile` |
+
+## Architecture Overview
+
+```text
+src/
+├── domain/   Pure typed mixer, bus, custom-mix, DSP, plugin, soundboard & recorder contracts + MixerService
+├── dsp/      Zero-allocation RNNoise, 8-band EQ, De-Esser, Intellipan, 3D/8D Spatial, Gate, Comp, Limiter, 32-band FFT
+├── plugins/  Native x64 VST3 / VST2 / CLAP scanner, non-blocking audio rack & dedicated STA HWND editor thread
+├── audio/    Standalone Windows WASAPI engine (PROCESS_LOOPBACK, AudioPolicyConfig, multi-output) + MockAudioBackend
+├── system/   Event-driven System Tray, Win32 Global Hotkeys, 64x64 .exe icon extractor, Startup & atomic settings.json
+├── storage/  InMemoryProfileRepository & atomic JsonFileProfileRepository
+├── api/      Embedded Tokio + Axum 0.8 REST & WebSocket server
+└── ui/       Event-driven GPUI 0.3 studio console (6 themes, 6 pages, Mini Mode, zero idle spin)
+```
+
+See [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) for full invariants, module details, and contracts.
+
+## Documentation & Community
+
+- [Live Website](https://Ry0x7.github.io/AudLink/) · [Architecture](./docs/ARCHITECTURE.md) · [Roadmap](./ROADMAP.md) · [Installer Guide](./installer/README.md) · [Optional Virtual Audio Driver](./drivers/audlink-vad/README.md)
+- [Contributing](./CONTRIBUTING.md) · [Security Policy](./SECURITY.md) · [License (MIT)](./LICENSE)
+
+## Support AudLink
+
+AudLink is free and open-source under the MIT License. If it saves you RAM, unlocks your DAC/IEMs, or powers your stream, consider supporting ongoing development:
+
+- **GitHub Sponsors**: [github.com/sponsors/Ry0x7](https://github.com/sponsors/Ry0x7)
+- **Ko-fi**: [ko-fi.com/Ry0x7](https://ko-fi.com/Ry0x7)

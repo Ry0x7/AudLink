@@ -1,0 +1,172 @@
+//! Non-blocking shared-mode capture streams: microphones, render-endpoint loopback,
+//! and Windows 10 2004+ per-process loopback (`AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK`).
+//!
+//! All three share one read path; open them on a COM MTA thread (the audio worker).
+
+use std::collections::VecDeque;
+
+use wasapi::{
+    AudioCaptureClient, AudioClient, Device, Direction, Handle, SampleType, StreamMode,
+    WasapiError, WaveFormat,
+};
+
+/// Queue cap per channel. When a faster capture clock overfills it, the oldest
+/// half is dropped so latency snaps back instead of growing without bound.
+const MAX_QUEUED_FRAMES: usize = 4_800;
+
+/// Process loopback is a capture stream on a virtual device.
+pub type ProcessLoopbackCapture = CaptureStream;
+
+pub struct CaptureStream {
+    client: AudioClient,
+    capture: AudioCaptureClient,
+    /// Process loopback must run event-driven; the handle only has to stay alive.
+    _event: Option<Handle>,
+    channels: usize,
+    bytes: Vec<u8>,
+}
+
+fn float_format(sample_rate: u32, channels: u16) -> WaveFormat {
+    WaveFormat::new(
+        32,
+        32,
+        SampleType::Float,
+        sample_rate.max(1) as usize,
+        channels as usize,
+        None,
+    )
+}
+
+impl CaptureStream {
+    /// Captures `pid` and its child processes (e.g. a browser's audio service).
+    pub fn open_include_process(pid: u32, sample_rate: u32) -> Result<Self, WasapiError> {
+        Self::open_process(pid, true, sample_rate)
+    }
+
+    /// Captures everything the system plays except this process tree, so our own
+    /// monitor output never feeds back into a "System" channel.
+    pub fn open_exclude_self(sample_rate: u32) -> Result<Self, WasapiError> {
+        Self::open_process(std::process::id(), false, sample_rate)
+    }
+
+    fn open_process(pid: u32, include_tree: bool, sample_rate: u32) -> Result<Self, WasapiError> {
+        let client = AudioClient::new_application_loopback_client(pid, include_tree)?;
+        // Per the WASAPI sample: events + autoconvert, engine-chosen buffer size.
+        let mode = StreamMode::EventsShared {
+            autoconvert: true,
+            buffer_duration_hns: 0,
+        };
+        Self::start(client, &float_format(sample_rate, 2), mode, true)
+    }
+
+    /// Opens a capture endpoint, or a render endpoint's loopback. Asks for float
+    /// stereo (autoconvert upmixes mono mics); if the endpoint refuses, retries
+    /// with its native channel count and the reader folds channels 0/1 to L/R.
+    pub fn open_device(
+        device: &Device,
+        sample_rate: u32,
+        buffer_hns: i64,
+    ) -> Result<Self, WasapiError> {
+        let mode = StreamMode::PollingShared {
+            autoconvert: true,
+            buffer_duration_hns: buffer_hns.max(200_000),
+        };
+        let stereo = Self::start(
+            device.get_iaudioclient()?,
+            &float_format(sample_rate, 2),
+            mode,
+            false,
+        );
+        match (
+            stereo,
+            device.get_device_format().map(|f| f.get_nchannels()),
+        ) {
+            (Err(_), Ok(n)) if n != 2 && n > 0 => Self::start(
+                device.get_iaudioclient()?,
+                &float_format(sample_rate, n),
+                mode,
+                false,
+            ),
+            (result, _) => result,
+        }
+    }
+
+    fn start(
+        mut client: AudioClient,
+        format: &WaveFormat,
+        mode: StreamMode,
+        events: bool,
+    ) -> Result<Self, WasapiError> {
+        client.initialize_client(format, Direction::Capture, mode, None)?;
+        let event = if events {
+            Some(client.set_get_eventhandle()?)
+        } else {
+            None
+        };
+        let capture = client.get_audiocaptureclient()?;
+        client.start_stream()?;
+        let channels = usize::from(format.get_nchannels().max(1));
+        Ok(Self {
+            client,
+            capture,
+            _event: event,
+            channels,
+            // 100 ms at 48 kHz; only grows if the engine hands out a bigger packet.
+            bytes: vec![0; 4_800 * channels * 4],
+        })
+    }
+
+    /// Drains every pending packet without blocking and appends L/R samples
+    /// (mono duplicated, channels past 2 ignored). Returns frames read. An error
+    /// means the stream is gone (process exited, `AUDCLNT_E_DEVICE_INVALIDATED`)
+    /// and the caller should drop and reopen it; nothing here panics.
+    pub fn read_stereo_into(
+        &mut self,
+        out_l: &mut VecDeque<f32>,
+        out_r: &mut VecDeque<f32>,
+    ) -> Result<usize, WasapiError> {
+        let stride = self.channels * 4;
+        let mut total = 0;
+        while let Some(n) = self.capture.get_next_packet_size()?.filter(|&n| n > 0) {
+            let need = n as usize * stride;
+            if self.bytes.len() < need {
+                self.bytes.resize(need, 0);
+            }
+            let (got, info) = self.capture.read_from_device(&mut self.bytes[..need])?;
+            let got = got as usize;
+            if info.flags.silent {
+                // WASAPI specifies buffer contents are undefined when SILENT is set.
+                for _ in 0..got {
+                    out_l.push_back(0.0);
+                    out_r.push_back(0.0);
+                }
+            } else {
+                let sample = |f: &[u8], at: usize| {
+                    f32::from_le_bytes([f[at], f[at + 1], f[at + 2], f[at + 3]])
+                };
+                for frame in self.bytes[..got * stride].chunks_exact(stride) {
+                    let l = sample(frame, 0);
+                    out_l.push_back(l);
+                    out_r.push_back(if self.channels > 1 {
+                        sample(frame, 4)
+                    } else {
+                        l
+                    });
+                }
+            }
+            total += got;
+        }
+        if out_l.len() > MAX_QUEUED_FRAMES {
+            let drop = out_l.len() - MAX_QUEUED_FRAMES / 2;
+            out_l.drain(..drop);
+            out_r.drain(..drop.min(out_r.len()));
+        }
+        Ok(total)
+    }
+}
+
+impl Drop for CaptureStream {
+    fn drop(&mut self) {
+        let _ = self.client.stop_stream();
+    }
+}

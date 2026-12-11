@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <!-- AudLink Favicon · Option A · Horizon Cut -->
+  <rect x="2" y="2" width="124" height="124" rx="28" fill="#101319" stroke="#2B313E" stroke-width="2"/>
+  <rect x="3.5" y="3.5" width="121" height="121" rx="26.5" fill="none" stroke="#FFFFFF" stroke-opacity="0.06" stroke-width="1"/>
+  <rect x="20" y="78" width="88" height="2" rx="1" fill="#FFFFFF" fill-opacity="0.16"/>
+  <path d="M24 76V66a4 4 0 0 1 8 0v10Z" fill="#F2F5FA" fill-opacity="0.72"/>
+  <path d="M36 76V52a4 4 0 0 1 8 0v24Z" fill="#F2F5FA" fill-opacity="0.86"/>
+  <path d="M48 76V38a4 4 0 0 1 8 0v38Z" fill="#F2F5FA"/>
+  <path d="M60 76V26a4 4 0 0 1 8 0v50Z" fill="#0A84FF"/>
+  <path d="M72 76V44a4 4 0 0 1 8 0v32Z" fill="#F2F5FA"/>
+  <path d="M84 76V56a4 4 0 0 1 8 0v20Z" fill="#F2F5FA" fill-opacity="0.86"/>
+  <path d="M96 76V68a4 4 0 0 1 8 0v8Z" fill="#F2F5FA" fill-opacity="0.72"/>
+  <path d="M48 83h8v2a2 2 0 0 1-2 2h-4a2 2 0 0 1-2-2Z" fill="#F2F5FA" fill-opacity="0.14"/>
+  <path d="M60 83h8v4a2 2 0 0 1-2 2h-4a2 2 0 0 1-2-2Z" fill="#0A84FF" fill-opacity="0.32"/>
+  <path d="M72 83h8v2a2 2 0 0 1-2 2h-4a2 2 0 0 1-2-2Z" fill="#F2F5FA" fill-opacity="0.14"/>
+</svg>

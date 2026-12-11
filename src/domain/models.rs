@@ -1,0 +1,1850 @@
+use std::fmt;
+use std::str::FromStr;
+
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::error::{AudLinkError, Result};
+
+pub const MAX_CHANNELS: usize = 16;
+pub const MAX_CUSTOM_MIXES: usize = 8;
+pub const MAX_CHANNEL_PLUGINS: usize = 8;
+pub const MAX_PLUGIN_PARAMS: usize = 512;
+/// Upper bound for device ids, process names and plugin paths/ids.
+pub const MAX_IDENT_LEN: usize = 1_024;
+pub const MAX_NAME_LEN: usize = 48;
+
+pub const MIN_GAIN_DB: f32 = -96.0;
+pub const MAX_GAIN_DB: f32 = 12.0;
+
+pub const MIN_EQ_FREQ_HZ: f32 = 20.0;
+pub const MAX_EQ_FREQ_HZ: f32 = 20_000.0;
+pub const MIN_EQ_Q: f32 = 0.1;
+pub const MAX_EQ_Q: f32 = 20.0;
+pub const MIN_EQ_GAIN_DB: f32 = -24.0;
+pub const MAX_EQ_GAIN_DB: f32 = 24.0;
+
+pub const MIN_GATE_THRESHOLD_DB: f32 = -96.0;
+pub const MAX_GATE_THRESHOLD_DB: f32 = 0.0;
+pub const MIN_GATE_ATTACK_MS: f32 = 0.1;
+pub const MAX_GATE_ATTACK_MS: f32 = 200.0;
+pub const MIN_GATE_HOLD_MS: f32 = 0.0;
+pub const MAX_GATE_HOLD_MS: f32 = 2_000.0;
+pub const MIN_GATE_RELEASE_MS: f32 = 5.0;
+pub const MAX_GATE_RELEASE_MS: f32 = 2_000.0;
+
+pub const MIN_COMP_THRESHOLD_DB: f32 = -60.0;
+pub const MAX_COMP_THRESHOLD_DB: f32 = 0.0;
+pub const MIN_COMP_RATIO: f32 = 1.0;
+pub const MAX_COMP_RATIO: f32 = 20.0;
+pub const MIN_COMP_ATTACK_MS: f32 = 0.1;
+pub const MAX_COMP_ATTACK_MS: f32 = 200.0;
+pub const MIN_COMP_RELEASE_MS: f32 = 5.0;
+pub const MAX_COMP_RELEASE_MS: f32 = 2_000.0;
+pub const MIN_COMP_MAKEUP_DB: f32 = 0.0;
+pub const MAX_COMP_MAKEUP_DB: f32 = 24.0;
+
+pub const MIN_LIMITER_CEILING_DB: f32 = -24.0;
+pub const MAX_LIMITER_CEILING_DB: f32 = 0.0;
+pub const MIN_LIMITER_RELEASE_MS: f32 = 5.0;
+pub const MAX_LIMITER_RELEASE_MS: f32 = 1_000.0;
+
+pub const MIN_SPATIAL_AZIMUTH_DEG: f32 = -180.0;
+pub const MAX_SPATIAL_AZIMUTH_DEG: f32 = 180.0;
+pub const MIN_SPATIAL_WIDTH: f32 = 0.0;
+pub const MAX_SPATIAL_WIDTH: f32 = 2.0;
+pub const MIN_SPATIAL_DEPTH: f32 = 0.0;
+pub const MAX_SPATIAL_DEPTH: f32 = 1.0;
+pub const MIN_SPATIAL_CROSSFEED: f32 = 0.0;
+pub const MAX_SPATIAL_CROSSFEED: f32 = 1.0;
+pub const MIN_SPATIAL_ORBIT_RATE_HZ: f32 = 0.05;
+pub const MAX_SPATIAL_ORBIT_RATE_HZ: f32 = 1.5;
+
+pub const SUPPORTED_SAMPLE_RATES: [u32; 5] = [44_100, 48_000, 88_200, 96_000, 192_000];
+pub const DEFAULT_SAMPLE_RATE: u32 = 48_000;
+pub const MIN_BUFFER_FRAMES: u32 = 32;
+pub const MAX_BUFFER_FRAMES: u32 = 4_096;
+pub const DEFAULT_BUFFER_FRAMES: u32 = 256;
+
+/// Converts decibels in `[-96.0, +12.0]` to linear gain; `-96.0 dB` maps to exact silence.
+#[inline]
+pub fn db_to_linear(db: f32) -> f32 {
+    if !db.is_finite() || db <= MIN_GAIN_DB {
+        0.0
+    } else {
+        10.0_f32.powf(db / 20.0)
+    }
+}
+
+/// Converts a non-negative linear amplitude to decibels clamped to `[MIN_GAIN_DB, MAX_GAIN_DB]`.
+#[inline]
+pub fn linear_to_db(linear: f32) -> f32 {
+    if !linear.is_finite() || linear <= 0.0 {
+        MIN_GAIN_DB
+    } else {
+        (20.0 * linear.log10()).clamp(MIN_GAIN_DB, MAX_GAIN_DB)
+    }
+}
+
+/// Stable unique identifier for a mixer channel strip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ChannelId(pub Uuid);
+
+impl ChannelId {
+    pub fn new() -> Self {
+        Self(Uuid::new_v4())
+    }
+}
+
+impl Default for ChannelId {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl From<Uuid> for ChannelId {
+    fn from(value: Uuid) -> Self {
+        Self(value)
+    }
+}
+
+impl fmt::Display for ChannelId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl FromStr for ChannelId {
+    type Err = AudLinkError;
+
+    fn from_str(s: &str) -> Result<Self> {
+        Uuid::parse_str(s)
+            .map(Self)
+            .map_err(|_| AudLinkError::validation("channel_id", "must be a valid UUID"))
+    }
+}
+
+/// Logical channel source category mirroring Wave Link virtual/hardware inputs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChannelKind {
+    System,
+    Game,
+    Music,
+    VoiceChat,
+    Browser,
+    Sfx,
+    Mic,
+    Aux,
+    Custom,
+}
+
+impl ChannelKind {
+    /// Default studio hex accent color used by channel strips when no override is supplied.
+    pub const fn default_accent_hex(self) -> &'static str {
+        match self {
+            Self::System => "#3B82F6",
+            Self::Game => "#EF4444",
+            Self::Music => "#A855F7",
+            Self::VoiceChat => "#22C55E",
+            Self::Browser => "#F59E0B",
+            Self::Sfx => "#EC4899",
+            Self::Mic => "#06B6D4",
+            Self::Aux => "#14B8A6",
+            Self::Custom => "#94A3B8",
+        }
+    }
+}
+
+/// Infers a matching studio `ChannelKind` from an executable or display name.
+pub fn infer_channel_kind_for_app(process_name: &str) -> ChannelKind {
+    let lower = process_name.trim().to_ascii_lowercase();
+    let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
+    match stem {
+        "discord" | "teams" | "ms-teams" | "zoom" | "slack" | "ts3client_win64" => {
+            ChannelKind::VoiceChat
+        }
+        "spotify" | "spotifast" | "itunes" | "applemusic" | "foobar2000" | "musicbee" | "vlc" => {
+            ChannelKind::Music
+        }
+        "chrome" | "msedge" | "firefox" | "brave" | "opera" | "vivaldi" | "arc" => {
+            ChannelKind::Browser
+        }
+        _ => ChannelKind::Game,
+    }
+}
+
+/// Output mix bus identifier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutputBus {
+    Monitor,
+    Stream,
+}
+
+/// Which mix is auditioned on the physical monitoring device(s).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuditionMode {
+    #[default]
+    Monitor,
+    Stream,
+    Both,
+}
+
+impl AuditionMode {
+    /// Legacy 2-way `OutputBus` mirror (`Both` maps to `Monitor` for old callers).
+    pub const fn to_output_bus(self) -> OutputBus {
+        match self {
+            Self::Monitor | Self::Both => OutputBus::Monitor,
+            Self::Stream => OutputBus::Stream,
+        }
+    }
+}
+
+impl From<OutputBus> for AuditionMode {
+    fn from(bus: OutputBus) -> Self {
+        match bus {
+            OutputBus::Monitor => Self::Monitor,
+            OutputBus::Stream => Self::Stream,
+        }
+    }
+}
+
+/// Active physical listening destination(s) when Dual Output (Headset/IEM + Speakers) is enabled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DualOutputMode {
+    #[default]
+    Primary,
+    Secondary,
+    Both,
+}
+
+impl fmt::Display for OutputBus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Monitor => f.write_str("monitor"),
+            Self::Stream => f.write_str("stream"),
+        }
+    }
+}
+
+impl FromStr for OutputBus {
+    type Err = AudLinkError;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "monitor" => Ok(Self::Monitor),
+            "stream" => Ok(Self::Stream),
+            _ => Err(AudLinkError::validation(
+                "bus",
+                "must be `monitor` or `stream`",
+            )),
+        }
+    }
+}
+
+/// Voicemeeter Banana-style output bus: A1–A3 hardware outs, B1–B2 virtual outs.
+///
+/// `A1` is the legacy Monitor bus and `B1` the legacy Stream bus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BananaBus {
+    A1,
+    A2,
+    A3,
+    B1,
+    B2,
+}
+
+impl BananaBus {
+    pub const ALL: [Self; 5] = [Self::A1, Self::A2, Self::A3, Self::B1, Self::B2];
+
+    /// `A*` buses follow the channel's Monitor gain/mute/solo; `B*` buses follow Stream.
+    pub const fn is_hardware(self) -> bool {
+        matches!(self, Self::A1 | Self::A2 | Self::A3)
+    }
+}
+
+impl From<OutputBus> for BananaBus {
+    fn from(bus: OutputBus) -> Self {
+        match bus {
+            OutputBus::Monitor => Self::A1,
+            OutputBus::Stream => Self::B1,
+        }
+    }
+}
+
+impl fmt::Display for BananaBus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::A1 => "a1",
+            Self::A2 => "a2",
+            Self::A3 => "a3",
+            Self::B1 => "b1",
+            Self::B2 => "b2",
+        })
+    }
+}
+
+impl FromStr for BananaBus {
+    type Err = AudLinkError;
+
+    /// Accepts `a1`/`monitor`, `a2`, `a3`, `b1`/`stream`, `b2` (case-insensitive).
+    fn from_str(s: &str) -> Result<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "a1" | "monitor" => Ok(Self::A1),
+            "a2" => Ok(Self::A2),
+            "a3" => Ok(Self::A3),
+            "b1" | "stream" => Ok(Self::B1),
+            "b2" => Ok(Self::B2),
+            _ => Err(AudLinkError::validation(
+                "bus",
+                "must be one of `monitor`/`a1`, `a2`, `a3`, `stream`/`b1`, `b2`",
+            )),
+        }
+    }
+}
+
+/// Per-channel A1–A3 / B1–B2 routing switches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BusRoutingMatrix {
+    pub a1: bool,
+    pub a2: bool,
+    pub a3: bool,
+    pub b1: bool,
+    pub b2: bool,
+}
+
+impl Default for BusRoutingMatrix {
+    fn default() -> Self {
+        Self {
+            a1: true,
+            a2: false,
+            a3: false,
+            b1: true,
+            b2: false,
+        }
+    }
+}
+
+impl BusRoutingMatrix {
+    pub const fn get(&self, bus: BananaBus) -> bool {
+        match bus {
+            BananaBus::A1 => self.a1,
+            BananaBus::A2 => self.a2,
+            BananaBus::A3 => self.a3,
+            BananaBus::B1 => self.b1,
+            BananaBus::B2 => self.b2,
+        }
+    }
+
+    pub fn set(&mut self, bus: BananaBus, on: bool) {
+        match bus {
+            BananaBus::A1 => self.a1 = on,
+            BananaBus::A2 => self.a2 = on,
+            BananaBus::A3 => self.a3 = on,
+            BananaBus::B1 => self.b1 = on,
+            BananaBus::B2 => self.b2 = on,
+        }
+    }
+}
+
+/// Intellipan pad behavior.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IntellipanMode {
+    /// `x`: warmth (-1) ↔ brightness (+1) tilt; `y`: mid presence cut (-1) ↔ boost (+1).
+    #[default]
+    ColorPanel,
+    /// `x`: constant-power L/R pan; `y`: stereo width (-1 mono, 0 normal, +1 slight widen).
+    StereoPan,
+}
+
+/// Voicemeeter Banana-style 2D Intellipan pad with independent Tone Color
+/// (`color_x`, `color_y`) and Stereo Pan (`pan_x`, `pan_y`) coordinates in `[-1.0, 1.0]`.
+///
+/// `mode` selects the active UI tab; `x`/`y` mirror `active_xy()` for legacy callers/JSON.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize)]
+pub struct IntellipanConfig {
+    pub enabled: bool,
+    pub mode: IntellipanMode,
+    pub x: f32,
+    pub y: f32,
+    pub color_x: f32,
+    pub color_y: f32,
+    pub pan_x: f32,
+    pub pan_y: f32,
+}
+
+impl IntellipanConfig {
+    /// Coordinates for the currently selected UI tab (`mode`).
+    pub const fn active_xy(&self) -> (f32, f32) {
+        match self.mode {
+            IntellipanMode::ColorPanel => (self.color_x, self.color_y),
+            IntellipanMode::StereoPan => (self.pan_x, self.pan_y),
+        }
+    }
+
+    /// Updates Tone Color (`Warm/Bright`, `Smooth/Presence`) without touching Stereo Pan.
+    pub fn set_color(&mut self, x: f32, y: f32) {
+        self.color_x = x;
+        self.color_y = y;
+        if self.mode == IntellipanMode::ColorPanel {
+            self.x = x;
+            self.y = y;
+        }
+    }
+
+    /// Updates Stereo Pan (`L/R`, `Narrow/Wide`) without touching Tone Color.
+    pub fn set_pan(&mut self, x: f32, y: f32) {
+        self.pan_x = x;
+        self.pan_y = y;
+        if self.mode == IntellipanMode::StereoPan {
+            self.x = x;
+            self.y = y;
+        }
+    }
+
+    /// Updates whichever pad (`mode`) is active, keeping legacy `x`/`y` synced.
+    pub fn set_active_xy(&mut self, x: f32, y: f32) {
+        match self.mode {
+            IntellipanMode::ColorPanel => self.set_color(x, y),
+            IntellipanMode::StereoPan => self.set_pan(x, y),
+        }
+    }
+
+    /// Mirrors `active_xy()` into legacy `x`/`y`.
+    pub fn sync_active_xy(&mut self) {
+        let (ax, ay) = self.active_xy();
+        self.x = ax;
+        self.y = ay;
+    }
+}
+
+impl<'de> Deserialize<'de> for IntellipanConfig {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize, Default)]
+        #[serde(default)]
+        struct Raw {
+            enabled: bool,
+            mode: IntellipanMode,
+            x: Option<f32>,
+            y: Option<f32>,
+            color_x: Option<f32>,
+            color_y: Option<f32>,
+            pan_x: Option<f32>,
+            pan_y: Option<f32>,
+        }
+        let raw = Raw::deserialize(deserializer)?;
+        let has_split = raw.color_x.is_some()
+            || raw.color_y.is_some()
+            || raw.pan_x.is_some()
+            || raw.pan_y.is_some();
+        let (color_x, color_y, pan_x, pan_y) = if has_split {
+            (
+                raw.color_x.unwrap_or(0.0),
+                raw.color_y.unwrap_or(0.0),
+                raw.pan_x.unwrap_or(0.0),
+                raw.pan_y.unwrap_or(0.0),
+            )
+        } else {
+            let (lx, ly) = (raw.x.unwrap_or(0.0), raw.y.unwrap_or(0.0));
+            match raw.mode {
+                IntellipanMode::ColorPanel => (lx, ly, 0.0, 0.0),
+                IntellipanMode::StereoPan => (0.0, 0.0, lx, ly),
+            }
+        };
+        let (ax, ay) = match raw.mode {
+            IntellipanMode::ColorPanel => (color_x, color_y),
+            IntellipanMode::StereoPan => (pan_x, pan_y),
+        };
+        Ok(Self {
+            enabled: raw.enabled,
+            mode: raw.mode,
+            x: raw.x.unwrap_or(ax),
+            y: raw.y.unwrap_or(ay),
+            color_x,
+            color_y,
+            pan_x,
+            pan_y,
+        })
+    }
+}
+
+/// Per-channel input extraction applied before Intellipan and DSP.
+///
+/// `MonoLeft` mirrors Ch 0 (XLR mic on 2-ch USB interfaces like Focusrite Scarlett Solo)
+/// to L+R so an unplugged Ch 1 Hi-Z instrument jack never injects hum or static.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InputChannelMode {
+    #[default]
+    Stereo,
+    MonoLeft,
+    MonoRight,
+    MonoSum,
+}
+
+/// One-click voice chain presets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VoicePreset {
+    #[default]
+    Natural,
+    Broadcast,
+    PodcastWarm,
+    CrispClear,
+    QuietRoom,
+    Custom,
+}
+
+/// Simple voice FX macros: preset label + 1-knob Comp and Gate amounts in `[0.0, 1.0]`.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SimpleFxConfig {
+    pub preset: VoicePreset,
+    pub comp_amount: f32,
+    pub gate_amount: f32,
+}
+
+/// Biquad filter topology for an EQ band.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EqBandKind {
+    HighPass,
+    LowShelf,
+    Peak,
+    HighShelf,
+}
+
+/// Optional high-pass filter stage before the 8-band parametric EQ.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct HighPassFilterConfig {
+    pub enabled: bool,
+    pub freq_hz: f32,
+    pub q: f32,
+}
+
+impl Default for HighPassFilterConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            freq_hz: 80.0,
+            q: 0.707,
+        }
+    }
+}
+
+/// Single parametric EQ band parameters.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ParametricEqBand {
+    pub kind: EqBandKind,
+    pub enabled: bool,
+    pub freq_hz: f32,
+    pub gain_db: f32,
+    pub q: f32,
+}
+
+/// Number of parametric EQ bands per channel.
+pub const EQ_BAND_COUNT: usize = 8;
+
+/// 8-band parametric biquad EQ plus optional high-pass rumble filter.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct EqConfig {
+    pub enabled: bool,
+    pub high_pass: HighPassFilterConfig,
+    /// Accepts legacy 4-band profiles; missing bands keep their 8-band defaults.
+    #[serde(
+        default = "default_eq_bands",
+        deserialize_with = "deserialize_eq_bands"
+    )]
+    pub bands: [ParametricEqBand; EQ_BAND_COUNT],
+}
+
+const fn eq_band(kind: EqBandKind, freq_hz: f32, q: f32) -> ParametricEqBand {
+    ParametricEqBand {
+        kind,
+        enabled: true,
+        freq_hz,
+        gain_db: 0.0,
+        q,
+    }
+}
+
+/// Default 8-band layout: 60 Hz low shelf, six peaks, 14 kHz high shelf (all flat).
+pub fn default_eq_bands() -> [ParametricEqBand; EQ_BAND_COUNT] {
+    [
+        eq_band(EqBandKind::LowShelf, 60.0, 0.707),
+        eq_band(EqBandKind::Peak, 150.0, 1.0),
+        eq_band(EqBandKind::Peak, 350.0, 1.0),
+        eq_band(EqBandKind::Peak, 800.0, 1.0),
+        eq_band(EqBandKind::Peak, 1_800.0, 1.0),
+        eq_band(EqBandKind::Peak, 4_000.0, 1.0),
+        eq_band(EqBandKind::Peak, 8_000.0, 1.0),
+        eq_band(EqBandKind::HighShelf, 14_000.0, 0.707),
+    ]
+}
+
+/// Legacy 4-band profiles map onto the outer shelves plus the 350 Hz / 4 kHz peaks.
+pub(crate) const LEGACY_4_BAND_SLOTS: [usize; 4] = [0, 2, 5, 7];
+
+fn deserialize_eq_bands<'de, D>(
+    deserializer: D,
+) -> std::result::Result<[ParametricEqBand; EQ_BAND_COUNT], D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let bands = Vec::<ParametricEqBand>::deserialize(deserializer)?;
+    let mut out = default_eq_bands();
+    match bands.len() {
+        EQ_BAND_COUNT => out.copy_from_slice(&bands),
+        4 => {
+            for (slot, band) in LEGACY_4_BAND_SLOTS.iter().zip(bands) {
+                out[*slot] = band;
+            }
+        }
+        n => {
+            return Err(serde::de::Error::invalid_length(
+                n,
+                &"4 (legacy) or 8 EQ bands",
+            ))
+        }
+    }
+    Ok(out)
+}
+
+impl Default for EqConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            high_pass: HighPassFilterConfig::default(),
+            bands: default_eq_bands(),
+        }
+    }
+}
+
+/// One-click tonal EQ curves applied on top of the default 8-band layout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EqPreset {
+    Flat,
+    VoiceClarity,
+    BroadcastWarmth,
+    BassBoost,
+    DeHarsh,
+    Podcast,
+}
+
+impl EqPreset {
+    pub const ALL: [EqPreset; 6] = [
+        EqPreset::Flat,
+        EqPreset::VoiceClarity,
+        EqPreset::BroadcastWarmth,
+        EqPreset::BassBoost,
+        EqPreset::DeHarsh,
+        EqPreset::Podcast,
+    ];
+
+    /// Per-band gains (dB) for the default 8-band layout, plus HPF enable.
+    fn shape(self) -> ([f32; EQ_BAND_COUNT], bool) {
+        match self {
+            EqPreset::Flat => ([0.0; EQ_BAND_COUNT], false),
+            EqPreset::VoiceClarity => ([-2.0, -1.0, -2.5, 0.0, 1.5, 3.0, 2.0, 1.5], true),
+            EqPreset::BroadcastWarmth => ([3.0, 2.0, -1.5, 0.0, 1.0, 1.5, 0.0, -1.0], true),
+            EqPreset::BassBoost => ([6.0, 3.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], false),
+            EqPreset::DeHarsh => ([0.0, 0.0, 0.0, 0.0, -1.5, -3.5, -4.0, -2.0], false),
+            EqPreset::Podcast => ([1.5, 1.0, -3.0, -1.0, 1.0, 2.5, 1.0, 0.0], true),
+        }
+    }
+
+    /// Builds an enabled EQ with this preset's curve on the default band layout.
+    pub fn to_eq_config(self) -> EqConfig {
+        let (gains, hpf) = self.shape();
+        let mut eq = EqConfig {
+            enabled: self != EqPreset::Flat,
+            ..EqConfig::default()
+        };
+        eq.high_pass.enabled = hpf;
+        for (band, gain) in eq.bands.iter_mut().zip(gains) {
+            band.gain_db = gain;
+        }
+        eq
+    }
+}
+
+/// Noise gate DSP stage configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct NoiseGateConfig {
+    pub enabled: bool,
+    pub threshold_db: f32,
+    pub attack_ms: f32,
+    pub hold_ms: f32,
+    pub release_ms: f32,
+}
+
+impl Default for NoiseGateConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            threshold_db: -45.0,
+            attack_ms: 5.0,
+            hold_ms: 50.0,
+            release_ms: 120.0,
+        }
+    }
+}
+
+/// Feed-forward dynamics compressor stage configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct CompressorConfig {
+    pub enabled: bool,
+    pub threshold_db: f32,
+    pub ratio: f32,
+    pub attack_ms: f32,
+    pub release_ms: f32,
+    pub makeup_gain_db: f32,
+}
+
+impl Default for CompressorConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            threshold_db: -18.0,
+            ratio: 3.0,
+            attack_ms: 10.0,
+            release_ms: 100.0,
+            makeup_gain_db: 0.0,
+        }
+    }
+}
+
+/// Brickwall peak limiter stage configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct LimiterConfig {
+    pub enabled: bool,
+    pub ceiling_db: f32,
+    pub release_ms: f32,
+}
+
+impl Default for LimiterConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            ceiling_db: -1.0,
+            release_ms: 50.0,
+        }
+    }
+}
+
+/// RNNoise neural noise suppression (48 kHz, 480-sample frames).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NoiseSuppressionConfig {
+    pub enabled: bool,
+    /// Wet/dry blend in `[0.0, 1.0]`.
+    pub strength: f32,
+}
+
+impl Default for NoiseSuppressionConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            strength: 0.85,
+        }
+    }
+}
+
+/// Split-band de-esser: sidechain detector at `freq_hz` ducks only the sibilant band.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DeEsserConfig {
+    pub enabled: bool,
+    pub freq_hz: f32,
+    pub threshold_db: f32,
+    /// Maximum attenuation of the sibilant band in dB.
+    pub range_db: f32,
+}
+
+impl Default for DeEsserConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            freq_hz: 6_500.0,
+            threshold_db: -24.0,
+            range_db: 6.0,
+        }
+    }
+}
+
+/// Spatial & 8D audio operating mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpatialMode {
+    #[default]
+    Off,
+    #[serde(rename = "spatial_3d", alias = "spatial3_d")]
+    Spatial3D,
+    #[serde(rename = "orbit_8d", alias = "orbit8_d")]
+    Orbit8D,
+}
+
+/// Auto-orbit trajectory used when `SpatialMode::Orbit8D` is active.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OrbitPattern {
+    #[default]
+    Clockwise,
+    CounterClockwise,
+    PingPong,
+}
+
+/// One-click spatial / audiophile staging presets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpatialPreset {
+    #[default]
+    Off,
+    AudiophileCrossfeed,
+    #[serde(rename = "concert_hall_3d", alias = "concert_hall3_d")]
+    ConcertHall3D,
+    WideCinema,
+    #[serde(rename = "orbit_8d_slow", alias = "orbit8_d_slow")]
+    Orbit8DSlow,
+    #[serde(rename = "orbit_8d_club", alias = "orbit8_d_club")]
+    Orbit8DClub,
+    BinauralGaming,
+}
+
+impl SpatialPreset {
+    pub const ALL: [SpatialPreset; 7] = [
+        Self::Off,
+        Self::AudiophileCrossfeed,
+        Self::ConcertHall3D,
+        Self::WideCinema,
+        Self::Orbit8DSlow,
+        Self::Orbit8DClub,
+        Self::BinauralGaming,
+    ];
+
+    pub fn to_spatial_config(self) -> SpatialConfig {
+        match self {
+            Self::Off => SpatialConfig::default(),
+            Self::AudiophileCrossfeed => SpatialConfig {
+                mode: SpatialMode::Spatial3D,
+                azimuth_deg: 0.0,
+                width: 1.0,
+                depth: 0.0,
+                crossfeed: 0.50,
+                orbit_rate_hz: 0.20,
+                orbit_pattern: OrbitPattern::Clockwise,
+                bass_mono: true,
+            },
+            Self::ConcertHall3D => SpatialConfig {
+                mode: SpatialMode::Spatial3D,
+                azimuth_deg: 0.0,
+                width: 1.35,
+                depth: 0.55,
+                crossfeed: 0.20,
+                orbit_rate_hz: 0.20,
+                orbit_pattern: OrbitPattern::Clockwise,
+                bass_mono: true,
+            },
+            Self::WideCinema => SpatialConfig {
+                mode: SpatialMode::Spatial3D,
+                azimuth_deg: 0.0,
+                width: 1.65,
+                depth: 0.40,
+                crossfeed: 0.10,
+                orbit_rate_hz: 0.20,
+                orbit_pattern: OrbitPattern::Clockwise,
+                bass_mono: true,
+            },
+            Self::Orbit8DSlow => SpatialConfig {
+                mode: SpatialMode::Orbit8D,
+                azimuth_deg: 0.0,
+                width: 1.25,
+                depth: 0.45,
+                crossfeed: 0.15,
+                orbit_rate_hz: 0.12,
+                orbit_pattern: OrbitPattern::Clockwise,
+                bass_mono: true,
+            },
+            Self::Orbit8DClub => SpatialConfig {
+                mode: SpatialMode::Orbit8D,
+                azimuth_deg: 0.0,
+                width: 1.50,
+                depth: 0.60,
+                crossfeed: 0.10,
+                orbit_rate_hz: 0.35,
+                orbit_pattern: OrbitPattern::PingPong,
+                bass_mono: true,
+            },
+            Self::BinauralGaming => SpatialConfig {
+                mode: SpatialMode::Spatial3D,
+                azimuth_deg: 0.0,
+                width: 1.45,
+                depth: 0.25,
+                crossfeed: 0.25,
+                orbit_rate_hz: 0.20,
+                orbit_pattern: OrbitPattern::Clockwise,
+                bass_mono: true,
+            },
+        }
+    }
+}
+
+/// Real-time binaural 3D spatializer, audiophile crossfeed, and 8D orbit stage.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SpatialConfig {
+    pub mode: SpatialMode,
+    /// Horizontal angle in degrees (`-180..=180`; `0` = front, `+90` = right, `-90` = left).
+    pub azimuth_deg: f32,
+    /// Mid/Side stereo width multiplier (`0.0..=2.0`, default `1.0`).
+    pub width: f32,
+    /// Early-reflection / room-air depth (`0.0..=1.0`, default `0.30`).
+    pub depth: f32,
+    /// Audiophile headphone speaker-staging crossfeed (`0.0..=1.0`, default `0.0`).
+    pub crossfeed: f32,
+    /// 8D auto-orbit speed in Hz (`0.05..=1.5`, default `0.20`).
+    pub orbit_rate_hz: f32,
+    pub orbit_pattern: OrbitPattern,
+    /// Keeps sub-bass (< 120 Hz) centered & punchy during spatial / 8D rotation.
+    pub bass_mono: bool,
+}
+
+impl Default for SpatialConfig {
+    fn default() -> Self {
+        Self {
+            mode: SpatialMode::Off,
+            azimuth_deg: 0.0,
+            width: 1.0,
+            depth: 0.30,
+            crossfeed: 0.0,
+            orbit_rate_hz: 0.20,
+            orbit_pattern: OrbitPattern::Clockwise,
+            bass_mono: true,
+        }
+    }
+}
+
+/// Fixed-topology real-time DSP chain attached to each channel strip.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+pub struct DspChainConfig {
+    pub dsp_bypass: bool,
+    pub eq: EqConfig,
+    pub noise_gate: NoiseGateConfig,
+    pub compressor: CompressorConfig,
+    pub limiter: LimiterConfig,
+    #[serde(default)]
+    pub noise_suppression: NoiseSuppressionConfig,
+    #[serde(default)]
+    pub de_esser: DeEsserConfig,
+    #[serde(default)]
+    pub spatial: SpatialConfig,
+}
+
+/// Where a channel strip pulls live audio from.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AudioSource {
+    #[default]
+    None,
+    /// The OS default capture endpoint (follows default-device changes).
+    DefaultInput,
+    /// Everything the OS plays, minus AudLink itself (process-loopback exclude-self).
+    DefaultSystemLoopback,
+    InputDevice {
+        device_id: String,
+    },
+    /// Loopback of a render endpoint (speakers, virtual cables, Wave Link outputs).
+    LoopbackDevice {
+        device_id: String,
+    },
+    /// Per-process loopback; `pid` pins one instance, otherwise resolved by name.
+    Application {
+        process_name: String,
+        #[serde(default)]
+        pid: Option<u32>,
+        /// When set, Windows per-app audio policy routes this app to this isolated
+        /// virtual playback device, and AudLink captures its loopback cleanly
+        /// with zero doubling or bleed into System/Discord screenshare.
+        #[serde(default)]
+        isolated_device_id: Option<String>,
+        #[serde(default)]
+        isolated_device_name: Option<String>,
+    },
+}
+
+impl AudioSource {
+    /// Endpoint id for device-bound sources (mirrored into legacy `input_device_id`).
+    pub fn device_id(&self) -> Option<&str> {
+        match self {
+            Self::InputDevice { device_id } | Self::LoopbackDevice { device_id } => Some(device_id),
+            _ => None,
+        }
+    }
+
+    /// True when an app source is routed to an isolated virtual playback endpoint.
+    pub fn is_isolated(&self) -> bool {
+        matches!(
+            self,
+            Self::Application {
+                isolated_device_id: Some(id),
+                ..
+            } if !id.is_empty()
+        )
+    }
+}
+
+/// A running process that can feed an `AudioSource::Application` channel.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioAppInfo {
+    pub pid: u32,
+    pub process_name: String,
+    pub display_name: String,
+    pub has_active_audio_session: bool,
+}
+
+/// Payload for creating a new channel strip.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChannelConfig {
+    pub name: String,
+    pub kind: ChannelKind,
+    #[serde(default)]
+    pub input_device_id: Option<String>,
+    #[serde(default)]
+    pub color_accent: Option<String>,
+    /// Overrides `input_device_id` when present.
+    #[serde(default)]
+    pub source: Option<AudioSource>,
+}
+
+/// Stable id of a user-created custom mix.
+pub type MixId = Uuid;
+
+/// Custom mix flavor: `Hardware` renders to a physical endpoint, `Virtual` feeds a virtual device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MixKind {
+    #[default]
+    Hardware,
+    Virtual,
+}
+
+/// Wave Link 2.0-style dynamic output mix beyond the fixed A1-B2 buses.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CustomMixState {
+    pub id: MixId,
+    pub name: String,
+    pub kind: MixKind,
+    #[serde(default)]
+    pub output_device_id: Option<String>,
+    pub gain_db: f32,
+    pub muted: bool,
+    pub color_accent: String,
+}
+
+/// Partial mutation payload for a custom mix. `Some("")` clears `output_device_id`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct CustomMixPatch {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub kind: Option<MixKind>,
+    #[serde(default)]
+    pub output_device_id: Option<String>,
+    #[serde(default)]
+    pub gain_db: Option<f32>,
+    #[serde(default)]
+    pub muted: Option<bool>,
+    #[serde(default)]
+    pub color_accent: Option<String>,
+}
+
+/// One channel's send into a custom mix. Channels without an entry are not routed.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChannelMixSend {
+    pub mix_id: MixId,
+    pub gain_db: f32,
+    pub muted: bool,
+    pub routed: bool,
+}
+
+/// Plugin binary format for the Wave 5B host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginFormat {
+    Vst3,
+    Vst2,
+    Clap,
+}
+
+/// A scanned, loadable plugin.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginDescriptor {
+    pub id: String,
+    pub name: String,
+    pub vendor: String,
+    pub format: PluginFormat,
+    pub path: String,
+}
+
+/// One automatable parameter value, normalized to `[0.0, 1.0]`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PluginParamValue {
+    pub id: u32,
+    pub name: String,
+    pub normalized: f32,
+}
+
+/// A plugin instance inserted into a channel's FX chain (post built-in DSP).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PluginSlotState {
+    pub slot_id: Uuid,
+    pub plugin_id: String,
+    pub name: String,
+    pub format: PluginFormat,
+    pub path: String,
+    pub enabled: bool,
+    #[serde(default)]
+    pub parameters: Vec<PluginParamValue>,
+}
+
+impl From<PluginDescriptor> for PluginSlotState {
+    fn from(d: PluginDescriptor) -> Self {
+        Self {
+            slot_id: Uuid::new_v4(),
+            plugin_id: d.id,
+            name: d.name,
+            format: d.format,
+            path: d.path,
+            enabled: true,
+            parameters: Vec::new(),
+        }
+    }
+}
+
+/// Partial mutation payload for an existing channel strip.
+///
+/// For `input_device_id`, `Some("")` clears the assigned device to `None`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct ChannelPatch {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub kind: Option<ChannelKind>,
+    #[serde(default)]
+    pub monitor_gain_db: Option<f32>,
+    #[serde(default)]
+    pub stream_gain_db: Option<f32>,
+    #[serde(default)]
+    pub monitor_muted: Option<bool>,
+    #[serde(default)]
+    pub stream_muted: Option<bool>,
+    #[serde(default)]
+    pub linked_faders: Option<bool>,
+    #[serde(default)]
+    pub solo: Option<bool>,
+    #[serde(default)]
+    pub route_to_monitor: Option<bool>,
+    #[serde(default)]
+    pub route_to_stream: Option<bool>,
+    #[serde(default)]
+    pub input_device_id: Option<String>,
+    #[serde(default)]
+    pub color_accent: Option<String>,
+    #[serde(default)]
+    pub dsp_chain: Option<DspChainConfig>,
+    /// A1/B1 entries also update `route_to_monitor`/`route_to_stream`
+    /// (an explicit `route_to_*` in the same patch wins).
+    #[serde(default)]
+    pub bus_routes: Option<BusRoutingMatrix>,
+    #[serde(default)]
+    pub mono: Option<bool>,
+    #[serde(default)]
+    pub hidden: Option<bool>,
+    #[serde(default)]
+    pub intellipan: Option<IntellipanConfig>,
+    /// Stores the macro config and maps comp/gate knobs onto `dsp_chain`
+    /// (applied after `dsp_chain`). Use the preset endpoint to load preset EQ.
+    #[serde(default)]
+    pub simple_fx: Option<SimpleFxConfig>,
+    /// Wins over `input_device_id` when both are present.
+    #[serde(default)]
+    pub source: Option<AudioSource>,
+    #[serde(default)]
+    pub input_mode: Option<InputChannelMode>,
+}
+
+/// Full runtime state of a single dual-bus mixer channel strip.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChannelState {
+    pub id: ChannelId,
+    pub name: String,
+    pub kind: ChannelKind,
+    pub order: usize,
+    pub monitor_gain_db: f32,
+    pub monitor_gain_linear: f32,
+    pub stream_gain_db: f32,
+    pub stream_gain_linear: f32,
+    pub monitor_muted: bool,
+    pub stream_muted: bool,
+    pub linked_faders: bool,
+    pub solo: bool,
+    pub route_to_monitor: bool,
+    pub route_to_stream: bool,
+    pub input_device_id: Option<String>,
+    pub dsp_chain: DspChainConfig,
+    pub color_accent: String,
+    /// Invariant: `bus_routes.a1 == route_to_monitor`, `bus_routes.b1 == route_to_stream`.
+    #[serde(default)]
+    pub bus_routes: BusRoutingMatrix,
+    /// Downmix L/R to mono before Intellipan and the DSP chain.
+    #[serde(default)]
+    pub mono: bool,
+    /// Wave Link 2.0-style hide: UI-only, audio keeps flowing.
+    #[serde(default)]
+    pub hidden: bool,
+    #[serde(default)]
+    pub intellipan: IntellipanConfig,
+    #[serde(default)]
+    pub simple_fx: SimpleFxConfig,
+    /// Invariant: device-bound sources mirror their id into `input_device_id`.
+    #[serde(default)]
+    pub source: AudioSource,
+    #[serde(default)]
+    pub custom_sends: Vec<ChannelMixSend>,
+    #[serde(default)]
+    pub plugins: Vec<PluginSlotState>,
+    /// Input stereo/mono extraction (`ChannelKind::Mic` defaults to `MonoLeft`).
+    #[serde(default)]
+    pub input_mode: InputChannelMode,
+}
+
+impl ChannelState {
+    pub fn from_config(config: ChannelConfig, order: usize) -> Self {
+        let color_accent = config
+            .color_accent
+            .unwrap_or_else(|| config.kind.default_accent_hex().to_owned());
+        let input_device_id = config.input_device_id.filter(|id| !id.trim().is_empty());
+        let input_mode = if config.kind == ChannelKind::Mic {
+            InputChannelMode::MonoLeft
+        } else {
+            InputChannelMode::Stereo
+        };
+        let mut state = Self {
+            id: ChannelId::new(),
+            name: config.name.trim().to_owned(),
+            kind: config.kind,
+            order,
+            monitor_gain_db: 0.0,
+            monitor_gain_linear: 1.0,
+            stream_gain_db: 0.0,
+            stream_gain_linear: 1.0,
+            monitor_muted: false,
+            stream_muted: false,
+            linked_faders: false,
+            solo: false,
+            route_to_monitor: true,
+            route_to_stream: true,
+            input_device_id,
+            dsp_chain: DspChainConfig::default(),
+            color_accent,
+            bus_routes: BusRoutingMatrix::default(),
+            mono: false,
+            hidden: false,
+            intellipan: IntellipanConfig::default(),
+            simple_fx: SimpleFxConfig::default(),
+            source: AudioSource::None,
+            custom_sends: Vec::new(),
+            plugins: Vec::new(),
+            input_mode,
+        };
+        match config.source {
+            Some(source) => state.set_source(source),
+            None => state.sync_source_from_legacy(),
+        }
+        state
+    }
+
+    /// Sets the capture source, mirroring device-bound ids into legacy `input_device_id`.
+    pub fn set_source(&mut self, source: AudioSource) {
+        self.input_device_id = source.device_id().map(str::to_owned);
+        self.source = source;
+    }
+
+    /// Applies a legacy `input_device_id` (empty clears to the default of the same flavor).
+    pub fn set_legacy_input_device(&mut self, device_id: &str) {
+        let id = device_id.trim();
+        let source = match (&self.source, id.is_empty()) {
+            (AudioSource::LoopbackDevice { .. }, true) => AudioSource::DefaultSystemLoopback,
+            (AudioSource::LoopbackDevice { .. }, false) => AudioSource::LoopbackDevice {
+                device_id: id.to_owned(),
+            },
+            (_, true) => AudioSource::DefaultInput,
+            (_, false) => AudioSource::InputDevice {
+                device_id: id.to_owned(),
+            },
+        };
+        self.set_source(source);
+    }
+
+    /// Migrates pre-`source` JSON: a legacy `input_device_id` becomes `InputDevice`.
+    pub fn sync_source_from_legacy(&mut self) {
+        match (&self.source, self.input_device_id.as_deref()) {
+            (AudioSource::None, Some(id)) => {
+                self.source = AudioSource::InputDevice {
+                    device_id: id.to_owned(),
+                }
+            }
+            (source, _) => self.input_device_id = source.device_id().map(str::to_owned),
+        }
+    }
+
+    /// Sets one bus route, keeping the legacy A1/B1 booleans in sync.
+    pub fn set_route(&mut self, bus: BananaBus, on: bool) {
+        self.bus_routes.set(bus, on);
+        match bus {
+            BananaBus::A1 => self.route_to_monitor = on,
+            BananaBus::B1 => self.route_to_stream = on,
+            _ => {}
+        }
+    }
+
+    /// Replaces the whole routing matrix, keeping the legacy A1/B1 booleans in sync.
+    pub fn set_bus_routes(&mut self, routes: BusRoutingMatrix) {
+        self.bus_routes = routes;
+        self.route_to_monitor = routes.a1;
+        self.route_to_stream = routes.b1;
+    }
+
+    /// Re-derives A1/B1 matrix entries from the legacy booleans (legacy JSON wins).
+    pub fn sync_routes_from_legacy(&mut self) {
+        self.bus_routes.a1 = self.route_to_monitor;
+        self.bus_routes.b1 = self.route_to_stream;
+    }
+
+    /// Recomputes cached linear gain multipliers from dB values for zero-math audio callbacks.
+    pub fn sync_linear_gains(&mut self) {
+        self.monitor_gain_linear = db_to_linear(self.monitor_gain_db);
+        self.stream_gain_linear = db_to_linear(self.stream_gain_db);
+    }
+}
+
+/// State of a single master output bus (Monitor or Stream).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BusState {
+    pub gain_db: f32,
+    pub gain_linear: f32,
+    pub muted: bool,
+    pub output_device_id: Option<String>,
+}
+
+impl Default for BusState {
+    fn default() -> Self {
+        Self {
+            gain_db: 0.0,
+            gain_linear: 1.0,
+            muted: false,
+            output_device_id: None,
+        }
+    }
+}
+
+impl BusState {
+    pub fn sync_linear_gain(&mut self) {
+        self.gain_linear = db_to_linear(self.gain_db);
+    }
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+/// Master bus state including Wave Link's Monitor/Stream/Both audition switch
+/// and Dual Physical Output (Headset/IEM + Speakers) routing.
+///
+/// `monitor` is Banana bus `A1` and `stream` is `B1`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MasterBusState {
+    pub monitor: BusState,
+    pub stream: BusState,
+    /// Legacy 2-way audition bus mirror kept in sync with `audition_mode`.
+    pub monitor_output_mix: OutputBus,
+    /// Selects whether Monitor (`My Mix`), `Stream`, or a non-doubling union (`Both`) is auditioned.
+    #[serde(default)]
+    pub audition_mode: AuditionMode,
+    /// Selects which physical listening output(s) play the audition mix (`Primary` A1, `Secondary` A2, or `Both`).
+    #[serde(default)]
+    pub dual_output_mode: DualOutputMode,
+    /// When `true` (default outside Voicemeeter mode), `A2` mirrors the active audition mix per `dual_output_mode`.
+    #[serde(default = "default_true")]
+    pub dual_output_mirror_audition: bool,
+    #[serde(default)]
+    pub a2: BusState,
+    #[serde(default)]
+    pub a3: BusState,
+    #[serde(default)]
+    pub b2: BusState,
+}
+
+impl Default for MasterBusState {
+    fn default() -> Self {
+        Self {
+            monitor: BusState::default(),
+            stream: BusState::default(),
+            monitor_output_mix: OutputBus::Monitor,
+            audition_mode: AuditionMode::Monitor,
+            dual_output_mode: DualOutputMode::Primary,
+            dual_output_mirror_audition: true,
+            a2: BusState::default(),
+            a3: BusState::default(),
+            b2: BusState::default(),
+        }
+    }
+}
+
+impl MasterBusState {
+    /// Resolves the effective audition mode while honoring direct legacy `monitor_output_mix` mutations.
+    pub const fn effective_audition_mode(&self) -> AuditionMode {
+        match (self.audition_mode, self.monitor_output_mix) {
+            (AuditionMode::Both, _) => AuditionMode::Both,
+            (AuditionMode::Stream, _) => AuditionMode::Stream,
+            (AuditionMode::Monitor, OutputBus::Stream) => AuditionMode::Stream,
+            (AuditionMode::Monitor, OutputBus::Monitor) => AuditionMode::Monitor,
+        }
+    }
+
+    pub fn bus(&self, bus: BananaBus) -> &BusState {
+        match bus {
+            BananaBus::A1 => &self.monitor,
+            BananaBus::A2 => &self.a2,
+            BananaBus::A3 => &self.a3,
+            BananaBus::B1 => &self.stream,
+            BananaBus::B2 => &self.b2,
+        }
+    }
+
+    pub fn bus_mut(&mut self, bus: BananaBus) -> &mut BusState {
+        match bus {
+            BananaBus::A1 => &mut self.monitor,
+            BananaBus::A2 => &mut self.a2,
+            BananaBus::A3 => &mut self.a3,
+            BananaBus::B1 => &mut self.stream,
+            BananaBus::B2 => &mut self.b2,
+        }
+    }
+}
+
+/// Live status of the 1-click WAV tape recorder.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecorderStatus {
+    pub is_recording: bool,
+    pub source_bus: OutputBus,
+    pub sample_rate: u32,
+    pub elapsed_ms: u64,
+    pub frames_written: u64,
+    pub active_file: Option<String>,
+    pub last_file: Option<String>,
+    pub recordings_dir: String,
+}
+
+impl Default for RecorderStatus {
+    fn default() -> Self {
+        Self {
+            is_recording: false,
+            source_bus: OutputBus::Stream,
+            sample_rate: DEFAULT_SAMPLE_RATE,
+            elapsed_ms: 0,
+            frames_written: 0,
+            active_file: None,
+            last_file: None,
+            recordings_dir: String::new(),
+        }
+    }
+}
+
+/// Soundboard pad: plays a `.wav` file or a built-in synthesized sound.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SoundPad {
+    pub id: String,
+    pub name: String,
+    pub file_path: Option<String>,
+    pub builtin_synth: Option<String>,
+    pub color_accent: String,
+    pub hotkey: Option<String>,
+    pub volume_db: f32,
+    pub route_to_monitor: bool,
+    pub route_to_stream: bool,
+}
+
+impl Default for SoundPad {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            file_path: None,
+            builtin_synth: None,
+            color_accent: "#7C5CFF".to_string(),
+            hotkey: None,
+            volume_db: -6.0,
+            route_to_monitor: true,
+            route_to_stream: true,
+        }
+    }
+}
+
+/// Built-in synth identifiers, in pad order: (synth id, display name, accent).
+pub const BUILTIN_SYNTHS: [(&str, &str, &str); 6] = [
+    ("chime", "Chime", "#4FC3F7"),
+    ("notification", "Notification", "#81C784"),
+    ("airhorn", "Airhorn", "#FF7043"),
+    ("rimshot", "Rimshot", "#FFD54F"),
+    ("success", "Success", "#BA68C8"),
+    ("soft_whoosh", "Soft Whoosh", "#90A4AE"),
+];
+
+impl SoundPad {
+    /// The six starter pads backed by synthesized 48 kHz sounds.
+    pub fn builtin_pads() -> Vec<SoundPad> {
+        BUILTIN_SYNTHS
+            .iter()
+            .map(|(synth, name, color)| SoundPad {
+                id: format!("builtin-{synth}"),
+                name: (*name).to_string(),
+                builtin_synth: Some((*synth).to_string()),
+                color_accent: (*color).to_string(),
+                ..SoundPad::default()
+            })
+            .collect()
+    }
+}
+
+/// A finished recording on disk.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecordingFileInfo {
+    pub file_name: String,
+    pub path: String,
+    pub size_bytes: u64,
+    pub duration_ms: u64,
+    pub modified_epoch_secs: u64,
+}
+
+/// Partial mutation payload for a master output bus.
+///
+/// For `output_device_id`, `Some("")` clears the assigned device to `None`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct BusPatch {
+    #[serde(default)]
+    pub gain_db: Option<f32>,
+    #[serde(default)]
+    pub muted: Option<bool>,
+    #[serde(default)]
+    pub output_device_id: Option<String>,
+    #[serde(default)]
+    pub monitor_output_mix: Option<OutputBus>,
+    #[serde(default)]
+    pub audition_mode: Option<AuditionMode>,
+    #[serde(default)]
+    pub dual_output_mode: Option<DualOutputMode>,
+    #[serde(default)]
+    pub dual_output_mirror_audition: Option<bool>,
+}
+
+/// Audio endpoint direction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioDirection {
+    Input,
+    Output,
+}
+
+/// Hardware or virtual WASAPI audio device descriptor.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioDeviceInfo {
+    pub id: String,
+    pub name: String,
+    pub direction: AudioDirection,
+    pub is_default: bool,
+    pub is_elgato_virtual: bool,
+    pub sample_rate: u32,
+    pub channels: u16,
+}
+
+/// Real-time audio engine stream parameters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioEngineConfig {
+    pub sample_rate: u32,
+    pub buffer_frames: u32,
+    pub exclusive_mode: bool,
+}
+
+impl Default for AudioEngineConfig {
+    fn default() -> Self {
+        Self {
+            sample_rate: DEFAULT_SAMPLE_RATE,
+            buffer_frames: DEFAULT_BUFFER_FRAMES,
+            exclusive_mode: false,
+        }
+    }
+}
+
+/// Runtime telemetry for the active audio backend.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioEngineStatus {
+    pub running: bool,
+    pub backend_name: String,
+    pub sample_rate: u32,
+    pub buffer_frames: u32,
+    pub xrun_count: u64,
+}
+
+/// Per-channel or per-bus real-time metering sample.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct MeterReading {
+    pub peak_left_db: f32,
+    pub peak_right_db: f32,
+    pub rms_left_db: f32,
+    pub rms_right_db: f32,
+    pub clipping: bool,
+    pub gate_open: bool,
+    pub comp_gain_reduction_db: f32,
+}
+
+impl Default for MeterReading {
+    fn default() -> Self {
+        Self {
+            peak_left_db: MIN_GAIN_DB,
+            peak_right_db: MIN_GAIN_DB,
+            rms_left_db: MIN_GAIN_DB,
+            rms_right_db: MIN_GAIN_DB,
+            clipping: false,
+            gate_open: false,
+            comp_gain_reduction_db: 0.0,
+        }
+    }
+}
+
+/// Channel-scoped meter reading entry inside a `MeterSnapshot`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ChannelMeter {
+    pub channel_id: ChannelId,
+    pub reading: MeterReading,
+}
+
+/// Number of logarithmic FFT spectrum bands (`20 Hz` – `20 kHz`).
+pub const SPECTRUM_BANDS: usize = 32;
+/// Noise floor (dBFS) for the 32-band spectrum analyzer.
+pub const SPECTRUM_FLOOR_DB: f32 = -72.0;
+
+/// Zero-allocation 32-band logarithmic spectrum snapshot in dBFS (`[-72.0, 0.0]`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SpectrumData {
+    pub bands_db: [f32; SPECTRUM_BANDS],
+    pub peaks_db: [f32; SPECTRUM_BANDS],
+}
+
+impl Default for SpectrumData {
+    fn default() -> Self {
+        Self {
+            bands_db: [SPECTRUM_FLOOR_DB; SPECTRUM_BANDS],
+            peaks_db: [SPECTRUM_FLOOR_DB; SPECTRUM_BANDS],
+        }
+    }
+}
+
+/// Bounded-rate metering snapshot published only while audio is active.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct MeterSnapshot {
+    pub timestamp_ms: u64,
+    pub active: bool,
+    pub channels: Vec<ChannelMeter>,
+    pub monitor_master: MeterReading,
+    pub stream_master: MeterReading,
+    #[serde(default)]
+    pub master_spectrum: SpectrumData,
+    #[serde(default)]
+    pub selected_spectrum: SpectrumData,
+}
+
+/// Serializable mixer configuration snapshot stored inside profiles.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct MixerSnapshot {
+    pub channels: Vec<ChannelState>,
+    pub master: MasterBusState,
+    pub engine: AudioEngineConfig,
+    #[serde(default)]
+    pub custom_mixes: Vec<CustomMixState>,
+}
+
+/// Saved named mixer profile.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Profile {
+    pub name: String,
+    pub updated_at_ms: u64,
+    pub snapshot: MixerSnapshot,
+}
+
+/// Lightweight metadata entry returned when listing profiles.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileSummary {
+    pub name: String,
+    pub updated_at_ms: u64,
+    pub channel_count: usize,
+}
+
+impl From<&Profile> for ProfileSummary {
+    fn from(profile: &Profile) -> Self {
+        Self {
+            name: profile.name.clone(),
+            updated_at_ms: profile.updated_at_ms,
+            channel_count: profile.snapshot.channels.len(),
+        }
+    }
+}
+
+/// Complete live state of the AudLink mixer.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct MixerState {
+    pub channels: Vec<ChannelState>,
+    pub master: MasterBusState,
+    pub engine: AudioEngineConfig,
+    pub active_profile: Option<String>,
+    pub revision: u64,
+    #[serde(default)]
+    pub custom_mixes: Vec<CustomMixState>,
+    /// Channel whose live 32-band FFT spectrum is published in `MeterSnapshot::selected_spectrum`.
+    #[serde(default)]
+    pub selected_spectrum_channel: Option<ChannelId>,
+}
+
+impl MixerState {
+    /// Returns an empty mixer state (useful for empty-state UI & unit tests).
+    pub fn empty() -> Self {
+        Self::default()
+    }
+
+    /// Returns a Wave Link-inspired default studio console layout.
+    pub fn default_studio() -> Self {
+        use AudioSource::{DefaultInput, DefaultSystemLoopback, None as Silent};
+        let presets = [
+            ("System", ChannelKind::System, DefaultSystemLoopback),
+            ("Game", ChannelKind::Game, Silent),
+            ("Music", ChannelKind::Music, Silent),
+            ("Voice Chat", ChannelKind::VoiceChat, Silent),
+            ("Browser", ChannelKind::Browser, Silent),
+            ("Mic", ChannelKind::Mic, DefaultInput),
+        ];
+
+        let channels = presets
+            .into_iter()
+            .enumerate()
+            .map(|(order, (name, kind, source))| {
+                let mut ch = ChannelState::from_config(
+                    ChannelConfig {
+                        name: name.to_owned(),
+                        kind,
+                        input_device_id: None,
+                        color_accent: None,
+                        source: Some(source),
+                    },
+                    order,
+                );
+                // Mic and System loopback route to Stream (B1) only by default:
+                // Mic avoids self-monitoring echo, and System avoids doubling
+                // Windows default speaker audio back into the same speakers.
+                if matches!(kind, ChannelKind::Mic | ChannelKind::System) {
+                    ch.set_route(BananaBus::A1, false);
+                }
+                ch
+            })
+            .collect();
+
+        Self {
+            channels,
+            master: MasterBusState::default(),
+            engine: AudioEngineConfig::default(),
+            active_profile: None,
+            revision: 0,
+            custom_mixes: Vec::new(),
+            selected_spectrum_channel: None,
+        }
+    }
+
+    /// True when B1 (Stream) explicitly targets the same output device as A1 (Monitor),
+    /// which risks Discord screenshare mic echo or speaker feedback.
+    pub fn monitor_and_stream_share_device(&self, default_output_id: Option<&str>) -> bool {
+        let Some(b1) = self
+            .master
+            .stream
+            .output_device_id
+            .as_deref()
+            .filter(|s| !s.is_empty())
+        else {
+            return false;
+        };
+        let a1 = self
+            .master
+            .monitor
+            .output_device_id
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or(default_output_id);
+        a1 == Some(b1)
+    }
+
+    pub fn to_snapshot(&self) -> MixerSnapshot {
+        MixerSnapshot {
+            channels: self.channels.clone(),
+            master: self.master.clone(),
+            engine: self.engine,
+            custom_mixes: self.custom_mixes.clone(),
+        }
+    }
+}
+
+/// Event-driven domain notifications consumed by GPUI views and WebSocket clients.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum MixerEvent {
+    StateUpdated {
+        revision: u64,
+        state: Box<MixerState>,
+    },
+    ChannelCreated {
+        revision: u64,
+        channel: Box<ChannelState>,
+    },
+    ChannelUpdated {
+        revision: u64,
+        channel: Box<ChannelState>,
+    },
+    ChannelDeleted {
+        revision: u64,
+        channel_id: ChannelId,
+    },
+    ChannelsReordered {
+        revision: u64,
+        order: Vec<ChannelId>,
+    },
+    MasterUpdated {
+        revision: u64,
+        master: MasterBusState,
+    },
+    DevicesChanged {
+        devices: Vec<AudioDeviceInfo>,
+    },
+    ProfileActivated {
+        revision: u64,
+        name: String,
+    },
+}

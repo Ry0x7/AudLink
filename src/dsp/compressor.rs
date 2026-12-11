@@ -1,0 +1,202 @@
+//! Feed-forward stereo-linked compressor with makeup gain and GR telemetry.
+
+use crate::domain::models::{db_to_linear, CompressorConfig};
+
+use super::biquad::sanitize_sample;
+
+fn time_coeff(ms: f32, sample_rate: f32) -> f32 {
+    let ms = if ms.is_finite() { ms.max(0.1) } else { 0.1 };
+    let samples = (ms / 1000.0 * sample_rate).max(1.0);
+    (-1.0f32 / samples).exp()
+}
+
+/// Peak-detecting feed-forward compressor (stereo-linked detector).
+#[derive(Debug, Clone)]
+pub struct Compressor {
+    enabled: bool,
+    threshold_db: f32,
+    ratio: f32,
+    makeup_linear: f32,
+    attack_coeff: f32,
+    release_coeff: f32,
+    gain: f32,
+    gain_reduction_db: f32,
+}
+
+impl Default for Compressor {
+    fn default() -> Self {
+        Self::new(48_000)
+    }
+}
+
+impl Compressor {
+    pub fn new(sample_rate: u32) -> Self {
+        let mut c = Self {
+            enabled: false,
+            threshold_db: -18.0,
+            ratio: 3.0,
+            makeup_linear: 1.0,
+            attack_coeff: 0.0,
+            release_coeff: 0.0,
+            gain: 1.0,
+            gain_reduction_db: 0.0,
+        };
+        c.set_config(&CompressorConfig::default(), sample_rate);
+        c
+    }
+
+    pub fn set_config(&mut self, cfg: &CompressorConfig, sample_rate: u32) {
+        let sr = if sample_rate == 0 {
+            48_000
+        } else {
+            sample_rate
+        } as f32;
+        self.enabled = cfg.enabled;
+        self.threshold_db = if cfg.threshold_db.is_finite() {
+            cfg.threshold_db
+        } else {
+            -18.0
+        };
+        self.ratio = if cfg.ratio.is_finite() && cfg.ratio >= 1.0 {
+            cfg.ratio
+        } else {
+            1.0
+        };
+        self.makeup_linear = db_to_linear(cfg.makeup_gain_db.max(0.0));
+        if self.makeup_linear == 0.0 {
+            self.makeup_linear = 1.0;
+        }
+        self.attack_coeff = time_coeff(cfg.attack_ms, sr);
+        self.release_coeff = time_coeff(cfg.release_ms, sr);
+        if !self.enabled {
+            self.gain = 1.0;
+            self.gain_reduction_db = 0.0;
+        }
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    /// Current smoothed gain reduction in dB (<= 0 while compressing, 0 when idle/disabled).
+    pub fn gain_reduction_db(&self) -> f32 {
+        if self.enabled {
+            self.gain_reduction_db
+        } else {
+            0.0
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.gain = self.makeup_linear;
+        self.gain_reduction_db = 0.0;
+    }
+
+    #[inline]
+    pub fn process_sample(&mut self, l: f32, r: f32) -> (f32, f32) {
+        let l = sanitize_sample(l);
+        let r = sanitize_sample(r);
+        if !self.enabled {
+            self.gain = 1.0;
+            self.gain_reduction_db = 0.0;
+            return (l, r);
+        }
+        let peak = l.abs().max(r.abs());
+        let level_db = if peak > 1e-12 {
+            20.0 * peak.log10()
+        } else {
+            -240.0
+        };
+        let gr_db = if level_db > self.threshold_db {
+            -(level_db - self.threshold_db) * (1.0 - 1.0 / self.ratio)
+        } else {
+            0.0
+        };
+        let target_gain = db_to_linear(gr_db.max(-96.0)) * self.makeup_linear;
+        // Attack when gain must fall, release when it recovers.
+        let coeff = if target_gain < self.gain {
+            self.attack_coeff
+        } else {
+            self.release_coeff
+        };
+        self.gain = sanitize_sample(coeff * self.gain + (1.0 - coeff) * target_gain);
+        self.gain_reduction_db = sanitize_sample(
+            (if self.gain > 1e-12 {
+                20.0 * self.gain.log10()
+            } else {
+                -96.0
+            }) - 20.0 * self.makeup_linear.log10(),
+        )
+        .min(0.0);
+        (
+            sanitize_sample(l * self.gain),
+            sanitize_sample(r * self.gain),
+        )
+    }
+
+    pub fn process_block(&mut self, left: &mut [f32], right: &mut [f32]) {
+        for i in 0..left.len().min(right.len()) {
+            let (l, r) = self.process_sample(left[i], right[i]);
+            left[i] = l;
+            right[i] = r;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg(ratio: f32) -> CompressorConfig {
+        CompressorConfig {
+            enabled: true,
+            threshold_db: -20.0,
+            ratio,
+            attack_ms: 1.0,
+            release_ms: 50.0,
+            makeup_gain_db: 0.0,
+        }
+    }
+
+    #[test]
+    fn gain_reduction_matches_ratio_math() {
+        // Constant 0.5 peak = -6.02 dB; excess over -20 dB = 13.98 dB.
+        // ratio 4 => GR = -13.98 * (1 - 1/4) = -10.49 dB steady state.
+        let mut comp = Compressor::new(48_000);
+        comp.set_config(&cfg(4.0), 48_000);
+        comp.reset();
+        let mut l = vec![0.5f32; 48_000];
+        let mut r = vec![0.5f32; 48_000];
+        comp.process_block(&mut l, &mut r);
+        let gr = comp.gain_reduction_db();
+        assert!((gr - (-10.49)).abs() < 0.6, "gr={gr}");
+        let expected_out = 0.5 * 10.0_f32.powf(-10.49 / 20.0);
+        assert!((l[47_000] - expected_out).abs() < 0.02, "out={}", l[47_000]);
+    }
+
+    #[test]
+    fn below_threshold_passes_and_makeup_works() {
+        let mut comp = Compressor::new(48_000);
+        let mut c = cfg(4.0);
+        c.makeup_gain_db = 6.0;
+        comp.set_config(&c, 48_000);
+        comp.reset();
+        let mut l = vec![0.01f32; 4800]; // -40 dB, below threshold
+        let mut r = vec![0.01f32; 4800];
+        comp.process_block(&mut l, &mut r);
+        assert!(comp.gain_reduction_db().abs() < 0.01);
+        assert!(l[4799] > 0.019, "makeup +6 dB expected, got {}", l[4799]);
+    }
+
+    #[test]
+    fn ratio_one_is_transparent() {
+        let mut comp = Compressor::new(48_000);
+        comp.set_config(&cfg(1.0), 48_000);
+        comp.reset();
+        let mut l = vec![0.9f32; 4800];
+        let mut r = l.clone();
+        comp.process_block(&mut l, &mut r);
+        assert!(comp.gain_reduction_db().abs() < 0.05);
+        assert!(l[4799] > 0.85);
+    }
+}

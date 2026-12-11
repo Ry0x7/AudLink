@@ -1,0 +1,111 @@
+//! Launch-at-login via `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
+
+use crate::error::Result;
+
+#[cfg(windows)]
+mod imp {
+    use windows::core::{w, PCWSTR};
+    use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
+        HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ,
+    };
+
+    use crate::error::{AudLinkError, Result};
+
+    const RUN_KEY: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
+    const VALUE_NAME: PCWSTR = w!("AudLink");
+
+    /// Closes the registry key on drop.
+    struct Key(HKEY);
+    impl Drop for Key {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` is a key handle opened by `RegOpenKeyExW` and closed exactly once.
+            unsafe {
+                let _ = RegCloseKey(self.0);
+            }
+        }
+    }
+
+    fn open(access: windows::Win32::System::Registry::REG_SAM_FLAGS) -> Result<Key> {
+        let mut hkey = HKEY::default();
+        // SAFETY: valid NUL-terminated key path; `hkey` is a valid out pointer.
+        let status = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, RUN_KEY, None, access, &mut hkey) };
+        if status == ERROR_SUCCESS {
+            Ok(Key(hkey))
+        } else {
+            Err(AudLinkError::Internal(format!(
+                "cannot open Run registry key: {status:?}"
+            )))
+        }
+    }
+
+    pub fn is_enabled() -> bool {
+        let Ok(key) = open(KEY_QUERY_VALUE) else {
+            return false;
+        };
+        // SAFETY: only queries the value's existence; null data/size pointers are allowed.
+        unsafe { RegQueryValueExW(key.0, VALUE_NAME, None, None, None, None) == ERROR_SUCCESS }
+    }
+
+    pub fn set_enabled(command: Option<&str>) -> Result<()> {
+        let key = open(KEY_SET_VALUE)?;
+        // SAFETY: `key` is open with KEY_SET_VALUE; buffers outlive the calls.
+        let status = unsafe {
+            match command {
+                Some(cmd) => {
+                    let wide: Vec<u8> = cmd
+                        .encode_utf16()
+                        .chain(std::iter::once(0))
+                        .flat_map(u16::to_le_bytes)
+                        .collect();
+                    RegSetValueExW(key.0, VALUE_NAME, None, REG_SZ, Some(&wide))
+                }
+                None => RegDeleteValueW(key.0, VALUE_NAME),
+            }
+        };
+        // Deleting an already-absent value is success.
+        if status == ERROR_SUCCESS || (command.is_none() && status == ERROR_FILE_NOT_FOUND) {
+            Ok(())
+        } else {
+            Err(AudLinkError::Internal(format!(
+                "cannot update startup registry value: {status:?}"
+            )))
+        }
+    }
+}
+
+/// Run-key command line: `"C:\path\audlink.exe"` plus ` --minimized` when requested.
+pub fn startup_command(exe: &std::path::Path, start_minimized: bool) -> String {
+    let flag = if start_minimized { " --minimized" } else { "" };
+    format!("\"{}\"{flag}", exe.display())
+}
+
+/// Whether the `AudLink` Run value exists for the current user.
+#[cfg(windows)]
+pub fn is_startup_enabled() -> bool {
+    imp::is_enabled()
+}
+
+/// Adds (or removes) the Run value that launches this executable at login.
+#[cfg(windows)]
+pub fn set_startup_enabled(enabled: bool, start_minimized: bool) -> Result<()> {
+    if enabled {
+        let exe = std::env::current_exe().map_err(|e| {
+            crate::error::AudLinkError::Internal(format!("cannot resolve current exe: {e}"))
+        })?;
+        imp::set_enabled(Some(&startup_command(&exe, start_minimized)))
+    } else {
+        imp::set_enabled(None)
+    }
+}
+
+#[cfg(not(windows))]
+pub fn is_startup_enabled() -> bool {
+    false
+}
+
+#[cfg(not(windows))]
+pub fn set_startup_enabled(_enabled: bool, _start_minimized: bool) -> Result<()> {
+    Ok(())
+}

@@ -1,0 +1,30 @@
+# Security Policy
+
+## Supported Versions
+
+| Version | Supported |
+| :--- | :--- |
+| `0.1.x` | Yes |
+
+## Reporting a Vulnerability
+
+Please **do not** open a public GitHub issue for security vulnerabilities.
+
+Instead, report vulnerabilities privately through **GitHub Security Advisories** on this repository (`Security` -> `Advisories` -> `Report a vulnerability`):
+https://github.com/Ry0x7/AudLink/security/advisories/new
+
+Include:
+- A description of the issue and potential impact
+- Steps to reproduce (or a minimal proof-of-concept)
+- Affected version / commit hash and Windows version
+
+We aim to acknowledge reports within 72 hours and coordinate a fix before public disclosure.
+
+## Native Runtime & Win32 Transparency Notes
+
+AudLink is a native desktop audio application with a small, explicit local attack surface:
+
+- **Local-Only Control API**: By default, the embedded Axum HTTP/WebSocket API binds strictly to loopback (`127.0.0.1:1824`, configurable via `AUDLINK_BIND_ADDR`). Do not bind to `0.0.0.0` on untrusted networks, as the local control API is designed for local hotkeys/Stream Deck automation without network authentication.
+- **Native VST3 / VST2 / CLAP Plugin Loading**: Audio plugins are native Windows DLLs loaded in-process (`libloading`) with native Win32 `HWND` editor windows. Only scan and load plugins from trusted vendors; AudLink sanitizes plugin audio outputs (`NaN`/`Inf`/subnormal clamping to `±4.0`), but a malicious native plugin executes with the current user's privileges.
+- **No Elevation Required for the App**: `audlink.exe` and `installer/install-audlink.ps1` run strictly under the current user account (`%LOCALAPPDATA%\Programs\AudLink`, `%LOCALAPPDATA%\AudLink\settings.json`, `HKCU\...\Run`). Only the optional kernel virtual audio driver in `drivers/audlink-vad/` requires Administrator privileges and proper driver signing.
+- **No Telemetry or Outbound Network Calls**: AudLink makes zero background internet requests and collects zero telemetry.

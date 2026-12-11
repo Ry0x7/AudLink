@@ -1,1 +1,33 @@
-/target
+# Rust build output & local state
+target/
+*.rs.bk
+*.pdb
+*.res
+
+# Dependencies & build output
+node_modules/
+dist/
+installer/dist/
+build/
+
+# Environment secrets
+.env*
+!.env.example
+
+# Local runtime state & profiles
+data/
+state/
+.audlink-data/
+*.state.json
+*.local.json
+
+# OS & logs
+.DS_Store
+Thumbs.db
+*.log
+
+# Chryypt-OS & Graphify local index state
+graphify-out/
+.graphify_*
+.chryypt/
+.t3/

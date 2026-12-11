@@ -1,0 +1,162 @@
+//! Real-time 32-band logarithmic FFT spectrum visualizer (`20 Hz` – `20 kHz`, `-72 dBFS` .. `0 dBFS`).
+//!
+//! Purely event-driven: paints strictly from `MeterSnapshot::master_spectrum` or
+//! `MeterSnapshot::selected_spectrum` with zero timers or animation loops.
+
+use gpui::{
+    bounds, canvas, div, fill, linear_color_stop, linear_gradient, point, prelude::*, px, quad,
+    size, BorderStyle, Bounds, Corners, Div, Edges, Hsla, Pixels, Window,
+};
+
+use crate::domain::models::{SpectrumData, SPECTRUM_BANDS, SPECTRUM_FLOOR_DB};
+use crate::ui::theme::{alpha, Palette};
+
+/// Maps a spectrum band magnitude in `[SPECTRUM_FLOOR_DB (-72), 0.0]` dBFS to `[0.0, 1.0]`.
+#[inline]
+pub fn spectrum_db_to_ratio(db: f32) -> f32 {
+    if !db.is_finite() || db <= SPECTRUM_FLOOR_DB {
+        return 0.0;
+    }
+    ((db - SPECTRUM_FLOOR_DB) / (0.0 - SPECTRUM_FLOOR_DB)).clamp(0.0, 1.0)
+}
+
+/// Paints 32 log-spaced gradient spectrum bars with rounded top caps and crisp peak-hold ticks.
+///
+/// When `eq_backdrop` is `true`, uses subtle translucency so the 8-band EQ curve and band
+/// handles read cleanly over the live spectrum.
+pub fn paint_spectrum_bands(
+    b: Bounds<Pixels>,
+    data: &SpectrumData,
+    accent: Hsla,
+    p: &Palette,
+    compact: bool,
+    eq_backdrop: bool,
+    window: &mut Window,
+) {
+    let w = f32::from(b.size.width).max(1.0);
+    let h = f32::from(b.size.height).max(1.0);
+    let ox = f32::from(b.origin.x);
+    let oy = f32::from(b.origin.y);
+
+    let gap = if compact {
+        1.0
+    } else if eq_backdrop {
+        2.0
+    } else {
+        2.5
+    };
+    let total_gap = gap * (SPECTRUM_BANDS - 1) as f32;
+    let bar_w = ((w - total_gap) / SPECTRUM_BANDS as f32).max(1.5);
+    let cap_r = (bar_w * 0.42).clamp(1.0, if compact { 2.0 } else { 3.0 });
+    let tick_h = if compact { 1.5 } else { 2.0 };
+
+    // Subtle baseline anchor
+    if !eq_backdrop {
+        window.paint_quad(fill(
+            bounds(point(px(ox), px(oy + h - 1.0)), size(px(w), px(1.0))),
+            p.subtle,
+        ));
+    }
+
+    let (top_alpha, bot_alpha, peak_alpha) = if eq_backdrop {
+        (0.28, 0.05, 0.48)
+    } else if compact {
+        (0.88, 0.24, 0.92)
+    } else {
+        (0.82, 0.20, 0.95)
+    };
+
+    for i in 0..SPECTRUM_BANDS {
+        let level = spectrum_db_to_ratio(data.bands_db[i]);
+        let peak = spectrum_db_to_ratio(data.peaks_db[i]).max(level);
+        let x = ox + i as f32 * (bar_w + gap);
+
+        let bar_tint = if data.bands_db[i] >= -3.0 {
+            p.red
+        } else if data.bands_db[i] >= -10.0 {
+            p.amber
+        } else {
+            accent
+        };
+
+        if level > 0.008 {
+            let bar_h = (level * (h - 2.0)).max(2.0);
+            let y = oy + h - bar_h;
+            let bar_bounds = bounds(point(px(x), px(y)), size(px(bar_w), px(bar_h)));
+            let grad = linear_gradient(
+                180.0,
+                linear_color_stop(alpha(bar_tint, top_alpha), 0.0),
+                linear_color_stop(alpha(accent, bot_alpha), 1.0),
+            );
+            window.paint_quad(quad(
+                bar_bounds,
+                Corners {
+                    top_left: px(cap_r),
+                    top_right: px(cap_r),
+                    bottom_left: px(0.0),
+                    bottom_right: px(0.0),
+                },
+                grad,
+                Edges::default(),
+                Hsla::transparent_black(),
+                BorderStyle::Solid,
+            ));
+        }
+
+        if peak > 0.015 {
+            let peak_tint = if data.peaks_db[i] >= -3.0 {
+                p.red
+            } else if data.peaks_db[i] >= -10.0 {
+                p.amber
+            } else {
+                accent
+            };
+            let py = (oy + h - peak * (h - 2.0) - tick_h).clamp(oy, oy + h - tick_h);
+            window.paint_quad(quad(
+                bounds(point(px(x), px(py)), size(px(bar_w), px(tick_h))),
+                Corners::all(px(1.0)),
+                alpha(peak_tint, peak_alpha),
+                Edges::default(),
+                Hsla::transparent_black(),
+                BorderStyle::Solid,
+            ));
+        }
+    }
+}
+
+/// 21st.dev-grade 32-band logarithmic spectrum visualizer with smooth translucent gradient
+/// bars, rounded bar caps, and crisp peak-hold ticks (`-72 dB` to `0 dB`).
+pub fn render_spectrum_bars(
+    data: &SpectrumData,
+    accent: Hsla,
+    p: &Palette,
+    height_px: f32,
+    compact: bool,
+) -> Div {
+    let snapshot = *data;
+    let palette = *p;
+    div().w_full().h(px(height_px)).child(
+        canvas(
+            |b, _, _| b,
+            move |b, _, window, _| {
+                paint_spectrum_bands(b, &snapshot, accent, &palette, compact, false, window);
+            },
+        )
+        .size_full(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spectrum_db_to_ratio_maps_floor_mid_ceiling_and_nan() {
+        assert_eq!(spectrum_db_to_ratio(SPECTRUM_FLOOR_DB), 0.0);
+        assert_eq!(spectrum_db_to_ratio(-120.0), 0.0);
+        assert_eq!(spectrum_db_to_ratio(f32::NAN), 0.0);
+        assert!((spectrum_db_to_ratio(-36.0) - 0.5).abs() < 1e-6);
+        assert_eq!(spectrum_db_to_ratio(0.0), 1.0);
+        assert_eq!(spectrum_db_to_ratio(6.0), 1.0);
+    }
+}

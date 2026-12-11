@@ -1,0 +1,128 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 630" width="1200" height="630">
+  <defs>
+    <radialGradient id="studio-focus" cx="76%" cy="50%" r="48%">
+      <stop offset="0%" stop-color="#0A84FF" stop-opacity="0.16"/>
+      <stop offset="55%" stop-color="#0A84FF" stop-opacity="0.04"/>
+      <stop offset="100%" stop-color="#090B10" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="card-sheen" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#141822"/>
+      <stop offset="100%" stop-color="#0C0F16"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Deep matte obsidian background -->
+  <rect width="1200" height="630" fill="#090B10"/>
+  <rect width="1200" height="630" fill="url(#studio-focus)"/>
+
+  <!-- Architectural hairline grid -->
+  <g stroke="#FFFFFF" stroke-opacity="0.035" stroke-width="1">
+    <line x1="0" y1="126" x2="1200" y2="126"/>
+    <line x1="0" y1="252" x2="1200" y2="252"/>
+    <line x1="0" y1="378" x2="1200" y2="378"/>
+    <line x1="0" y1="504" x2="1200" y2="504"/>
+    <line x1="200" y1="0" x2="200" y2="630"/>
+    <line x1="400" y1="0" x2="400" y2="630"/>
+    <line x1="600" y1="0" x2="600" y2="630"/>
+    <line x1="800" y1="0" x2="800" y2="630"/>
+    <line x1="1000" y1="0" x2="1000" y2="630"/>
+  </g>
+
+  <!-- Inner precision frame -->
+  <rect x="32" y="32" width="1136" height="566" rx="20" fill="none" stroke="#FFFFFF" stroke-opacity="0.08" stroke-width="1.5"/>
+
+  <!-- Left column: Brand + Copy + Verified Metrics -->
+  <g transform="translate(80, 96)">
+    <!-- Option A Horizon Cut logo scaled to 56x56 -->
+    <g transform="scale(0.4375)">
+      <rect x="2" y="2" width="124" height="124" rx="28" fill="#101319" stroke="#2B313E" stroke-width="2"/>
+      <rect x="3.5" y="3.5" width="121" height="121" rx="26.5" fill="none" stroke="#FFFFFF" stroke-opacity="0.06" stroke-width="1"/>
+      <rect x="20" y="78" width="88" height="2" rx="1" fill="#FFFFFF" fill-opacity="0.16"/>
+      <path d="M24 76V66a4 4 0 0 1 8 0v10Z" fill="#F2F5FA" fill-opacity="0.72"/>
+      <path d="M36 76V52a4 4 0 0 1 8 0v24Z" fill="#F2F5FA" fill-opacity="0.86"/>
+      <path d="M48 76V38a4 4 0 0 1 8 0v38Z" fill="#F2F5FA"/>
+      <path d="M60 76V26a4 4 0 0 1 8 0v50Z" fill="#0A84FF"/>
+      <path d="M72 76V44a4 4 0 0 1 8 0v32Z" fill="#F2F5FA"/>
+      <path d="M84 76V56a4 4 0 0 1 8 0v20Z" fill="#F2F5FA" fill-opacity="0.86"/>
+      <path d="M96 76V68a4 4 0 0 1 8 0v8Z" fill="#F2F5FA" fill-opacity="0.72"/>
+      <path d="M48 83h8v2a2 2 0 0 1-2 2h-4a2 2 0 0 1-2-2Z" fill="#F2F5FA" fill-opacity="0.14"/>
+      <path d="M60 83h8v4a2 2 0 0 1-2 2h-4a2 2 0 0 1-2-2Z" fill="#0A84FF" fill-opacity="0.32"/>
+      <path d="M72 83h8v2a2 2 0 0 1-2 2h-4a2 2 0 0 1-2-2Z" fill="#F2F5FA" fill-opacity="0.14"/>
+    </g>
+
+    <text x="74" y="38" fill="#F5F6F8" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="30" font-weight="600" letter-spacing="-0.03em">AudLink</text>
+    <rect x="206" y="15" width="68" height="26" rx="13" fill="#181C26" stroke="#FFFFFF" stroke-opacity="0.1" stroke-width="1"/>
+    <text x="240" y="32.5" text-anchor="middle" fill="#9BA1AE" font-family="'JetBrains Mono', ui-monospace, monospace" font-size="13" font-weight="500">v0.1.0</text>
+  </g>
+
+  <!-- Eyebrow -->
+  <g transform="translate(80, 198)">
+    <circle cx="5" cy="-4" r="4" fill="#30D158"/>
+    <text x="18" y="0" fill="#9BA1AE" font-family="'JetBrains Mono', ui-monospace, monospace" font-size="13" font-weight="500" letter-spacing="0.12em">NATIVE RUST + GPUI · WINDOWS 10 &amp; 11</text>
+  </g>
+
+  <!-- Headline -->
+  <text x="80" y="278" fill="#F5F6F8" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="64" font-weight="700" letter-spacing="-0.04em">Studio mixing.</text>
+  <text x="80" y="348" fill="#9BA1AE" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="64" font-weight="700" letter-spacing="-0.04em">Zero bloat.</text>
+
+  <!-- Subcopy -->
+  <text x="80" y="402" fill="#9BA1AE" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="21" font-weight="400">Per-app virtual isolation, Focusrite XLR DSP, native</text>
+  <text x="80" y="432" fill="#9BA1AE" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="21" font-weight="400">VST3/VST2/CLAP hosting, and 3D/8D spatial audio.</text>
+
+  <!-- Telemetry Pills -->
+  <g transform="translate(80, 484)">
+    <rect x="0" y="0" width="146" height="56" rx="12" fill="#11141C" stroke="#FFFFFF" stroke-opacity="0.08"/>
+    <text x="16" y="24" fill="#F5F6F8" font-family="'JetBrains Mono', ui-monospace, monospace" font-size="17" font-weight="600">15.1 MB</text>
+    <text x="16" y="44" fill="#646B78" font-family="Inter, sans-serif" font-size="12" font-weight="500">Single Binary</text>
+
+    <rect x="160" y="0" width="142" height="56" rx="12" fill="#11141C" stroke="#FFFFFF" stroke-opacity="0.08"/>
+    <text x="176" y="24" fill="#F5F6F8" font-family="'JetBrains Mono', ui-monospace, monospace" font-size="17" font-weight="600">~65 MB</text>
+    <text x="176" y="44" fill="#646B78" font-family="Inter, sans-serif" font-size="12" font-weight="500">Settled RAM</text>
+
+    <rect x="316" y="0" width="150" height="56" rx="12" fill="#11141C" stroke="#FFFFFF" stroke-opacity="0.08"/>
+    <text x="332" y="24" fill="#30D158" font-family="'JetBrains Mono', ui-monospace, monospace" font-size="17" font-weight="600">0 WebView</text>
+    <text x="332" y="44" fill="#646B78" font-family="Inter, sans-serif" font-size="12" font-weight="500">Pure Rust GPUI</text>
+  </g>
+
+  <!-- Right Column: Sculptural Horizon Cut + 360 Spatial Radar Visual -->
+  <g transform="translate(728, 96)">
+    <rect x="0" y="0" width="392" height="444" rx="18" fill="url(#card-sheen)" stroke="#FFFFFF" stroke-opacity="0.09" stroke-width="1.2"/>
+
+    <!-- Concentric Spatial Radar Rings -->
+    <g transform="translate(196, 174)">
+      <circle cx="0" cy="0" r="124" fill="none" stroke="#FFFFFF" stroke-opacity="0.07" stroke-width="1"/>
+      <circle cx="0" cy="0" r="86" fill="none" stroke="#FFFFFF" stroke-opacity="0.1" stroke-width="1" stroke-dasharray="3 5"/>
+      <circle cx="0" cy="0" r="46" fill="none" stroke="#0A84FF" stroke-opacity="0.28" stroke-width="1"/>
+      <line x1="-136" y1="0" x2="136" y2="0" stroke="#FFFFFF" stroke-opacity="0.05" stroke-width="1"/>
+      <line x1="0" y1="-136" x2="0" y2="136" stroke="#FFFFFF" stroke-opacity="0.05" stroke-width="1"/>
+
+      <!-- Orbit vector + Studio Blue sound source satellite -->
+      <line x1="0" y1="0" x2="72" y2="-48" stroke="#0A84FF" stroke-opacity="0.45" stroke-width="1.5"/>
+      <circle cx="0" cy="0" r="6" fill="#F5F6F8"/>
+      <circle cx="72" cy="-48" r="18" fill="#0A84FF" fill-opacity="0.16"/>
+      <circle cx="72" cy="-48" r="7" fill="#0A84FF"/>
+      <circle cx="72" cy="-48" r="2.5" fill="#FFFFFF"/>
+    </g>
+
+    <!-- Horizon Cut 11-bar sculptural spectrum -->
+    <g transform="translate(46, 316)">
+      <rect x="0" y="72" width="300" height="2" rx="1" fill="#FFFFFF" fill-opacity="0.16"/>
+      <path d="M12 68V52a5 5 0 0 1 10 0v16Z" fill="#F2F5FA" fill-opacity="0.34"/>
+      <path d="M38 68V40a5 5 0 0 1 10 0v28Z" fill="#F2F5FA" fill-opacity="0.5"/>
+      <path d="M64 68V28a5 5 0 0 1 10 0v40Z" fill="#F2F5FA" fill-opacity="0.68"/>
+      <path d="M90 68V18a5 5 0 0 1 10 0v50Z" fill="#F2F5FA" fill-opacity="0.86"/>
+      <path d="M116 68V10a5 5 0 0 1 10 0v58Z" fill="#F2F5FA"/>
+      <path d="M142 68V2a5 5 0 0 1 10 0v66Z" fill="#0A84FF"/>
+      <path d="M168 68V14a5 5 0 0 1 10 0v54Z" fill="#F2F5FA"/>
+      <path d="M194 68V24a5 5 0 0 1 10 0v44Z" fill="#F2F5FA" fill-opacity="0.82"/>
+      <path d="M220 68V34a5 5 0 0 1 10 0v34Z" fill="#F2F5FA" fill-opacity="0.64"/>
+      <path d="M246 68V44a5 5 0 0 1 10 0v24Z" fill="#F2F5FA" fill-opacity="0.46"/>
+      <path d="M272 68V54a5 5 0 0 1 10 0v14Z" fill="#F2F5FA" fill-opacity="0.30"/>
+
+      <!-- Clipped reflection ticks -->
+      <path d="M116 78h10v4a3 3 0 0 1-3 3h-4a3 3 0 0 1-3-3Z" fill="#F2F5FA" fill-opacity="0.14"/>
+      <path d="M142 78h10v8a3 3 0 0 1-3 3h-4a3 3 0 0 1-3-3Z" fill="#0A84FF" fill-opacity="0.34"/>
+      <path d="M168 78h10v4a3 3 0 0 1-3 3h-4a3 3 0 0 1-3-3Z" fill="#F2F5FA" fill-opacity="0.14"/>
+    </g>
+  </g>
+</svg>

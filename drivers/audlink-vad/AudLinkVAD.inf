@@ -1,0 +1,95 @@
+; AudLinkVAD.inf -- AudLink Virtual Audio Driver (root-enumerated, x64)
+; Fresh AudLink-owned identifiers only. No third-party vendor identifiers are
+; used anywhere in this package (see docs/REA_WAVELINK_FINDINGS.md 10.2).
+[Version]
+Signature="$WINDOWS NT$"
+Class=AudLinkVAD
+ClassGuid={758B313C-6C02-44F6-B0E4-5EECEAB2126E}
+ClassVer=1.0
+Provider=%Provider%
+DriverVer=12/11/2026,0.1.0.0
+CatalogFile=AudLinkVAD.cat
+PnpLockdown=1
+
+[SourceDisksNames]
+1=%DiskName%,,,
+
+[SourceDisksFiles]
+AudLinkVAD.sys=1
+
+[ClassInstall32]
+AddReg=ClassReg
+
+[ClassReg]
+HKR,,,,%ClassName%
+HKR,,Icon,,-5
+
+[DestinationDirs]
+DefaultDestDir=12
+
+[Manufacturer]
+%ManufacturerName%=AudLink,NTamd64
+
+[AudLink.NTamd64]
+%DeviceName%=AudLinkVAD.Install,ROOT\AUDLINK_VAD
+
+[AudLinkVAD.Install]
+CopyFiles=AudLinkVAD.CopyFiles
+
+[AudLinkVAD.CopyFiles]
+AudLinkVAD.sys
+
+[AudLinkVAD.Install.Services]
+AddService=AudLinkVAD,0x00000002,AudLinkVAD.ServiceInstall
+
+[AudLinkVAD.ServiceInstall]
+DisplayName=%ServiceName%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%12%\AudLinkVAD.sys
+LoadOrderGroup=Base
+
+[AudLinkVAD.Install.HW]
+AddReg=AudLinkVAD.AddReg
+
+[AudLinkVAD.AddReg]
+; Device-interface GUID owned by AudLink (fresh, registered here only).
+HKR,,DeviceInterfaceGUIDs,0x00010000,0x00000000,"{1290145C-18B9-42E4-B512-5570AE3A6339}"
+HKR,,"AcousticEchoCancellation",0x00010001,0x00000001
+; MediaCategories GUIDs: one fresh GUID per virtual endpoint role.
+HKR,MediaCategories\{BB60D5C8-7E77-4711-BF45-B481467A738F},,,"AudLink System"
+HKR,MediaCategories\{19BC3C1A-FE3D-490D-BC4D-A468FD88690C},,,"AudLink Game"
+HKR,MediaCategories\{B936B338-5EFA-402F-A5E5-2139E7D1941A},,,"AudLink Music"
+HKR,MediaCategories\{45A96205-FACF-4266-8552-67B94A67B6E5},,,"AudLink Voice Chat"
+HKR,MediaCategories\{52699EFD-D517-4DB3-9CBE-36FDC153CA96},,,"AudLink Browser"
+HKR,MediaCategories\{469E1F60-5DA0-4787-B548-31569FDE09F4},,,"AudLink SFX"
+HKR,MediaCategories\{60B577DF-F1D6-4606-A0DA-ED360741672F},,,"AudLink Mic FX"
+HKR,MediaCategories\{4CBCF2BA-C55C-4B74-B772-180A25C6FB42},,,"AudLink Stream Mix"
+HKR,MediaCategories\{A4B5B128-5601-4E5B-87CE-A4E5E6CAD368},,,"AudLink Aux Mix"
+; Endpoint friendly names (render endpoints also expose a KS loopback capture pin).
+HKR,Endpoints,,,"AudLink System,AudLink Game,AudLink Music,AudLink Voice Chat,AudLink Browser,AudLink SFX,AudLink Mic FX,AudLink Stream Mix,AudLink Aux Mix"
+; KS topology node names used by the miniport (see endpoints.h).
+HKR,Topology,KSNODE_TYPE_MICROPHONE,0x00000000,"AudLink Mic FX"
+HKR,Topology,KSNODE_TYPE_SPEAKER,0x00000000,"AudLink System"
+
+[AudLinkVAD.Install.Wdf]
+; WDM/PortCls driver: no co-installer required.
+
+[AudLinkVAD.Install.Interfaces]
+; Device interface GUID (fresh AudLink GUID, see DeviceInterfaceGUIDs above).
+AddInterface={1290145C-18B9-42E4-B512-5570AE3A6339},AudLinkVAD.AddInterface
+
+[AudLinkVAD.AddInterface]
+AddReg=AudLinkVAD.AddInterface.Reg
+
+[AudLinkVAD.AddInterface.Reg]
+HKR,,FriendlyName,0x00000000,%DeviceName%
+
+[Strings]
+Provider="Chryypt"
+ManufacturerName="Chryypt"
+ClassName="AudLink Virtual Audio Devices"
+DeviceName="AudLink Virtual Audio Driver"
+ServiceName="AudLink Virtual Audio Driver"
+DiskName="AudLink Virtual Audio Driver Installation Disk"

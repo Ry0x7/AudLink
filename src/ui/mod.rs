@@ -1,0 +1,721 @@
+//! Native GPUI 0.3 Apple-Pro studio console, System Tray integration, and window lifecycle.
+
+pub mod app_logo;
+pub mod channel_strip;
+pub mod controls;
+pub mod effects_page;
+pub mod fx_sheet;
+pub mod icons;
+pub mod master_section;
+pub mod meter_bar;
+pub mod mini_mode;
+pub mod mixer_view;
+pub mod onboarding;
+pub mod overlays;
+pub mod recorder_page;
+pub mod routing_page;
+pub mod settings_page;
+pub mod sidebar;
+pub mod soundboard_page;
+pub mod spectrum_view;
+pub mod theme;
+
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+use std::sync::Arc;
+
+use gpui::{
+    prelude::*, px, size, AnyWindowHandle, App, Application, Bounds, Entity, TitlebarOptions,
+    Window, WindowBounds, WindowOptions,
+};
+use tokio::sync::oneshot;
+use tracing::warn;
+
+use crate::config::AppConfig;
+use crate::domain::models::{AuditionMode, ChannelKind, DualOutputMode, OutputBus};
+use crate::domain::ports::AudioBackend;
+use crate::domain::service::MixerService;
+use crate::error::Result;
+use crate::system::hotkeys::GlobalHotkeyManager;
+use crate::system::settings::{HotkeyAction, UserSettings};
+pub use mixer_view::MixerView;
+use theme::{
+    FULL_WINDOW_HEIGHT_PX, FULL_WINDOW_WIDTH_PX, MINI_WINDOW_HEIGHT_PX, MINI_WINDOW_WIDTH_PX,
+};
+
+#[cfg(windows)]
+mod win32_window {
+    use gpui::Window;
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, WPARAM};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        IsIconic, IsWindowVisible, IsZoomed, LoadImageW, PostMessageW, SendMessageW,
+        SetForegroundWindow, ShowWindow, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTSIZE,
+        LR_SHARED, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, SW_HIDE, SW_RESTORE, SW_SHOW, WM_SETICON,
+        WM_SYSCOMMAND,
+    };
+
+    pub fn window_hwnd(window: &Window) -> isize {
+        match HasWindowHandle::window_handle(window) {
+            Ok(handle) => match handle.as_raw() {
+                RawWindowHandle::Win32(win32) => win32.hwnd.get(),
+                _ => 0,
+            },
+            Err(_) => 0,
+        }
+    }
+
+    pub fn is_visible_unminimized(hwnd: isize) -> bool {
+        if hwnd == 0 {
+            return false;
+        }
+        let h = HWND(hwnd as *mut core::ffi::c_void);
+        // SAFETY: `h` is a live top-level Win32 window handle owned by this process.
+        unsafe { IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() }
+    }
+
+    pub fn is_hwnd_maximized(hwnd: isize) -> bool {
+        if hwnd == 0 {
+            return false;
+        }
+        let h = HWND(hwnd as *mut core::ffi::c_void);
+        // SAFETY: `h` is a live top-level Win32 window handle owned by this process.
+        unsafe { IsZoomed(h).as_bool() }
+    }
+
+    /// Posts `WM_SYSCOMMAND` (`SC_MAXIMIZE` / `SC_RESTORE`) so Windows runs the full native
+    /// resize path into GPUI's `WM_SIZE` D3D11 swapchain resize (eliminating white void).
+    pub fn toggle_maximize_hwnd(hwnd: isize) {
+        if hwnd == 0 {
+            return;
+        }
+        let h = HWND(hwnd as *mut core::ffi::c_void);
+        // SAFETY: `h` is a live top-level Win32 window handle owned by this process.
+        unsafe {
+            let cmd = if IsZoomed(h).as_bool() {
+                SC_RESTORE
+            } else {
+                SC_MAXIMIZE
+            };
+            let _ = PostMessageW(Some(h), WM_SYSCOMMAND, WPARAM(cmd as usize), LPARAM(0));
+        }
+    }
+
+    /// Posts `WM_SYSCOMMAND` (`SC_MINIMIZE`) to keep DWM & GPUI window state synchronized.
+    pub fn minimize_hwnd(hwnd: isize) {
+        if hwnd == 0 {
+            return;
+        }
+        let h = HWND(hwnd as *mut core::ffi::c_void);
+        // SAFETY: `h` is a live top-level Win32 window handle owned by this process.
+        unsafe {
+            let _ = PostMessageW(
+                Some(h),
+                WM_SYSCOMMAND,
+                WPARAM(SC_MINIMIZE as usize),
+                LPARAM(0),
+            );
+        }
+    }
+
+    /// Applies embedded `.ico` resource ID `1` to `ICON_BIG` and `ICON_SMALL` (no-op if absent).
+    pub fn apply_window_icon(hwnd: isize) {
+        if hwnd == 0 {
+            return;
+        }
+        let h = HWND(hwnd as *mut core::ffi::c_void);
+        // SAFETY: queries current executable module and assigns shared resource icon #1 if present.
+        unsafe {
+            let Ok(module) = GetModuleHandleW(PCWSTR::null()) else {
+                return;
+            };
+            let hinst = HINSTANCE(module.0);
+            // Win32 MAKEINTRESOURCEW(1): integer resource ID encoded in the low 16 bits.
+            let res_id = PCWSTR(std::ptr::without_provenance(1));
+            if let Ok(big) = LoadImageW(
+                Some(hinst),
+                res_id,
+                IMAGE_ICON,
+                0,
+                0,
+                LR_DEFAULTSIZE | LR_SHARED,
+            ) {
+                if !big.is_invalid() {
+                    let _ = SendMessageW(
+                        h,
+                        WM_SETICON,
+                        Some(WPARAM(ICON_BIG as usize)),
+                        Some(LPARAM(big.0 as isize)),
+                    );
+                }
+            }
+            if let Ok(small) = LoadImageW(Some(hinst), res_id, IMAGE_ICON, 16, 16, LR_SHARED) {
+                if !small.is_invalid() {
+                    let _ = SendMessageW(
+                        h,
+                        WM_SETICON,
+                        Some(WPARAM(ICON_SMALL as usize)),
+                        Some(LPARAM(small.0 as isize)),
+                    );
+                }
+            }
+        }
+    }
+
+    pub fn hide_hwnd(hwnd: isize) {
+        if hwnd == 0 {
+            return;
+        }
+        let h = HWND(hwnd as *mut core::ffi::c_void);
+        // SAFETY: `h` is a live Win32 window handle owned by this process.
+        unsafe {
+            let _ = ShowWindow(h, SW_HIDE);
+        }
+    }
+
+    pub fn show_hwnd(hwnd: isize) {
+        if hwnd == 0 {
+            return;
+        }
+        let h = HWND(hwnd as *mut core::ffi::c_void);
+        // SAFETY: `h` is a live Win32 window handle owned by this process.
+        unsafe {
+            let _ = ShowWindow(
+                h,
+                if IsIconic(h).as_bool() {
+                    SW_RESTORE
+                } else {
+                    SW_SHOW
+                },
+            );
+            let _ = SetForegroundWindow(h);
+        }
+    }
+}
+
+/// Returns true when the native window is maximized (queries Win32 `IsZoomed` directly).
+pub(crate) fn is_window_maximized(window: &Window) -> bool {
+    #[cfg(windows)]
+    {
+        let hwnd = win32_window::window_hwnd(window);
+        if hwnd != 0 {
+            return win32_window::is_hwnd_maximized(hwnd);
+        }
+    }
+    window.is_maximized()
+}
+
+/// Toggles maximize/restore via Win32 `PostMessageW(WM_SYSCOMMAND, SC_MAXIMIZE/SC_RESTORE)`.
+pub(crate) fn toggle_maximize_window(window: &Window) {
+    #[cfg(windows)]
+    {
+        let hwnd = win32_window::window_hwnd(window);
+        if hwnd != 0 {
+            win32_window::toggle_maximize_hwnd(hwnd);
+            return;
+        }
+    }
+    window.zoom_window();
+}
+
+/// Minimizes the native window to the taskbar via Win32 `PostMessageW(WM_SYSCOMMAND, SC_MINIMIZE)`.
+pub(crate) fn minimize_window_to_taskbar(window: &Window) {
+    #[cfg(windows)]
+    {
+        let hwnd = win32_window::window_hwnd(window);
+        if hwnd != 0 {
+            win32_window::minimize_hwnd(hwnd);
+            return;
+        }
+    }
+    window.minimize_window();
+}
+
+/// Hides the GPUI desktop window to the Windows notification area (fallback: minimize).
+pub(crate) fn hide_window_to_tray(window: &Window) {
+    #[cfg(windows)]
+    {
+        let hwnd = win32_window::window_hwnd(window);
+        if hwnd != 0 {
+            win32_window::hide_hwnd(hwnd);
+            return;
+        }
+    }
+    minimize_window_to_taskbar(window);
+}
+
+/// Cycles `Monitor -> Stream -> Both -> Monitor`.
+pub(crate) const fn next_audition_mode(current: AuditionMode) -> AuditionMode {
+    match current {
+        AuditionMode::Monitor => AuditionMode::Stream,
+        AuditionMode::Stream => AuditionMode::Both,
+        AuditionMode::Both => AuditionMode::Monitor,
+    }
+}
+
+/// Cycles `Primary -> Secondary -> Both -> Primary`.
+pub(crate) const fn next_dual_output_mode(current: DualOutputMode) -> DualOutputMode {
+    match current {
+        DualOutputMode::Primary => DualOutputMode::Secondary,
+        DualOutputMode::Secondary => DualOutputMode::Both,
+        DualOutputMode::Both => DualOutputMode::Primary,
+    }
+}
+
+/// Dispatches non-window tray commands (`ToggleMicMute`, `ToggleAudition`) against `MixerService`.
+pub(crate) fn handle_tray_service_command(
+    service: &MixerService,
+    cmd: crate::system::tray::TrayCommand,
+) {
+    use crate::system::tray::TrayCommand;
+    match cmd {
+        TrayCommand::ToggleMicMute => {
+            handle_hotkey_service_action(service, HotkeyAction::ToggleMicMute);
+        }
+        TrayCommand::ToggleAudition => {
+            let current = service.state_snapshot().master.monitor_output_mix;
+            let next = match current {
+                OutputBus::Monitor => OutputBus::Stream,
+                OutputBus::Stream => OutputBus::Monitor,
+            };
+            if let Err(err) = service.set_monitor_output_mix(next) {
+                warn!("tray audition toggle failed: {err}");
+            }
+        }
+        TrayCommand::ShowHide | TrayCommand::Quit => {}
+    }
+}
+
+/// Dispatches service-backed global hotkey actions directly against `MixerService`.
+pub(crate) fn handle_hotkey_service_action(service: &MixerService, action: HotkeyAction) {
+    match action {
+        HotkeyAction::ToggleMicMute => {
+            let snap = service.state_snapshot();
+            let target = snap
+                .channels
+                .iter()
+                .find(|c| c.kind == ChannelKind::Mic)
+                .or_else(|| snap.channels.first());
+            if let Some(ch) = target {
+                if let Err(err) = service.toggle_channel_mute(ch.id, OutputBus::Stream) {
+                    warn!("hotkey mic mute failed: {err}");
+                }
+            }
+        }
+        HotkeyAction::CycleAudition => {
+            let next =
+                next_audition_mode(service.state_snapshot().master.effective_audition_mode());
+            if let Err(err) = service.set_audition_mode(next) {
+                warn!("hotkey cycle audition failed: {err}");
+            }
+        }
+        HotkeyAction::CycleDualOutput => {
+            let next = next_dual_output_mode(service.state_snapshot().master.dual_output_mode);
+            if let Err(err) = service.set_dual_output_mode(next) {
+                warn!("hotkey cycle dual output failed: {err}");
+            }
+        }
+        HotkeyAction::ToggleRecording => {
+            let rec = service.recorder_status();
+            let res = if rec.is_recording {
+                service.stop_recording()
+            } else {
+                service.start_recording(rec.source_bus)
+            };
+            if let Err(err) = res {
+                warn!("hotkey toggle recording failed: {err}");
+            }
+        }
+        HotkeyAction::TriggerSoundPad(idx) => {
+            if let Some(pad) = service.sound_pads().get(usize::from(idx)) {
+                if let Err(err) = service.trigger_sound_pad(&pad.id) {
+                    warn!("hotkey trigger sound pad {idx} failed: {err}");
+                }
+            }
+        }
+        HotkeyAction::ToggleMiniMode | HotkeyAction::ShowHideWindow => {}
+    }
+}
+
+/// Launches the AudLink GPUI desktop console using an already-constructed `gpui::Application`.
+///
+/// Opens a centered `1280×780` window (or `400×560` in Mini Mode) with unified transparent
+/// titlebar, installs the event-driven Windows System Tray (zero polling), honors
+/// `start_minimized` / `minimize_to_tray` / `close_to_tray`, and cleanly stops audio + HTTP on exit.
+#[allow(clippy::too_many_arguments)]
+pub fn run_with_application(
+    app: Application,
+    service: Arc<MixerService>,
+    audio: Arc<dyn AudioBackend>,
+    config: AppConfig,
+    settings: UserSettings,
+    start_minimized: bool,
+    startup_error: Option<String>,
+    shutdown_tx: Option<oneshot::Sender<()>>,
+) {
+    let shutdown_slot = Rc::new(RefCell::new(shutdown_tx));
+    let shutdown_on_quit = shutdown_slot.clone();
+    let audio_on_quit = audio.clone();
+
+    app.run(move |cx: &mut App| {
+        let close_to_tray_flag = Rc::new(Cell::new(settings.close_to_tray));
+        let quitting = Rc::new(Cell::new(false));
+        let main_window_handle: Rc<RefCell<Option<AnyWindowHandle>>> = Rc::new(RefCell::new(None));
+        let main_view_entity: Rc<RefCell<Option<Entity<MixerView>>>> = Rc::new(RefCell::new(None));
+        let main_window_hwnd = Rc::new(Cell::new(0isize));
+
+        // Windows System Tray (desktop mode only, event-driven over unbounded channel).
+        #[cfg(windows)]
+        let (tray_handle_slot, tray_available, tray_rx) = {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            match crate::system::tray::SystemTrayHandle::new(move |cmd| {
+                let _ = tx.send(cmd);
+            }) {
+                Ok(handle) => (Rc::new(RefCell::new(Some(handle))), true, Some(rx)),
+                Err(err) => {
+                    warn!("system tray unavailable: {err}");
+                    (Rc::new(RefCell::new(None)), false, None)
+                }
+            }
+        };
+        #[cfg(not(windows))]
+        let tray_available = false;
+
+        // Windows Global Hotkeys (zero-polling `GetMessageW` worker, event-driven over unbounded channel).
+        #[cfg(windows)]
+        let (hotkey_manager, hotkey_rx) = {
+            let (hk_tx, hk_rx) = tokio::sync::mpsc::unbounded_channel();
+            match GlobalHotkeyManager::new(&settings.keybinds, move |action| {
+                let _ = hk_tx.send(action);
+            }) {
+                Ok(mgr) => (Some(Arc::new(mgr)), Some(hk_rx)),
+                Err(err) => {
+                    warn!("global hotkeys unavailable: {err}");
+                    (None, None)
+                }
+            }
+        };
+        #[cfg(not(windows))]
+        let hotkey_manager: Option<Arc<GlobalHotkeyManager>> = None;
+
+        cx.on_window_closed(|cx, _window_id| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
+
+        #[cfg(windows)]
+        let tray_on_quit = tray_handle_slot.clone();
+        let hotkeys_on_quit = hotkey_manager.clone();
+        let quitting_on_quit = quitting.clone();
+        cx.on_app_quit(move |_cx| {
+            quitting_on_quit.set(true);
+            if let Some(hk) = &hotkeys_on_quit {
+                hk.update_bindings(&[]);
+            }
+            #[cfg(windows)]
+            {
+                // Drop tray handle on the UI thread before exiting the Win32 message loop.
+                let _ = tray_on_quit.borrow_mut().take();
+            }
+            if let Some(tx) = shutdown_on_quit.borrow_mut().take() {
+                let _ = tx.send(());
+            }
+            if let Err(err) = audio_on_quit.stop() {
+                warn!("audio backend stop on quit returned error: {err}");
+            }
+            async {}
+        })
+        .detach();
+
+        let effective_minimized = start_minimized && tray_available;
+        let initial_size = if settings.mini_mode {
+            size(px(MINI_WINDOW_WIDTH_PX), px(MINI_WINDOW_HEIGHT_PX))
+        } else {
+            size(px(FULL_WINDOW_WIDTH_PX), px(FULL_WINDOW_HEIGHT_PX))
+        };
+        let bounds = Bounds::centered(None, initial_size, cx);
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_min_size: Some(size(px(MINI_WINDOW_WIDTH_PX), px(MINI_WINDOW_HEIGHT_PX))),
+            show: !effective_minimized,
+            focus: !effective_minimized,
+            titlebar: Some(TitlebarOptions {
+                title: Some("AudLink".into()),
+                appears_transparent: true,
+                traffic_light_position: None,
+            }),
+            ..Default::default()
+        };
+
+        let service_for_tray = service.clone();
+        let service_for_hk = service.clone();
+        let handle_slot_open = main_window_handle.clone();
+        let view_slot_open = main_view_entity.clone();
+        let hwnd_slot_open = main_window_hwnd.clone();
+        let close_flag_open = close_to_tray_flag.clone();
+        let close_flag_should_close = close_to_tray_flag.clone();
+        let quitting_should_close = quitting.clone();
+        let hotkeys_for_view = hotkey_manager.clone();
+
+        cx.open_window(options, move |window, cx| {
+            *handle_slot_open.borrow_mut() = Some(window.window_handle());
+            #[cfg(windows)]
+            {
+                let hwnd = win32_window::window_hwnd(window);
+                hwnd_slot_open.set(hwnd);
+                win32_window::apply_window_icon(hwnd);
+                if effective_minimized {
+                    win32_window::hide_hwnd(hwnd);
+                }
+            }
+            #[cfg(not(windows))]
+            let _ = &hwnd_slot_open;
+
+            window.on_window_should_close(cx, move |window, _cx| {
+                if !quitting_should_close.get() && close_flag_should_close.get() && tray_available {
+                    hide_window_to_tray(window);
+                    return false;
+                }
+                true
+            });
+
+            let entity = cx.new(|cx| {
+                let view = MixerView::new(
+                    service,
+                    audio,
+                    config,
+                    settings,
+                    tray_available,
+                    close_flag_open,
+                    hotkeys_for_view,
+                    startup_error,
+                    cx,
+                );
+                if !effective_minimized {
+                    view.focus_handle().focus(window, cx);
+                }
+                view
+            });
+            *view_slot_open.borrow_mut() = Some(entity.clone());
+            entity
+        })
+        .detach_and_log_err(cx);
+
+        #[cfg(windows)]
+        fn toggle_window_visibility(
+            win_hwnd: &Cell<isize>,
+            win_handle: &RefCell<Option<AnyWindowHandle>>,
+            view_entity: &RefCell<Option<Entity<MixerView>>>,
+            cx: &mut gpui::AsyncApp,
+        ) {
+            let hwnd = win_hwnd.get();
+            if win32_window::is_visible_unminimized(hwnd) {
+                win32_window::hide_hwnd(hwnd);
+            } else {
+                win32_window::show_hwnd(hwnd);
+                if let Some(handle) = *win_handle.borrow() {
+                    let ent = view_entity.borrow().clone();
+                    let _ = handle.update(cx, |_, window, cx| {
+                        window.activate_window();
+                        if let Some(v) = ent {
+                            v.read(cx).focus_handle().focus(window, cx);
+                        }
+                        cx.activate(true);
+                    });
+                }
+            }
+        }
+
+        #[cfg(windows)]
+        if let Some(mut rx) = tray_rx {
+            let win_handle = main_window_handle.clone();
+            let view_entity = main_view_entity.clone();
+            let win_hwnd = main_window_hwnd.clone();
+            let quitting_tray = quitting.clone();
+            cx.spawn(async move |cx| {
+                use crate::system::tray::TrayCommand;
+                while let Some(cmd) = rx.recv().await {
+                    match cmd {
+                        TrayCommand::ShowHide => {
+                            toggle_window_visibility(&win_hwnd, &win_handle, &view_entity, cx);
+                        }
+                        TrayCommand::ToggleMicMute | TrayCommand::ToggleAudition => {
+                            handle_tray_service_command(&service_for_tray, cmd);
+                        }
+                        TrayCommand::Quit => {
+                            quitting_tray.set(true);
+                            cx.update(|cx| cx.quit());
+                            break;
+                        }
+                    }
+                }
+            })
+            .detach();
+        }
+
+        #[cfg(windows)]
+        if let Some(mut hk_rx) = hotkey_rx {
+            let win_handle = main_window_handle.clone();
+            let view_entity = main_view_entity.clone();
+            let win_hwnd = main_window_hwnd.clone();
+            cx.spawn(async move |cx| {
+                while let Some(action) = hk_rx.recv().await {
+                    match action {
+                        HotkeyAction::ShowHideWindow => {
+                            toggle_window_visibility(&win_hwnd, &win_handle, &view_entity, cx);
+                        }
+                        HotkeyAction::ToggleMiniMode => {
+                            if let (Some(handle), Some(ent)) =
+                                (*win_handle.borrow(), view_entity.borrow().clone())
+                            {
+                                let _ = handle.update(cx, |_, window, cx| {
+                                    ent.update(cx, |view, cx| view.toggle_mini_mode(window, cx));
+                                });
+                            }
+                        }
+                        other => {
+                            if let Some(ent) = view_entity.borrow().clone() {
+                                ent.update(cx, |view, cx| {
+                                    view.handle_global_hotkey(other, cx);
+                                });
+                            } else {
+                                handle_hotkey_service_action(&service_for_hk, other);
+                            }
+                        }
+                    }
+                }
+            })
+            .detach();
+        }
+        #[cfg(not(windows))]
+        let _ = (
+            &service_for_tray,
+            &service_for_hk,
+            &main_window_handle,
+            &main_view_entity,
+            &main_window_hwnd,
+        );
+
+        if !effective_minimized {
+            cx.activate(true);
+        }
+    });
+
+    // Idempotent fallback cleanup if `app.run` returns without firing `on_app_quit`.
+    let remaining = shutdown_slot.borrow_mut().take();
+    if let Some(tx) = remaining {
+        let _ = tx.send(());
+    }
+}
+
+/// Launches the native GPUI desktop application using `gpui_platform::application()`.
+pub fn run_app(
+    service: Arc<MixerService>,
+    audio: Arc<dyn AudioBackend>,
+    config: AppConfig,
+    settings: UserSettings,
+    start_minimized: bool,
+    startup_error: Option<String>,
+    shutdown_tx: Option<oneshot::Sender<()>>,
+) -> Result<()> {
+    run_with_application(
+        gpui_platform::application(),
+        service,
+        audio,
+        config,
+        settings,
+        start_minimized,
+        startup_error,
+        shutdown_tx,
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::audio::MockAudioBackend;
+    use crate::domain::models::MixerState;
+    use crate::storage::InMemoryProfileRepository;
+    use crate::system::tray::TrayCommand;
+
+    #[test]
+    fn tray_service_commands_toggle_mic_mute_and_audition() {
+        let audio = Arc::new(MockAudioBackend::new());
+        let profiles = Arc::new(InMemoryProfileRepository::with_default_profiles());
+        let service = MixerService::new(MixerState::default_studio(), audio, profiles).unwrap();
+
+        let mic_before = service
+            .state_snapshot()
+            .channels
+            .into_iter()
+            .find(|c| c.kind == ChannelKind::Mic)
+            .unwrap();
+        assert!(!mic_before.stream_muted);
+
+        handle_tray_service_command(&service, TrayCommand::ToggleMicMute);
+        let mic_after = service.get_channel(mic_before.id).unwrap();
+        assert!(mic_after.stream_muted);
+
+        assert_eq!(
+            service.state_snapshot().master.monitor_output_mix,
+            OutputBus::Monitor
+        );
+        handle_tray_service_command(&service, TrayCommand::ToggleAudition);
+        assert_eq!(
+            service.state_snapshot().master.monitor_output_mix,
+            OutputBus::Stream
+        );
+    }
+
+    #[test]
+    fn hotkey_service_actions_cycle_audition_dual_output_and_toggle_recording() {
+        let audio = Arc::new(MockAudioBackend::new());
+        let profiles = Arc::new(InMemoryProfileRepository::with_default_profiles());
+        let service = MixerService::new(MixerState::default_studio(), audio, profiles).unwrap();
+
+        assert_eq!(
+            service.state_snapshot().master.effective_audition_mode(),
+            AuditionMode::Monitor
+        );
+        handle_hotkey_service_action(&service, HotkeyAction::CycleAudition);
+        assert_eq!(
+            service.state_snapshot().master.effective_audition_mode(),
+            AuditionMode::Stream
+        );
+        handle_hotkey_service_action(&service, HotkeyAction::CycleAudition);
+        assert_eq!(
+            service.state_snapshot().master.effective_audition_mode(),
+            AuditionMode::Both
+        );
+        handle_hotkey_service_action(&service, HotkeyAction::CycleAudition);
+        assert_eq!(
+            service.state_snapshot().master.effective_audition_mode(),
+            AuditionMode::Monitor
+        );
+
+        assert_eq!(
+            service.state_snapshot().master.dual_output_mode,
+            DualOutputMode::Primary
+        );
+        handle_hotkey_service_action(&service, HotkeyAction::CycleDualOutput);
+        assert_eq!(
+            service.state_snapshot().master.dual_output_mode,
+            DualOutputMode::Secondary
+        );
+        handle_hotkey_service_action(&service, HotkeyAction::CycleDualOutput);
+        assert_eq!(
+            service.state_snapshot().master.dual_output_mode,
+            DualOutputMode::Both
+        );
+        handle_hotkey_service_action(&service, HotkeyAction::CycleDualOutput);
+        assert_eq!(
+            service.state_snapshot().master.dual_output_mode,
+            DualOutputMode::Primary
+        );
+    }
+}

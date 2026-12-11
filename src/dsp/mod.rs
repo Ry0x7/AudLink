@@ -1,0 +1,430 @@
+//! Zero-allocation real-time DSP chain:
+//! RNNoise -> HPF -> 8-band parametric EQ -> de-esser -> noise gate -> compressor -> spatial/8D -> limiter.
+//!
+//! `process_block` performs no heap allocation: all state lives in fixed fields and
+//! coefficient updates happen in `update_config` (control rate), preserving filter state.
+
+pub mod biquad;
+pub mod compressor;
+pub mod de_esser;
+pub mod gate;
+pub mod intellipan;
+pub mod limiter;
+pub mod meter;
+pub mod noise_suppressor;
+pub mod spatial;
+pub mod spectrum;
+
+pub use biquad::{sanitize_sample, Biquad, BiquadCoefficients};
+pub use compressor::Compressor;
+pub use de_esser::DeEsser;
+pub use gate::NoiseGate;
+pub use intellipan::{constant_power_pan, mono_downmix, Intellipan};
+pub use limiter::Limiter;
+pub use meter::StereoMeter;
+pub use noise_suppressor::NoiseSuppressor;
+pub use spatial::SpatialProcessor;
+pub use spectrum::{band_center_hz, SpectrumAnalyzer};
+
+use crate::domain::models::{
+    DspChainConfig, EqBandKind, EqConfig, MeterReading, ParametricEqBand, EQ_BAND_COUNT,
+};
+
+use biquad::BiquadCoefficients as Coeff;
+
+#[derive(Debug, Clone, Copy)]
+struct StereoBand {
+    left: Biquad,
+    right: Biquad,
+    enabled: bool,
+}
+
+impl StereoBand {
+    fn process(&mut self, l: f32, r: f32) -> (f32, f32) {
+        if self.enabled {
+            (self.left.process(l), self.right.process(r))
+        } else {
+            (l, r)
+        }
+    }
+}
+
+fn eq_band_coefficients(band: &ParametricEqBand, sr: f32) -> Coeff {
+    match band.kind {
+        EqBandKind::HighPass => Coeff::high_pass(band.freq_hz, band.q, sr),
+        EqBandKind::LowShelf => Coeff::low_shelf(band.freq_hz, band.gain_db, band.q, sr),
+        EqBandKind::Peak => Coeff::peaking(band.freq_hz, band.gain_db, band.q, sr),
+        EqBandKind::HighShelf => Coeff::high_shelf(band.freq_hz, band.gain_db, band.q, sr),
+    }
+}
+
+/// Exact combined magnitude response (dB) of the HPF plus all enabled bands at `freq_hz`,
+/// using the same coefficients the real-time chain runs. A disabled EQ is 0 dB.
+pub fn evaluate_eq_response_db(eq: &EqConfig, sample_rate: u32, freq_hz: f32) -> f32 {
+    if !eq.enabled {
+        return 0.0;
+    }
+    let sr = sample_rate.max(1) as f32;
+    let mut db = 0.0;
+    if eq.high_pass.enabled {
+        db += Coeff::high_pass(eq.high_pass.freq_hz, eq.high_pass.q, sr).magnitude_db(freq_hz, sr);
+    }
+    for band in eq.bands.iter().filter(|b| b.enabled) {
+        db += eq_band_coefficients(band, sr).magnitude_db(freq_hz, sr);
+    }
+    db
+}
+
+/// Per-channel DSP processor. Feed stereo blocks at a fixed sample rate.
+#[derive(Debug, Clone)]
+pub struct ChannelDspProcessor {
+    sample_rate: f32,
+    bypass: bool,
+    eq_enabled: bool,
+    hpf_enabled: bool,
+    hpf_left: Biquad,
+    hpf_right: Biquad,
+    bands: [StereoBand; EQ_BAND_COUNT],
+    noise: NoiseSuppressor,
+    de_esser: DeEsser,
+    gate: NoiseGate,
+    compressor: Compressor,
+    spatial: SpatialProcessor,
+    limiter: Limiter,
+    meter: StereoMeter,
+    last_reading: MeterReading,
+    config: DspChainConfig,
+}
+
+impl Default for ChannelDspProcessor {
+    fn default() -> Self {
+        Self::new(48_000)
+    }
+}
+
+impl ChannelDspProcessor {
+    pub fn new(sample_rate: u32) -> Self {
+        let sr = if sample_rate == 0 {
+            48_000
+        } else {
+            sample_rate
+        };
+        let band = StereoBand {
+            left: Biquad::new(),
+            right: Biquad::new(),
+            enabled: false,
+        };
+        let mut p = Self {
+            sample_rate: sr as f32,
+            bypass: false,
+            eq_enabled: false,
+            hpf_enabled: false,
+            hpf_left: Biquad::new(),
+            hpf_right: Biquad::new(),
+            bands: [band; EQ_BAND_COUNT],
+            noise: NoiseSuppressor::new(sr),
+            de_esser: DeEsser::new(sr),
+            gate: NoiseGate::new(sr),
+            compressor: Compressor::new(sr),
+            spatial: SpatialProcessor::new(sr),
+            limiter: Limiter::new(sr),
+            meter: StereoMeter::with_sample_rate(sr),
+            last_reading: MeterReading::default(),
+            config: DspChainConfig::default(),
+        };
+        p.update_config(&DspChainConfig::default());
+        p
+    }
+
+    pub fn with_config(sample_rate: u32, config: &DspChainConfig) -> Self {
+        let mut p = Self::new(sample_rate);
+        p.update_config(config);
+        p
+    }
+
+    pub fn sample_rate(&self) -> u32 {
+        self.sample_rate as u32
+    }
+
+    /// Changes sample rate and recomputes all coefficients (control rate, no RT alloc).
+    pub fn set_sample_rate(&mut self, sample_rate: u32) {
+        if sample_rate == 0 {
+            return;
+        }
+        self.sample_rate = sample_rate as f32;
+        self.meter.set_sample_rate(sample_rate);
+        let cfg = self.config;
+        self.update_config(&cfg);
+    }
+
+    /// Recomputes stage coefficients from `config`, preserving biquad/envelope state.
+    pub fn update_config(&mut self, config: &DspChainConfig) {
+        self.config = *config;
+        self.bypass = config.dsp_bypass;
+        let sr = self.sample_rate;
+        let sr_u32 = sr as u32;
+
+        self.eq_enabled = config.eq.enabled;
+        self.hpf_enabled = config.eq.enabled && config.eq.high_pass.enabled;
+        let hpf = Coeff::high_pass(config.eq.high_pass.freq_hz, config.eq.high_pass.q, sr);
+        self.hpf_left.set_coefficients(hpf);
+        self.hpf_right.set_coefficients(hpf);
+
+        for (slot, band_cfg) in self.bands.iter_mut().zip(config.eq.bands.iter()) {
+            let coeff = eq_band_coefficients(band_cfg, sr);
+            slot.left.set_coefficients(coeff);
+            slot.right.set_coefficients(coeff);
+            slot.enabled = config.eq.enabled && band_cfg.enabled;
+        }
+
+        self.noise.set_sample_rate(sr_u32);
+        self.noise.set_config(&config.noise_suppression);
+        self.de_esser.set_config(&config.de_esser, sr_u32);
+        self.gate.set_config(&config.noise_gate, sr_u32);
+        self.compressor.set_config(&config.compressor, sr_u32);
+        self.spatial.set_config(&config.spatial, sr_u32);
+        self.limiter.set_config(&config.limiter, sr_u32);
+    }
+
+    /// Alias for `update_config`.
+    pub fn apply_config(&mut self, config: &DspChainConfig) {
+        self.update_config(config);
+    }
+
+    pub fn config(&self) -> &DspChainConfig {
+        &self.config
+    }
+
+    pub fn is_bypassed(&self) -> bool {
+        self.bypass
+    }
+
+    pub fn noise_suppressor(&self) -> &NoiseSuppressor {
+        &self.noise
+    }
+
+    pub fn de_esser(&self) -> &DeEsser {
+        &self.de_esser
+    }
+
+    /// Primes RNNoise FFT scratch on the calling (audio) thread; see `NoiseSuppressor::prime`.
+    pub fn prime_realtime(&mut self) {
+        self.noise.prime();
+    }
+
+    pub fn gate(&self) -> &NoiseGate {
+        &self.gate
+    }
+
+    pub fn compressor(&self) -> &Compressor {
+        &self.compressor
+    }
+
+    pub fn spatial(&self) -> &SpatialProcessor {
+        &self.spatial
+    }
+
+    pub fn limiter(&self) -> &Limiter {
+        &self.limiter
+    }
+
+    pub fn gate_is_open(&self) -> bool {
+        self.gate.is_open() && !self.bypass
+    }
+
+    pub fn gain_reduction_db(&self) -> f32 {
+        if self.bypass {
+            0.0
+        } else {
+            self.compressor.gain_reduction_db()
+        }
+    }
+
+    /// Metering for the most recently processed block (post-chain, incl. gate/GR telemetry).
+    pub fn meter_reading(&self) -> MeterReading {
+        self.last_reading
+    }
+
+    pub fn meter(&self) -> &StereoMeter {
+        &self.meter
+    }
+
+    pub fn reset(&mut self) {
+        self.hpf_left.reset();
+        self.hpf_right.reset();
+        for b in &mut self.bands {
+            b.left.reset();
+            b.right.reset();
+        }
+        self.noise.reset();
+        self.de_esser.reset();
+        self.gate.reset();
+        self.compressor.reset();
+        self.spatial.reset();
+        self.limiter.reset();
+        self.meter.reset();
+        self.last_reading = MeterReading::default();
+    }
+
+    /// Processes one stereo block in place. Zero allocations; sanitizes non-finite/subnormal input.
+    pub fn process_block(&mut self, left: &mut [f32], right: &mut [f32]) {
+        let n = left.len().min(right.len());
+        self.meter.begin_block();
+        if self.bypass {
+            for i in 0..n {
+                left[i] = sanitize_sample(left[i]);
+                right[i] = sanitize_sample(right[i]);
+                self.meter.process_sample(left[i], right[i]);
+            }
+            self.meter.finish_block();
+            self.last_reading = self.meter.reading();
+            return;
+        }
+        if self.noise.is_active() {
+            for i in 0..n {
+                left[i] = sanitize_sample(left[i]);
+                right[i] = sanitize_sample(right[i]);
+            }
+            self.noise.process_block(&mut left[..n], &mut right[..n]);
+        }
+        for i in 0..n {
+            let mut l = sanitize_sample(left[i]);
+            let mut r = sanitize_sample(right[i]);
+            if self.eq_enabled {
+                if self.hpf_enabled {
+                    l = self.hpf_left.process(l);
+                    r = self.hpf_right.process(r);
+                }
+                for band in &mut self.bands {
+                    let (bl, br) = band.process(l, r);
+                    l = bl;
+                    r = br;
+                }
+            }
+            let (l, r) = self.de_esser.process_sample(l, r);
+            let (gl, gr) = self.gate.process_sample(l, r);
+            let (cl, cr) = self.compressor.process_sample(gl, gr);
+            let (sl, sr) = self.spatial.process_sample(cl, cr);
+            let (ll, lr) = self.limiter.process_sample(sl, sr);
+            left[i] = ll;
+            right[i] = lr;
+            self.meter.process_sample(ll, lr);
+        }
+        self.meter.finish_block();
+        self.meter.set_gate_open(self.gate.is_open());
+        self.meter
+            .set_gain_reduction_db(self.compressor.gain_reduction_db());
+        self.last_reading = self.meter.reading();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::models::{EqBandKind as Kind, ParametricEqBand};
+
+    fn band(kind: Kind, freq: f32, gain: f32) -> ParametricEqBand {
+        ParametricEqBand {
+            kind,
+            enabled: true,
+            freq_hz: freq,
+            gain_db: gain,
+            q: 1.0,
+        }
+    }
+
+    #[test]
+    fn bypass_sanitizes_but_passes() {
+        let mut cfg = DspChainConfig {
+            dsp_bypass: true,
+            ..Default::default()
+        };
+        cfg.eq.enabled = true;
+        cfg.eq.bands[0].gain_db = 24.0;
+        let mut p = ChannelDspProcessor::with_config(48_000, &cfg);
+        let mut l = vec![f32::NAN, 0.25, f32::INFINITY];
+        let mut r = vec![1e-30, -0.5, 0.0];
+        p.process_block(&mut l, &mut r);
+        assert_eq!(l[0], 0.0);
+        assert_eq!(r[0], 0.0);
+        assert_eq!(l[2], 0.0);
+        assert_eq!(l[1], 0.25);
+        assert_eq!(r[1], -0.5);
+    }
+
+    #[test]
+    fn chain_eq_boost_and_hpf() {
+        let mut cfg = DspChainConfig::default();
+        cfg.eq.enabled = true;
+        cfg.eq.high_pass.enabled = true;
+        cfg.eq.high_pass.freq_hz = 80.0;
+        cfg.eq.high_pass.q = 0.707;
+        cfg.eq.bands[0] = band(Kind::LowShelf, 100.0, 0.0);
+        cfg.eq.bands[3] = band(Kind::Peak, 1000.0, 12.0);
+        let mut p = ChannelDspProcessor::with_config(48_000, &cfg);
+        let sr = 48_000.0f32;
+        let mut l: Vec<f32> = (0..4800)
+            .map(|i| (2.0 * std::f32::consts::PI * 1000.0 * i as f32 / sr).sin() * 0.1)
+            .collect();
+        let mut r = l.clone();
+        p.process_block(&mut l, &mut r);
+        let tail_peak = l[4000..].iter().map(|x| x.abs()).fold(0.0f32, f32::max);
+        assert!(tail_peak > 0.3, "1kHz boost expected, peak {tail_peak}");
+        let m = p.meter_reading();
+        assert!(m.peak_left_db > -12.0, "meter peak {}", m.peak_left_db);
+        assert!(!m.clipping);
+    }
+
+    #[test]
+    fn chain_output_always_finite_under_abuse() {
+        let mut cfg = DspChainConfig::default();
+        cfg.eq.enabled = true;
+        for b in &mut cfg.eq.bands {
+            b.gain_db = 24.0;
+        }
+        cfg.noise_gate.enabled = true;
+        cfg.compressor.enabled = true;
+        cfg.compressor.makeup_gain_db = 24.0;
+        cfg.limiter.enabled = true;
+        let mut p = ChannelDspProcessor::with_config(48_000, &cfg);
+        let mut l = vec![f32::NAN, f32::INFINITY, 1e9, -1e9, 1e-30, 0.5];
+        let mut r = vec![f32::INFINITY, f32::NAN, -1e9, 1e9, -1e-30, -0.5];
+        for _ in 0..100 {
+            p.process_block(&mut l, &mut r);
+        }
+        assert!(l.iter().chain(&r).all(|x| x.is_finite()));
+    }
+
+    #[test]
+    fn full_chain_gate_comp_limiter() {
+        let mut cfg = DspChainConfig::default();
+        cfg.noise_gate.enabled = true;
+        cfg.noise_gate.threshold_db = -40.0;
+        cfg.noise_gate.attack_ms = 1.0;
+        cfg.noise_gate.release_ms = 50.0;
+        cfg.compressor.enabled = true;
+        cfg.compressor.threshold_db = -20.0;
+        cfg.compressor.ratio = 4.0;
+        cfg.compressor.attack_ms = 1.0;
+        cfg.limiter.enabled = true;
+        cfg.limiter.ceiling_db = -6.0;
+        let mut p = ChannelDspProcessor::with_config(48_000, &cfg);
+        let mut l = vec![0.9f32; 9600];
+        let mut r = vec![0.9f32; 9600];
+        p.process_block(&mut l, &mut r);
+        let ceiling = crate::domain::models::db_to_linear(-6.0);
+        assert!(
+            l.iter()
+                .chain(&r)
+                .map(|x| x.abs())
+                .max_by(|a, b| a.partial_cmp(b).unwrap())
+                .unwrap()
+                <= ceiling + 1e-6
+        );
+        assert!(p.gate_is_open());
+        assert!(p.gain_reduction_db() < -1.0);
+        let m = p.meter_reading();
+        assert!(m.gate_open);
+        assert!(m.comp_gain_reduction_db < -1.0);
+    }
+}

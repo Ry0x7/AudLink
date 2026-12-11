@@ -1,0 +1,972 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>AudLink — Studio mixing. Zero bloat.</title>
+    <meta
+      name="description"
+      content="A fast, native Rust + GPUI replacement for Wave Link and Voicemeeter — per-app virtual isolation, Focusrite XLR DSP, native VST3/VST2/CLAP hosting, and 3D/8D spatial audio in one 15 MB binary."
+    />
+    <meta name="theme-color" content="#090B10" />
+    <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
+
+    <!-- Open Graph / Social -->
+    <meta property="og:type" content="website" />
+    <meta property="og:url" content="https://ry0x7.github.io/AudLink/" />
+    <meta property="og:title" content="AudLink — Studio mixing. Zero bloat." />
+    <meta
+      property="og:description"
+      content="Native Rust + GPUI audio mixer for Windows 10 & 11. Per-app virtual isolation, Focusrite XLR DSP, native VST3/VST2/CLAP plugins, and 3D/8D spatial audio in one 15.1 MB binary."
+    />
+    <meta property="og:image" content="https://ry0x7.github.io/AudLink/assets/og-card.svg" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="AudLink — Studio mixing. Zero bloat." />
+    <meta
+      name="twitter:description"
+      content="Native Rust + GPUI audio mixer for Windows 10 & 11 — 15.1 MB single binary, ~65 MB settled RAM, 0 WebView."
+    />
+    <meta name="twitter:image" content="https://ry0x7.github.io/AudLink/assets/og-card.svg" />
+
+    <!-- Typography -->
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+
+  <body>
+    <a class="skip-link" href="#main-content">Skip to content</a>
+
+    <!-- Scroll progress hairline -->
+    <div class="scroll-progress-track" aria-hidden="true">
+      <div class="scroll-progress-bar" id="scroll-progress"></div>
+    </div>
+
+    <!-- Full-viewport interactive Three.js / 2D fallback acoustic stage -->
+    <canvas id="hero-canvas" class="stage-canvas" aria-hidden="true"></canvas>
+    <div class="stage-vignette" aria-hidden="true"></div>
+
+    <!-- Sticky Frosted Glass Navbar -->
+    <header class="site-nav" id="site-nav">
+      <div class="container nav-inner">
+        <a class="brand" href="#top" aria-label="AudLink home">
+          <img
+            class="brand-logo"
+            src="./assets/audlink-logo.svg"
+            width="28"
+            height="28"
+            alt="AudLink Horizon Cut logo"
+          />
+          <span class="brand-name">AudLink</span>
+          <span class="version-pill mono">v0.1.0</span>
+        </a>
+
+        <nav class="nav-links" aria-label="Primary">
+          <a href="#features">Features</a>
+          <a href="#preview">Interactive Preview</a>
+          <a href="#spatial">Spatial &amp; 8D</a>
+          <a href="#compare">Compare</a>
+          <a href="#sponsor">Sponsor</a>
+        </nav>
+
+        <div class="nav-actions">
+          <a
+            class="icon-btn"
+            href="https://github.com/Ry0x7/AudLink"
+            target="_blank"
+            rel="noopener noreferrer"
+            aria-label="AudLink on GitHub"
+            title="GitHub Repository"
+          >
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+              <path
+                d="M12 2C6.48 2 2 6.58 2 12.26c0 4.54 2.87 8.39 6.84 9.75.5.09.68-.22.68-.49 0-.24-.01-.88-.01-1.72-2.78.62-3.37-1.37-3.37-1.37-.45-1.18-1.11-1.49-1.11-1.49-.91-.64.07-.63.07-.63 1 .07 1.53 1.05 1.53 1.05.9 1.57 2.36 1.12 2.94.86.09-.67.35-1.12.64-1.38-2.22-.26-4.56-1.14-4.56-5.08 0-1.12.39-2.04 1.03-2.76-.1-.26-.45-1.31.1-2.73 0 0 .84-.28 2.75 1.05A9.38 9.38 0 0 1 12 6.84c.85 0 1.71.12 2.51.35 1.91-1.33 2.75-1.05 2.75-1.05.55 1.42.2 2.47.1 2.73.64.72 1.03 1.64 1.03 2.76 0 3.95-2.34 4.82-4.57 5.07.36.32.68.94.68 1.9 0 1.37-.01 2.48-.01 2.82 0 .27.18.59.69.49A10.27 10.27 0 0 0 22 12.26C22 6.58 17.52 2 12 2Z"
+              />
+            </svg>
+          </a>
+          <a
+            class="btn btn-primary btn-sm"
+            href="https://github.com/Ry0x7/AudLink/releases/latest"
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            Download
+          </a>
+          <button
+            type="button"
+            class="icon-btn nav-toggle"
+            id="nav-toggle"
+            aria-label="Toggle navigation menu"
+            aria-expanded="false"
+            aria-controls="mobile-nav"
+          >
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+              <line x1="4" y1="7" x2="20" y2="7" />
+              <line x1="4" y1="12" x2="20" y2="12" />
+              <line x1="4" y1="17" x2="20" y2="17" />
+            </svg>
+          </button>
+        </div>
+      </div>
+
+      <div class="mobile-nav" id="mobile-nav" hidden>
+        <div class="container mobile-nav-inner">
+          <a href="#features">Features</a>
+          <a href="#preview">Interactive Preview</a>
+          <a href="#spatial">Spatial &amp; 8D</a>
+          <a href="#compare">Compare</a>
+          <a href="#sponsor">Sponsor</a>
+          <a href="https://github.com/Ry0x7/AudLink" target="_blank" rel="noopener noreferrer">GitHub</a>
+        </div>
+      </div>
+    </header>
+
+    <main id="main-content">
+      <!-- 1. Hero Section -->
+      <section class="hero" id="top">
+        <div class="container hero-inner">
+          <div class="eyebrow reveal">
+            <span class="status-dot" aria-hidden="true"></span>
+            <span class="mono">NATIVE RUST + GPUI &middot; WINDOWS 10 &amp; 11</span>
+          </div>
+
+          <h1 class="hero-title reveal">
+            Studio mixing.<br />
+            <span class="hero-title-muted">Zero bloat.</span>
+          </h1>
+
+          <p class="hero-subhead reveal">
+            A fast, native replacement for Wave Link and Voicemeeter &mdash; per-app virtual isolation,
+            Focusrite XLR DSP, native VST3/VST2/CLAP hosting, and 3D/8D spatial audio in one 15 MB binary.
+          </p>
+
+          <div class="hero-cta-row reveal">
+            <a
+              class="btn btn-primary btn-lg"
+              href="https://github.com/Ry0x7/AudLink/releases/download/v0.1.0/AudLink-0.1.0-win64-portable.zip"
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                <polyline points="7 10 12 15 17 10" />
+                <line x1="12" y1="15" x2="12" y2="3" />
+              </svg>
+              <span>Download AudLink v0.1.0</span>
+              <span class="btn-meta mono">portable .zip</span>
+            </a>
+
+            <a
+              class="btn btn-secondary btn-lg"
+              href="https://github.com/Ry0x7/AudLink"
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2" />
+              </svg>
+              <span>Star on GitHub</span>
+            </a>
+
+            <a class="btn btn-ghost btn-lg" href="#sponsor">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z" />
+              </svg>
+              <span>Sponsor</span>
+            </a>
+          </div>
+
+          <!-- Verified Telemetry Bar -->
+          <dl class="telemetry-bar reveal" aria-label="Verified AudLink build metrics">
+            <div class="telemetry-item">
+              <dt>Single Native Binary</dt>
+              <dd class="mono tabular">15.1 MB</dd>
+            </div>
+            <div class="telemetry-item">
+              <dt>Settled RAM</dt>
+              <dd class="mono tabular">~65 MB</dd>
+            </div>
+            <div class="telemetry-item">
+              <dt>Idle UI CPU</dt>
+              <dd class="mono tabular">0.015s</dd>
+            </div>
+            <div class="telemetry-item">
+              <dt>Automated Tests</dt>
+              <dd class="mono tabular">149</dd>
+            </div>
+            <div class="telemetry-item">
+              <dt>WebView / Electron</dt>
+              <dd class="mono tabular telemetry-accent">0</dd>
+            </div>
+          </dl>
+
+          <!-- Subtle live Three.js choreography status indicator -->
+          <div class="stage-readout mono" aria-hidden="true">
+            <span class="stage-pill">
+              <span class="stage-dot"></span>
+              <span id="stage-state-label">01 &middot; HORIZON SPECTRUM</span>
+            </span>
+            <span class="stage-hint">Scroll to morph 3D acoustic stage</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- 2. Interactive Live AudLink Studio Console Preview -->
+      <section class="section" id="preview">
+        <div class="container">
+          <div class="section-header reveal">
+            <p class="section-eyebrow mono">INTERACTIVE CONSOLE PREVIEW</p>
+            <h2>Hands-on with the real console surface.</h2>
+            <p class="section-subhead">
+              Drag channel faders, toggle studio layouts, inspect the 8-band EQ &amp; FFT analyzer,
+              or switch live across all six native AudLink themes.
+            </p>
+          </div>
+
+          <!-- Live Theme Switcher + View Controls -->
+          <div class="preview-toolbar reveal">
+            <div class="theme-switcher" role="group" aria-label="AudLink Studio Theme">
+              <span class="toolbar-label mono">THEME</span>
+              <div class="theme-pills" id="theme-pills">
+                <button type="button" class="theme-pill is-active" data-theme="obsidian-pro" aria-pressed="true">
+                  <span class="swatch" style="--sw: #0A84FF; --bg: #0F1014"></span>
+                  <span>Obsidian Pro</span>
+                </button>
+                <button type="button" class="theme-pill" data-theme="studio-light" aria-pressed="false">
+                  <span class="swatch" style="--sw: #007AFF; --bg: #F5F5F7"></span>
+                  <span>Studio Light</span>
+                </button>
+                <button type="button" class="theme-pill" data-theme="midnight-slate" aria-pressed="false">
+                  <span class="swatch" style="--sw: #3B82F6; --bg: #0C111C"></span>
+                  <span>Midnight Slate</span>
+                </button>
+                <button type="button" class="theme-pill" data-theme="warm-carbon" aria-pressed="false">
+                  <span class="swatch" style="--sw: #F59E0B; --bg: #141210"></span>
+                  <span>Warm Carbon</span>
+                </button>
+                <button type="button" class="theme-pill" data-theme="emerald-console" aria-pressed="false">
+                  <span class="swatch" style="--sw: #10B981; --bg: #0B1411"></span>
+                  <span>Emerald Console</span>
+                </button>
+                <button type="button" class="theme-pill" data-theme="rosewood-studio" aria-pressed="false">
+                  <span class="swatch" style="--sw: #F43F5E; --bg: #150F16"></span>
+                  <span>Rosewood Studio</span>
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Frameless Studio Console Mockup -->
+          <div class="console-frame reveal" id="console-frame" data-theme="obsidian-pro" data-layout="vertical">
+            <!-- Console Titlebar -->
+            <div class="console-titlebar">
+              <div class="console-title-left">
+                <img src="./assets/audlink-logo.svg" width="20" height="20" alt="" aria-hidden="true" />
+                <span class="console-app-name">AudLink</span>
+                <span class="console-engine-badge mono">
+                  <span class="meter-dot"></span>
+                  48 kHz &middot; 20 ms &middot; Bit-Transparent
+                </span>
+              </div>
+
+              <!-- View Tabs -->
+              <div class="segmented" role="tablist" aria-label="Console view">
+                <button
+                  type="button"
+                  class="seg-btn is-active"
+                  role="tab"
+                  id="tab-mixer"
+                  aria-selected="true"
+                  aria-controls="panel-mixer"
+                  data-console-tab="mixer"
+                >
+                  Mixer
+                </button>
+                <button
+                  type="button"
+                  class="seg-btn"
+                  role="tab"
+                  id="tab-eq"
+                  aria-selected="false"
+                  aria-controls="panel-eq"
+                  data-console-tab="eq"
+                >
+                  8-Band EQ + FFT
+                </button>
+                <button
+                  type="button"
+                  class="seg-btn"
+                  role="tab"
+                  id="tab-spatial"
+                  aria-selected="false"
+                  aria-controls="panel-spatial"
+                  data-console-tab="spatial"
+                >
+                  Spatial &amp; 8D Radar
+                </button>
+              </div>
+
+              <!-- Layout Switch (Mixer view) -->
+              <div class="console-title-right">
+                <div class="segmented segmented-compact" id="layout-toggle" role="group" aria-label="Mixer layout">
+                  <button type="button" class="seg-btn is-active" data-layout-mode="vertical" aria-pressed="true">
+                    Vertical
+                  </button>
+                  <button type="button" class="seg-btn" data-layout-mode="horizontal" aria-pressed="false">
+                    Horizontal
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <!-- Console Control Strip: Hearing & Output Switches + Live Master Meter -->
+            <div class="console-routing-bar">
+              <div class="routing-group">
+                <span class="routing-label mono">HEARING</span>
+                <div class="segmented segmented-compact" role="group" aria-label="Hearing bus">
+                  <button type="button" class="seg-btn is-active" data-hearing="my-mix" aria-pressed="true">My Mix</button>
+                  <button type="button" class="seg-btn" data-hearing="stream" aria-pressed="false">Stream</button>
+                  <button type="button" class="seg-btn" data-hearing="both" aria-pressed="false">Both</button>
+                </div>
+              </div>
+
+              <div class="routing-group">
+                <span class="routing-label mono">OUTPUT</span>
+                <div class="segmented segmented-compact" role="group" aria-label="Hardware output target">
+                  <button type="button" class="seg-btn is-active" data-output="iem" aria-pressed="true">IEM</button>
+                  <button type="button" class="seg-btn" data-output="speakers" aria-pressed="false">Speakers</button>
+                  <button type="button" class="seg-btn" data-output="both" aria-pressed="false">Both</button>
+                </div>
+              </div>
+
+              <div class="master-readout">
+                <div class="master-meta">
+                  <span class="routing-label mono" id="master-route-summary">A1 &middot; IEM &middot; MY MIX</span>
+                  <span class="master-db mono tabular" id="master-db-readout">-6.4 dBFS</span>
+                </div>
+                <div class="master-meters" aria-hidden="true">
+                  <div class="master-bar-track"><div class="master-bar-fill" id="master-meter-l"></div></div>
+                  <div class="master-bar-track"><div class="master-bar-fill" id="master-meter-r"></div></div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Console Main Workspace -->
+            <div class="console-body">
+              <!-- Panel 1: Mixer -->
+              <div
+                class="console-panel is-active"
+                id="panel-mixer"
+                role="tabpanel"
+                aria-labelledby="tab-mixer"
+              >
+                <div class="mixer-grid" id="mixer-grid" aria-label="Interactive audio channels">
+                  <!-- Channels rendered & wired dynamically in main.js so taper math and ballistics stay 100% live -->
+                </div>
+              </div>
+
+              <!-- Panel 2: 8-Band EQ + FFT -->
+              <div
+                class="console-panel"
+                id="panel-eq"
+                role="tabpanel"
+                aria-labelledby="tab-eq"
+                hidden
+              >
+                <div class="eq-workspace">
+                  <div class="eq-header">
+                    <div>
+                      <span class="console-sub-title">Mic &middot; Focusrite Ch 1 (XLR) &mdash; 8-Band Parametric EQ + 32-Band FFT</span>
+                      <span class="console-sub-meta mono">Drag any control node on the graph to sculpt frequency &amp; gain</span>
+                    </div>
+                    <div class="eq-presets" id="eq-presets" role="group" aria-label="Voice EQ Presets">
+                      <button type="button" class="preset-chip" data-preset="natural" aria-pressed="false">Natural</button>
+                      <button type="button" class="preset-chip is-active" data-preset="broadcast" aria-pressed="true">Broadcast</button>
+                      <button type="button" class="preset-chip" data-preset="podcast" aria-pressed="false">Podcast Warm</button>
+                      <button type="button" class="preset-chip" data-preset="crisp" aria-pressed="false">Crisp Clear</button>
+                      <button type="button" class="preset-chip" data-preset="quiet" aria-pressed="false">Quiet Room</button>
+                    </div>
+                  </div>
+
+                  <div class="canvas-stage eq-canvas-wrap">
+                    <canvas id="eq-canvas" width="900" height="310" aria-label="Interactive 8-Band EQ curve and live 32-band FFT spectrum"></canvas>
+                  </div>
+
+                  <div class="eq-footer-strip mono tabular">
+                    <span>Selected Band: <strong id="eq-band-readout">B4 &middot; 2.8 kHz &middot; +2.5 dB</strong></span>
+                    <span class="eq-dsp-tags">
+                      <span class="dsp-badge is-on">RNNoise</span>
+                      <span class="dsp-badge is-on">HPF 85 Hz</span>
+                      <span class="dsp-badge is-on">De-Esser</span>
+                      <span class="dsp-badge is-on">Comp 3.2:1</span>
+                      <span class="dsp-badge is-on">Limiter -1 dB</span>
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Panel 3: Spatial & 8D Radar -->
+              <div
+                class="console-panel"
+                id="panel-spatial"
+                role="tabpanel"
+                aria-labelledby="tab-spatial"
+                hidden
+              >
+                <div class="spatial-workspace">
+                  <div class="radar-stage-wrap">
+                    <canvas
+                      id="radar-canvas"
+                      width="360"
+                      height="360"
+                      aria-label="Interactive 360 degree binaural spatial radar"
+                    ></canvas>
+                    <span class="radar-hint mono">Drag source node or enable 8D Orbit</span>
+                  </div>
+
+                  <div class="spatial-controls-panel">
+                    <div class="spatial-top-row">
+                      <div>
+                        <span class="console-sub-title">Binaural Spatializer &amp; 8D Orbit</span>
+                        <span class="console-sub-meta mono">True ITD delay + far-ear head-shadow LPF + early room taps</span>
+                      </div>
+                      <button type="button" class="btn btn-primary btn-sm" id="orbit-toggle" aria-pressed="true">
+                        8D Orbit: On
+                      </button>
+                    </div>
+
+                    <div class="spatial-metrics-grid mono tabular">
+                      <div class="spatial-metric">
+                        <span class="metric-k">AZIMUTH</span>
+                        <span class="metric-v" id="sp-azimuth">+42&deg;</span>
+                      </div>
+                      <div class="spatial-metric">
+                        <span class="metric-k">ITD DELAY</span>
+                        <span class="metric-v" id="sp-itd">435 &mu;s</span>
+                      </div>
+                      <div class="spatial-metric">
+                        <span class="metric-k">FAR-EAR ILD</span>
+                        <span class="metric-v" id="sp-ild">-4.8 dB</span>
+                      </div>
+                      <div class="spatial-metric">
+                        <span class="metric-k">HEAD SHADOW</span>
+                        <span class="metric-v" id="sp-lpf">6.4 kHz</span>
+                      </div>
+                    </div>
+
+                    <div class="spatial-sliders">
+                      <label class="studio-slider-row">
+                        <span>Orbit Speed</span>
+                        <input type="range" id="sp-speed" min="0.1" max="1.6" step="0.05" value="0.45" />
+                        <span class="mono tabular" id="sp-speed-val">0.45 Hz</span>
+                      </label>
+                      <label class="studio-slider-row">
+                        <span>Room Reflections</span>
+                        <input type="range" id="sp-room" min="0" max="100" step="1" value="34" />
+                        <span class="mono tabular" id="sp-room-val">34%</span>
+                      </label>
+                      <label class="studio-slider-row">
+                        <span>Audiophile Crossfeed</span>
+                        <input type="range" id="sp-crossfeed" min="0" max="100" step="1" value="25" />
+                        <span class="mono tabular" id="sp-crossfeed-val">25%</span>
+                      </label>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 3. Spatial & 8D Audio Architectural Spotlight (Synced with Three.js 25%-60% Orbit Morph) -->
+      <section class="section section-spatial" id="spatial">
+        <div class="container">
+          <div class="spatial-spotlight reveal">
+            <div class="spatial-copy">
+              <p class="section-eyebrow mono">3D BINAURAL &amp; 8D SPATIAL ENGINE</p>
+              <h2>Acoustic space calculated in real time, sample by sample.</h2>
+              <p class="section-subhead">
+                Instead of crude left-right volume panning, AudLink computes physical interaural time delay,
+                far-ear acoustic head shadow, early studio reflections, and continuous 360&deg; 8D orbit inside
+                the zero-allocation Rust audio callback.
+              </p>
+              <div class="spatial-actions">
+                <button type="button" class="btn btn-secondary" id="open-spatial-console">
+                  Open Live 8D Radar in Console
+                </button>
+                <a
+                  class="btn btn-ghost"
+                  href="https://github.com/Ry0x7/AudLink/blob/main/docs/ARCHITECTURE.md"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  Read DSP Architecture
+                </a>
+              </div>
+            </div>
+
+            <div class="spatial-spec-grid">
+              <article class="spec-card">
+                <span class="spec-index mono">01</span>
+                <h3>Binaural ITD Delay</h3>
+                <p>Sub-millisecond fractional delay lines (0&ndash;650 &mu;s) reproduce exact ear arrival differences across 360&deg;.</p>
+              </article>
+              <article class="spec-card">
+                <span class="spec-index mono">02</span>
+                <h3>Head-Shadow ILD + LPF</h3>
+                <p>Attenuates high-frequency diffraction on the occluded ear for natural out-of-head localization on IEMs.</p>
+              </article>
+              <article class="spec-card">
+                <span class="spec-index mono">03</span>
+                <h3>Early Room Reflections</h3>
+                <p>Precision studio tap network adds realistic spatial depth without muddy reverb tails or latency drift.</p>
+              </article>
+              <article class="spec-card">
+                <span class="spec-index mono">04</span>
+                <h3>Audiophile Crossfeed &amp; 8D</h3>
+                <p>Blend natural nearfield speaker crossfeed for fatigue-free listening, or unlock continuous 360&deg; 8D orbit.</p>
+              </article>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 4. Scroll-Choreographed Bento Feature Grid -->
+      <section class="section" id="features">
+        <div class="container">
+          <div class="section-header reveal">
+            <p class="section-eyebrow mono">ENGINEERED FOR WINDOWS STUDIO RIGS</p>
+            <h2>Every mixing workflow, unified in one native binary.</h2>
+            <p class="section-subhead">
+              Built directly on Windows WASAPI, GPUI hardware rendering, and lock-free Rust DSP &mdash;
+              no browser shell, no mandatory USB mic dongle.
+            </p>
+          </div>
+
+          <div class="bento-grid">
+            <!-- Card 1: Per-App Virtual Isolation -->
+            <article class="bento-card bento-span-7 reveal">
+              <div class="bento-card-head">
+                <div class="feature-icon" aria-hidden="true">
+                  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                    <rect x="3" y="4" width="7" height="7" rx="1.5" />
+                    <rect x="14" y="4" width="7" height="7" rx="1.5" />
+                    <rect x="3" y="14" width="7" height="7" rx="1.5" />
+                    <path d="M14 17.5h7M17.5 14v7" />
+                  </svg>
+                </div>
+                <span class="bento-tag mono">AudioPolicyConfig</span>
+              </div>
+              <h3>Per-App Virtual Isolation</h3>
+              <p>
+                Automatically routes Spotify, Discord, Brave, and games onto dedicated virtual sinks via Windows
+                <code>AudioPolicyConfig</code>, displays real 64&times;64 <code>.exe</code> app logos, and eliminates
+                Discord screenshare echo.
+              </p>
+              <div class="bento-visual isolation-diagram mono" aria-hidden="true">
+                <div class="iso-col">
+                  <span class="iso-pill"><span class="iso-dot"></span>Spotify.exe</span>
+                  <span class="iso-pill"><span class="iso-dot"></span>Discord.exe</span>
+                  <span class="iso-pill"><span class="iso-dot"></span>brave.exe</span>
+                </div>
+                <div class="iso-arrow">&rarr;</div>
+                <div class="iso-bus">
+                  <span class="iso-bus-title">ISOLATED SINKS</span>
+                  <span class="iso-bus-sub">Echo-Free Stream Bus</span>
+                </div>
+              </div>
+            </article>
+
+            <!-- Card 2: Focusrite XLR & Audiophile Ready -->
+            <article class="bento-card bento-span-5 reveal">
+              <div class="bento-card-head">
+                <div class="feature-icon" aria-hidden="true">
+                  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z" />
+                    <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
+                    <line x1="12" y1="19" x2="12" y2="22" />
+                  </svg>
+                </div>
+                <span class="bento-tag mono">XLR &middot; 20 ms</span>
+              </div>
+              <h3>Focusrite XLR &amp; Audiophile Ready</h3>
+              <p>
+                Defaults Mic to <code>Ch 1 (XLR)</code> (dropping unplugged Hi-Z Ch 2 static), runs a deterministic
+                20 ms jitter buffer, Dual Output (<code>IEM | Speakers | Both</code>), and Bit-Transparent Audiophile Mode.
+              </p>
+              <div class="bento-visual xlr-strip mono" aria-hidden="true">
+                <span class="xlr-pill is-active">CH 1 &middot; XLR ACTIVE</span>
+                <span class="xlr-pill is-muted">CH 2 &middot; HI-Z DROPPED</span>
+              </div>
+            </article>
+
+            <!-- Card 3: Native VST3 / VST2 / CLAP Plugin Rack -->
+            <article class="bento-card bento-span-5 reveal">
+              <div class="bento-card-head">
+                <div class="feature-icon" aria-hidden="true">
+                  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                    <rect x="4" y="4" width="16" height="6" rx="1.5" />
+                    <rect x="4" y="14" width="16" height="6" rx="1.5" />
+                    <circle cx="8" cy="7" r="1" fill="currentColor" />
+                    <circle cx="8" cy="17" r="1" fill="currentColor" />
+                  </svg>
+                </div>
+                <span class="bento-tag mono">Win32 HWND</span>
+              </div>
+              <h3>Native VST3 / VST2 / CLAP Plugin Rack</h3>
+              <p>
+                Auto-discovers Elgato VST3, MuseFX, MONOCORE, and ReaPlugs VST2 with native floating Win32 plugin GUIs.
+              </p>
+              <div class="bento-visual rack-slots mono" aria-hidden="true">
+                <div class="rack-slot"><span>Elgato EQ</span><span>VST3</span></div>
+                <div class="rack-slot"><span>MuseFX Comp</span><span>VST3</span></div>
+                <div class="rack-slot"><span>ReaFir / ReaComp</span><span>VST2</span></div>
+                <div class="rack-slot"><span>CLAP Instruments &amp; FX</span><span>CLAP</span></div>
+              </div>
+            </article>
+
+            <!-- Card 4: Zero-Alloc Studio DSP -->
+            <article class="bento-card bento-span-7 reveal">
+              <div class="bento-card-head">
+                <div class="feature-icon" aria-hidden="true">
+                  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                    <polyline points="2 12 6 12 9 4 13 20 16 12 22 12" />
+                  </svg>
+                </div>
+                <span class="bento-tag mono">Lock-Free RT</span>
+              </div>
+              <h3>Zero-Alloc Studio DSP</h3>
+              <p>
+                8-band visual EQ with live 32-band FFT spectrum, RNNoise neural noise suppression, split-band De-Esser,
+                Gate, Compressor, Limiter, and independent Tone Color / Stereo Pan pads.
+              </p>
+              <div class="bento-visual dsp-chain mono" aria-hidden="true">
+                <span>RNNoise</span>
+                <span class="chain-sep">&rsaquo;</span>
+                <span>HPF + 8-Band EQ</span>
+                <span class="chain-sep">&rsaquo;</span>
+                <span>De-Esser</span>
+                <span class="chain-sep">&rsaquo;</span>
+                <span>Gate</span>
+                <span class="chain-sep">&rsaquo;</span>
+                <span>Comp</span>
+                <span class="chain-sep">&rsaquo;</span>
+                <span class="chain-end">Limiter</span>
+              </div>
+            </article>
+
+            <!-- Card 5: Spatial Audio & 8D Orbit -->
+            <article class="bento-card bento-span-6 reveal">
+              <div class="bento-card-head">
+                <div class="feature-icon" aria-hidden="true">
+                  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                    <circle cx="12" cy="12" r="9" />
+                    <circle cx="12" cy="12" r="4.5" />
+                    <circle cx="17.5" cy="7.5" r="1.5" fill="currentColor" />
+                  </svg>
+                </div>
+                <span class="bento-tag mono">ITD &middot; ILD &middot; 8D</span>
+              </div>
+              <h3>Spatial Audio &amp; 8D Orbit</h3>
+              <p>
+                Real binaural ITD delay, ILD + far-ear head-shadow LPF, early room reflections, audiophile crossfeed,
+                and continuous 360&deg; 8D orbit.
+              </p>
+            </article>
+
+            <!-- Card 6: Global Keybinds, Soundboard, Tape Deck & Local API -->
+            <article class="bento-card bento-span-6 reveal">
+              <div class="bento-card-head">
+                <div class="feature-icon" aria-hidden="true">
+                  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                    <rect x="2" y="5" width="20" height="14" rx="2" />
+                    <line x1="6" y1="10" x2="6.01" y2="10" />
+                    <line x1="10" y1="10" x2="10.01" y2="10" />
+                    <line x1="14" y1="10" x2="14.01" y2="10" />
+                    <line x1="18" y1="10" x2="18.01" y2="10" />
+                    <line x1="7" y1="14" x2="17" y2="14" />
+                  </svg>
+                </div>
+                <span class="bento-tag mono">127.0.0.1:1824</span>
+              </div>
+              <h3>Global Keybinds, Soundboard, Tape Deck &amp; Local API</h3>
+              <p>
+                System-wide Win32 hotkeys (<code>RegisterHotKey</code>), 6 starter soundboard pads + WAV import,
+                lock-free 16-bit WAV recorder, System Tray (<code>--minimized</code>), and embedded
+                <code>127.0.0.1:1824</code> REST + WebSocket API.
+              </p>
+            </article>
+          </div>
+        </div>
+      </section>
+
+      <!-- 5. Honest Side-by-Side Comparison Table -->
+      <section class="section" id="compare">
+        <div class="container">
+          <div class="section-header reveal">
+            <p class="section-eyebrow mono">HONEST COMPARISON</p>
+            <h2>Built to replace heavy mixer stacks without tradeoffs.</h2>
+            <p class="section-subhead">
+              Direct comparison against Elgato Wave Link and Voicemeeter Banana on footprint, openness,
+              and studio DSP capability.
+            </p>
+          </div>
+
+          <div class="table-wrap reveal">
+            <table class="compare-table">
+              <thead>
+                <tr>
+                  <th scope="col">Capability</th>
+                  <th scope="col" class="col-audlink">
+                    <span class="th-brand">
+                      <img src="./assets/audlink-logo.svg" width="18" height="18" alt="" aria-hidden="true" />
+                      AudLink
+                    </span>
+                  </th>
+                  <th scope="col">Elgato Wave Link</th>
+                  <th scope="col">Voicemeeter Banana</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <th scope="row">Settled RAM Footprint</th>
+                  <td class="col-audlink mono tabular"><strong>~65 MB</strong></td>
+                  <td class="mono tabular">~350&ndash;600 MB</td>
+                  <td class="mono tabular">~45&ndash;90 MB</td>
+                </tr>
+                <tr>
+                  <th scope="row">Binary / Install Size</th>
+                  <td class="col-audlink mono tabular"><strong>15.1 MB</strong> single binary</td>
+                  <td class="mono tabular">~400+ MB (Qt / Web)</td>
+                  <td class="mono tabular">~65 MB + kernel driver</td>
+                </tr>
+                <tr>
+                  <th scope="row">Hardware Lock-In</th>
+                  <td class="col-audlink"><span class="cell-good">None</span> (any WASAPI / XLR)</td>
+                  <td>Elgato Wave / Stream Deck+</td>
+                  <td>None (donationware prompt)</td>
+                </tr>
+                <tr>
+                  <th scope="row">Per-App Virtual Isolation</th>
+                  <td class="col-audlink"><span class="cell-good">Built-in</span> (AudioPolicyConfig)</td>
+                  <td>Virtual inputs (Elgato)</td>
+                  <td>Manual Windows routing</td>
+                </tr>
+                <tr>
+                  <th scope="row">Native VST3 / VST2 / CLAP</th>
+                  <td class="col-audlink"><span class="cell-good">VST3 + VST2 + CLAP</span></td>
+                  <td>VST3 / AU</td>
+                  <td>None built-in (external host)</td>
+                </tr>
+                <tr>
+                  <th scope="row">3D Binaural &amp; 8D Spatial DSP</th>
+                  <td class="col-audlink"><span class="cell-good">Built-in</span> (ITD / ILD / Orbit)</td>
+                  <td>Not included</td>
+                  <td>2D stereo pan only</td>
+                </tr>
+                <tr>
+                  <th scope="row">Open Source (MIT)</th>
+                  <td class="col-audlink"><span class="cell-good">100% MIT Open Source</span></td>
+                  <td>Proprietary</td>
+                  <td>Closed source / Donationware</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- 6. Quick Install + Sponsor & Community -->
+      <section class="section section-finale" id="install">
+        <div class="container finale-grid">
+          <!-- Install Card -->
+          <div class="install-card reveal">
+            <div class="card-top-row">
+              <div>
+                <p class="section-eyebrow mono">QUICK INSTALL &middot; WINDOWS 10 &amp; 11 X64</p>
+                <h3>Up and mixing in under a minute.</h3>
+              </div>
+              <div class="segmented segmented-compact" role="tablist" aria-label="Install method">
+                <button
+                  type="button"
+                  class="seg-btn is-active"
+                  role="tab"
+                  id="install-tab-zip"
+                  aria-selected="true"
+                  aria-controls="install-panel-zip"
+                  data-install-tab="zip"
+                >
+                  Portable Zip (Instant)
+                </button>
+                <button
+                  type="button"
+                  class="seg-btn"
+                  role="tab"
+                  id="install-tab-ps"
+                  aria-selected="false"
+                  aria-controls="install-panel-ps"
+                  data-install-tab="ps"
+                >
+                  PowerShell Per-User Installer
+                </button>
+              </div>
+            </div>
+
+            <!-- Tab 1: Portable Zip -->
+            <div
+              class="install-panel is-active"
+              id="install-panel-zip"
+              role="tabpanel"
+              aria-labelledby="install-tab-zip"
+            >
+              <p class="install-desc">
+                Zero admin rights required. Download the portable archive, extract anywhere, and run
+                <code>audlink.exe</code> (or pass <code>--minimized</code> for silent tray startup).
+              </p>
+              <div class="code-box">
+                <pre><code id="cmd-zip">curl.exe -L -o AudLink.zip https://github.com/Ry0x7/AudLink/releases/download/v0.1.0/AudLink-0.1.0-win64-portable.zip
+Expand-Archive AudLink.zip -DestinationPath "$env:LOCALAPPDATA\Programs\AudLink" -Force
+Start-Process "$env:LOCALAPPDATA\Programs\AudLink\audlink.exe"</code></pre>
+                <button type="button" class="copy-btn mono" data-copy-target="cmd-zip" aria-label="Copy portable zip command">
+                  Copy
+                </button>
+              </div>
+              <div class="install-links">
+                <a
+                  class="btn btn-primary btn-sm"
+                  href="https://github.com/Ry0x7/AudLink/releases/download/v0.1.0/AudLink-0.1.0-win64-portable.zip"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  Download v0.1.0 Zip
+                </a>
+                <a
+                  class="text-link"
+                  href="https://github.com/Ry0x7/AudLink/releases/latest"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  All release assets &rarr;
+                </a>
+                <a
+                  class="text-link"
+                  href="https://github.com/Ry0x7/AudLink/blob/main/README.md"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  Documentation &rarr;
+                </a>
+              </div>
+            </div>
+
+            <!-- Tab 2: PowerShell Per-User Installer -->
+            <div
+              class="install-panel"
+              id="install-panel-ps"
+              role="tabpanel"
+              aria-labelledby="install-tab-ps"
+              hidden
+            >
+              <p class="install-desc">
+                Downloads <code>v0.1.0</code>, extracts into <code>%LOCALAPPDATA%\Programs\AudLink</code>,
+                creates a Start Menu shortcut, registers an Apps &amp; Features entry, and enables silent tray startup.
+              </p>
+              <div class="code-box">
+                <pre><code id="cmd-ps">$tmp = Join-Path $env:TEMP "AudLink-0.1.0"
+Invoke-WebRequest "https://github.com/Ry0x7/AudLink/releases/download/v0.1.0/AudLink-0.1.0-win64-portable.zip" -OutFile "$tmp.zip"
+Expand-Archive "$tmp.zip" -DestinationPath $tmp -Force
+$installer = Get-ChildItem $tmp -Filter "install-*.ps1" -Recurse | Select-Object -First 1
+&amp; $installer.FullName -DesktopShortcut -Startup</code></pre>
+                <button type="button" class="copy-btn mono" data-copy-target="cmd-ps" aria-label="Copy PowerShell installer command">
+                  Copy
+                </button>
+              </div>
+              <div class="install-links">
+                <a
+                  class="text-link"
+                  href="https://github.com/Ry0x7/AudLink/blob/main/docs/ARCHITECTURE.md"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  Architecture &amp; Local API &rarr;
+                </a>
+                <a
+                  class="text-link"
+                  href="https://github.com/Ry0x7/AudLink/blob/main/README.md"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  Build from source (Cargo) &rarr;
+                </a>
+              </div>
+            </div>
+          </div>
+
+          <!-- Sponsor Card -->
+          <aside class="sponsor-card reveal" id="sponsor" aria-labelledby="sponsor-heading">
+            <p class="section-eyebrow mono">INDEPENDENT &amp; OPEN SOURCE</p>
+            <h3 id="sponsor-heading">Sponsor AudLink</h3>
+            <p class="sponsor-copy">
+              AudLink is free, open-source, and built independently by Chryypt. If it replaced heavy mixer
+              software on your rig, consider supporting development.
+            </p>
+            <div class="sponsor-actions">
+              <a
+                class="btn btn-primary btn-block"
+                href="https://github.com/sponsors/Ry0x7"
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z" />
+                </svg>
+                <span>GitHub Sponsors</span>
+              </a>
+              <a
+                class="btn btn-secondary btn-block"
+                href="https://ko-fi.com/Ry0x7"
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M18 8h1a4 4 0 0 1 0 8h-1" />
+                  <path d="M2 8h16v9a4 4 0 0 1-4 4H6a4 4 0 0 1-4-4V8z" />
+                  <line x1="6" y1="2" x2="6" y2="4" />
+                  <line x1="10" y1="2" x2="10" y2="4" />
+                  <line x1="14" y1="2" x2="14" y2="4" />
+                </svg>
+                <span>Support on Ko-fi</span>
+              </a>
+            </div>
+            <p class="sponsor-footnote mono">MIT License &middot; No telemetry &middot; No hardware paywall</p>
+          </aside>
+        </div>
+      </section>
+    </main>
+
+    <!-- Minimal Footer -->
+    <footer class="site-footer">
+      <div class="container footer-inner">
+        <div class="footer-brand">
+          <img src="./assets/audlink-logo.svg" width="20" height="20" alt="" aria-hidden="true" />
+          <span>AudLink &middot; Built by Chryypt &middot; MIT License</span>
+        </div>
+        <nav class="footer-links" aria-label="Footer">
+          <a href="https://github.com/Ry0x7/AudLink" target="_blank" rel="noopener noreferrer">GitHub</a>
+          <a href="https://github.com/Ry0x7/AudLink/releases/latest" target="_blank" rel="noopener noreferrer">Releases</a>
+          <a href="https://github.com/Ry0x7/AudLink/blob/main/README.md" target="_blank" rel="noopener noreferrer">Docs</a>
+          <a href="https://github.com/Ry0x7/AudLink/blob/main/docs/ARCHITECTURE.md" target="_blank" rel="noopener noreferrer">Architecture</a>
+          <a href="https://github.com/sponsors/Ry0x7" target="_blank" rel="noopener noreferrer">Sponsors</a>
+          <a href="https://ko-fi.com/Ry0x7" target="_blank" rel="noopener noreferrer">Ko-fi</a>
+        </nav>
+      </div>
+    </footer>
+
+    <script type="module" src="./main.js"></script>
+  </body>
+</html>

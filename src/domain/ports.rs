@@ -1,0 +1,120 @@
+use std::path::Path;
+
+use tokio::sync::watch;
+use uuid::Uuid;
+
+use crate::domain::models::{
+    AudioAppInfo, AudioDeviceInfo, AudioEngineConfig, AudioEngineStatus, ChannelId, ChannelKind,
+    MeterSnapshot, MixerState, OutputBus, Profile, ProfileSummary, RecorderStatus, SoundPad,
+};
+use crate::error::{AudLinkError, Result};
+
+/// Domain-owned audio hardware/mock adapter contract.
+///
+/// Implementations (`WasapiAudioBackend`, `MockAudioBackend`) must publish mixer snapshots
+/// to the real-time audio thread lock-free and emit `MeterSnapshot` updates only while active.
+pub trait AudioBackend: Send + Sync {
+    /// Human-readable adapter identifier (e.g., `"wasapi"`, `"mock"`).
+    fn backend_name(&self) -> &'static str;
+
+    /// Enumerates available audio input/output devices, flagging default & Elgato virtual endpoints.
+    fn list_devices(&self) -> Result<Vec<AudioDeviceInfo>>;
+
+    /// Lists running processes that can feed per-app loopback channels (active sessions first).
+    fn list_audio_apps(&self) -> Result<Vec<AudioAppInfo>> {
+        Ok(Vec::new())
+    }
+
+    /// Starts the real-time audio engine with the supplied stream config and initial mixer state.
+    fn start(&self, config: &AudioEngineConfig, initial_state: &MixerState) -> Result<()>;
+
+    /// Stops the active audio streams cleanly.
+    fn stop(&self) -> Result<()>;
+
+    /// Reconfigures sample rate, buffer size, or exclusive mode cleanly.
+    fn reconfigure(&self, config: &AudioEngineConfig, state: &MixerState) -> Result<()>;
+
+    /// Atomically / lock-free publishes an updated mixer state snapshot to the audio callback.
+    fn apply_mixer_state(&self, state: &MixerState) -> Result<()>;
+
+    /// Returns the most recent metering snapshot without blocking the caller.
+    fn meter_snapshot(&self) -> MeterSnapshot;
+
+    /// Subscribes to event-driven metering updates (notifies only when audio is active).
+    fn subscribe_meters(&self) -> watch::Receiver<MeterSnapshot>;
+
+    /// Reports current backend health and xrun telemetry.
+    fn status(&self) -> AudioEngineStatus;
+
+    /// Starts the WAV tape recorder on `source_bus` (Monitor = A1, Stream = B1).
+    fn start_recording(&self, _source_bus: OutputBus) -> Result<RecorderStatus> {
+        Err(AudLinkError::AudioBackend(format!(
+            "recording is not supported by the `{}` backend",
+            self.backend_name()
+        )))
+    }
+
+    /// Stops the recorder and finalizes the WAV file (idempotent).
+    fn stop_recording(&self) -> Result<RecorderStatus> {
+        Ok(self.recorder_status())
+    }
+
+    /// Current recorder status (never blocks the audio thread).
+    fn recorder_status(&self) -> RecorderStatus {
+        RecorderStatus::default()
+    }
+
+    /// Plays a soundboard pad on its configured Monitor/Stream buses.
+    fn trigger_sound_pad(&self, _pad: &SoundPad) -> Result<()> {
+        Err(self.unsupported("soundboard"))
+    }
+
+    /// Monitor-only preview of a WAV file (recorder playback).
+    fn play_wav_file(&self, _path: &Path) -> Result<()> {
+        Err(self.unsupported("soundboard"))
+    }
+
+    /// Silences every soundboard voice.
+    fn stop_soundboard(&self) {}
+
+    /// Opens the native editor window of a live channel plugin slot.
+    fn open_plugin_editor(&self, _channel_id: ChannelId, _slot_id: Uuid) -> Result<()> {
+        Err(self.unsupported("plugin hosting"))
+    }
+
+    /// Attempts Wave Link-style per-app virtual playback endpoint isolation.
+    /// Returns `Ok(Some((device_id, device_name)))` when routed to a free virtual sink,
+    /// or `Ok(None)` to fall back seamlessly to `PROCESS_LOOPBACK`.
+    fn isolate_app_to_virtual_endpoint(
+        &self,
+        _pid: u32,
+        _app_name: &str,
+        _channel_kind: ChannelKind,
+        _used_device_ids: &[String],
+    ) -> Result<Option<(String, String)>> {
+        Ok(None)
+    }
+
+    /// Resets a previously isolated process back to the OS default playback endpoint.
+    fn reset_app_output_endpoint(&self, _pid: u32) -> Result<()> {
+        Ok(())
+    }
+
+    #[doc(hidden)]
+    fn unsupported(&self, what: &str) -> AudLinkError {
+        AudLinkError::AudioBackend(format!(
+            "{what} is not supported by the `{}` backend",
+            self.backend_name()
+        ))
+    }
+}
+
+/// Domain-owned persistence contract for named mixer profiles.
+///
+/// Implemented by `InMemoryProfileRepository` and `JsonFileProfileRepository`.
+pub trait ProfileRepository: Send + Sync {
+    fn list_profiles(&self) -> Result<Vec<ProfileSummary>>;
+    fn get_profile(&self, name: &str) -> Result<Option<Profile>>;
+    fn save_profile(&self, profile: Profile) -> Result<()>;
+    fn delete_profile(&self, name: &str) -> Result<bool>;
+}
