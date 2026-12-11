@@ -7,8 +7,9 @@ $ErrorActionPreference = 'Stop'
 $Here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $RepoRoot = Split-Path -Parent $Here
 $Dist = Join-Path $Here 'dist'
-$Version = '0.1.0'
-$Stage = Join-Path $Dist 'AudLink-0.1.0-win64-portable'
+$Version = (Select-String -Path (Join-Path $RepoRoot 'Cargo.toml') -Pattern '^version\s*=\s*"([^"]+)"' |
+  Select-Object -First 1).Matches[0].Groups[1].Value
+$Stage = Join-Path $Dist "AudLink-$Version-win64-portable"
 
 if (-not $SkipCargo) {
   Push-Location $RepoRoot
@@ -44,6 +45,7 @@ $iscc = $null
 foreach ($c in @(
   "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
   "$env:ProgramFiles\Inno Setup 6\ISCC.exe",
+  "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe",
   "${env:ProgramFiles(x86)}\Inno Setup 5\ISCC.exe",
   "$env:ProgramFiles\Inno Setup 5\ISCC.exe"
 )) { if (Test-Path $c) { $iscc = $c; break } }
@@ -54,11 +56,11 @@ if (-not $iscc) {
 if ($iscc) {
   $iss = Join-Path $Here 'AudLinkSetup.iss'
   Write-Host "Compiling Inno Setup script with $iscc ..."
-  & $iscc $iss
+  & $iscc "/DMyAppVersion=$Version" $iss
   if ($LASTEXITCODE -ne 0) { throw "Inno Setup compile failed ($LASTEXITCODE)" }
-  Write-Host "Setup exe: $(Join-Path $Dist 'AudLink-Setup-0.1.0-x64.exe')" -ForegroundColor Green
+  Write-Host "Setup exe: $(Join-Path $Dist "AudLink-Setup-$Version-x64.exe")" -ForegroundColor Green
 } else {
-  Write-Host 'Inno Setup (ISCC.exe) not found -- skipping AudLink-Setup-0.1.0-x64.exe.'
+  Write-Host "Inno Setup (ISCC.exe) not found -- skipping AudLink-Setup-$Version-x64.exe."
   Write-Host 'Install Inno Setup 6 from https://jrsoftware.org/isdl.php then re-run this script,'
   Write-Host 'or just use the portable zip / install-audlink.ps1 (no admin needed).'
 }

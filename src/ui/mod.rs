@@ -51,10 +51,10 @@ mod win32_window {
     use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, WPARAM};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::{
-        IsIconic, IsWindowVisible, IsZoomed, LoadImageW, PostMessageW, SendMessageW,
-        SetForegroundWindow, ShowWindow, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTSIZE,
-        LR_SHARED, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, SW_HIDE, SW_RESTORE, SW_SHOW, WM_SETICON,
-        WM_SYSCOMMAND,
+        GetSystemMetrics, IsIconic, IsWindowVisible, IsZoomed, LoadImageW, PostMessageW,
+        SendMessageW, SetClassLongPtrW, SetForegroundWindow, ShowWindow, GCLP_HICON, GCLP_HICONSM,
+        ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_SHARED, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE,
+        SM_CXICON, SM_CXSMICON, SW_HIDE, SW_RESTORE, SW_SHOW, WM_SETICON, WM_SYSCOMMAND,
     };
 
     pub fn window_hwnd(window: &Window) -> isize {
@@ -120,13 +120,16 @@ mod win32_window {
         }
     }
 
-    /// Applies embedded `.ico` resource ID `1` to `ICON_BIG` and `ICON_SMALL` (no-op if absent).
+    /// Applies embedded `.ico` resource ID `1` at the system big/small icon metrics to both the
+    /// window (`WM_SETICON`) and its class (`GCLP_HICON`/`GCLP_HICONSM`), so the titlebar,
+    /// taskbar, Alt-Tab and pinned shortcuts all show the AudLink logo (no-op if absent).
     pub fn apply_window_icon(hwnd: isize) {
         if hwnd == 0 {
             return;
         }
         let h = HWND(hwnd as *mut core::ffi::c_void);
-        // SAFETY: queries current executable module and assigns shared resource icon #1 if present.
+        // SAFETY: queries the current executable module and assigns its shared resource icon #1;
+        // `LR_SHARED` handles are system-owned for the process lifetime and never destroyed here.
         unsafe {
             let Ok(module) = GetModuleHandleW(PCWSTR::null()) else {
                 return;
@@ -134,32 +137,28 @@ mod win32_window {
             let hinst = HINSTANCE(module.0);
             // Win32 MAKEINTRESOURCEW(1): integer resource ID encoded in the low 16 bits.
             let res_id = PCWSTR(std::ptr::without_provenance(1));
-            if let Ok(big) = LoadImageW(
-                Some(hinst),
-                res_id,
-                IMAGE_ICON,
-                0,
-                0,
-                LR_DEFAULTSIZE | LR_SHARED,
-            ) {
-                if !big.is_invalid() {
-                    let _ = SendMessageW(
-                        h,
-                        WM_SETICON,
-                        Some(WPARAM(ICON_BIG as usize)),
-                        Some(LPARAM(big.0 as isize)),
-                    );
+            for (metric, fallback, kind, class_slot) in [
+                (SM_CXICON, 32, ICON_BIG, GCLP_HICON),
+                (SM_CXSMICON, 16, ICON_SMALL, GCLP_HICONSM),
+            ] {
+                let size = match GetSystemMetrics(metric) {
+                    0 => fallback,
+                    s => s,
+                };
+                let Ok(icon) = LoadImageW(Some(hinst), res_id, IMAGE_ICON, size, size, LR_SHARED)
+                else {
+                    continue;
+                };
+                if icon.is_invalid() {
+                    continue;
                 }
-            }
-            if let Ok(small) = LoadImageW(Some(hinst), res_id, IMAGE_ICON, 16, 16, LR_SHARED) {
-                if !small.is_invalid() {
-                    let _ = SendMessageW(
-                        h,
-                        WM_SETICON,
-                        Some(WPARAM(ICON_SMALL as usize)),
-                        Some(LPARAM(small.0 as isize)),
-                    );
-                }
+                let _ = SendMessageW(
+                    h,
+                    WM_SETICON,
+                    Some(WPARAM(kind as usize)),
+                    Some(LPARAM(icon.0 as isize)),
+                );
+                SetClassLongPtrW(h, class_slot, icon.0 as isize);
             }
         }
     }

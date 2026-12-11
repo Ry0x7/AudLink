@@ -17,15 +17,11 @@ fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let icon_path = manifest_dir.join("assets").join("audlink.ico");
     if !icon_path.is_file() {
-        println!("cargo:warning=assets/audlink.ico not found; skipping Windows resource embedding");
-        return;
+        return skip_resources("assets/audlink.ico not found; cannot embed Windows resources");
     }
 
     let Some(rc_exe) = find_rc_exe() else {
-        println!(
-            "cargo:warning=Windows SDK rc.exe not found; skipping Windows icon and version resource"
-        );
-        return;
+        return skip_resources("Windows SDK rc.exe not found; cannot embed icon/version resource");
     };
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
@@ -34,8 +30,7 @@ fn main() {
 
     let rc_source = render_rc_script(&icon_path);
     if let Err(err) = fs::write(&rc_path, rc_source) {
-        println!("cargo:warning=failed to write {}: {err}", rc_path.display());
-        return;
+        return skip_resources(&format!("failed to write {}: {err}", rc_path.display()));
     }
 
     let output = Command::new(&rc_exe)
@@ -48,24 +43,27 @@ fn main() {
         Ok(out) if out.status.success() => {
             println!("cargo:rustc-link-arg-bin=audlink={}", res_path.display());
         }
-        Ok(out) => {
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            println!(
-                "cargo:warning=rc.exe ({}) failed with {}: {}{}",
-                rc_exe.display(),
-                out.status,
-                stdout.trim(),
-                stderr.trim()
-            );
-        }
-        Err(err) => {
-            println!(
-                "cargo:warning=failed to invoke rc.exe ({}): {err}",
-                rc_exe.display()
-            );
-        }
+        Ok(out) => skip_resources(&format!(
+            "rc.exe ({}) failed with {}: {}{}",
+            rc_exe.display(),
+            out.status,
+            String::from_utf8_lossy(&out.stdout).trim(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        )),
+        Err(err) => skip_resources(&format!(
+            "failed to invoke rc.exe ({}): {err}",
+            rc_exe.display()
+        )),
     }
+}
+
+/// Release builds must never ship `audlink.exe` without `IDI_ICON1` + `VS_VERSION_INFO`;
+/// debug builds only warn so a missing Windows SDK does not block local iteration.
+fn skip_resources(msg: &str) {
+    if env::var("PROFILE").as_deref() == Ok("release") {
+        panic!("release build requires Windows icon/version resources: {msg}");
+    }
+    println!("cargo:warning={msg}; skipping Windows resource embedding");
 }
 
 fn render_rc_script(icon_path: &Path) -> String {

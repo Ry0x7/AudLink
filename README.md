@@ -5,7 +5,7 @@
   <p>A 100% standalone native replacement for Elgato Wave Link &amp; Voicemeeter — single ~15 MB executable, ~65 MB RAM, zero idle CPU spin, no account or hardware lock-in.</p>
 
   <p>
-    <a href="https://github.com/Ry0x7/AudLink/releases/latest"><img src="https://img.shields.io/badge/release-v0.1.0-0A84FF?style=flat-square" alt="Release v0.1.0" /></a>
+    <a href="https://github.com/Ry0x7/AudLink/releases/latest"><img src="https://img.shields.io/badge/release-v0.1.1-0A84FF?style=flat-square" alt="Release v0.1.1" /></a>
     <img src="https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-1E2430?style=flat-square&logo=windows&logoColor=white" alt="Windows 10/11 x64" />
     <img src="https://img.shields.io/badge/stack-Rust%20%2B%20GPUI%200.3-DEA584?style=flat-square&logo=rust&logoColor=black" alt="Rust + GPUI 0.3" />
     <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-30D158?style=flat-square" alt="MIT License" /></a>
@@ -46,9 +46,13 @@
 
 ## Quick Download & Install (Windows 10/11 x64)
 
-### Option 1: Portable Release (Recommended, No Admin Needed)
+### Option 1: Setup Installer (Recommended, No Admin Needed)
 
-Download `AudLink-0.1.0-win64-portable.zip` (or standalone `audlink.exe`) from [**GitHub Releases**](https://github.com/Ry0x7/AudLink/releases/latest), extract it, and run:
+[**Download AudLink v0.1.1 Installer (.exe)**](https://github.com/Ry0x7/AudLink/releases/download/v0.1.1/AudLink-Setup-0.1.1-x64.exe) and run it. It installs per-user to `%LOCALAPPDATA%\Programs\AudLink` (no UAC prompt), adds Start Menu / optional Desktop shortcuts and an **Apps & Features** entry, and closes a running AudLink cleanly when upgrading.
+
+### Option 2: Portable Release
+
+Download [`AudLink-0.1.1-win64-portable.zip`](https://github.com/Ry0x7/AudLink/releases/download/v0.1.1/AudLink-0.1.1-win64-portable.zip) (or standalone [`audlink.exe`](https://github.com/Ry0x7/AudLink/releases/download/v0.1.1/audlink.exe)) from [**GitHub Releases**](https://github.com/Ry0x7/AudLink/releases/latest), extract it, and run:
 
 ```powershell
 # 1-line per-user install (%LOCALAPPDATA%\Programs\AudLink, Start Menu, optional Desktop + Startup):
@@ -58,12 +62,12 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\install-audlink.ps1 -Deskt
 Or download and install directly in PowerShell:
 
 ```powershell
-$zip = "$env:TEMP\AudLink-portable.zip"; Invoke-WebRequest "https://github.com/Ry0x7/AudLink/releases/latest/download/AudLink-0.1.0-win64-portable.zip" -OutFile $zip; Expand-Archive $zip "$env:TEMP\AudLink" -Force; & "$env:TEMP\AudLink\install-audlink.ps1" -DesktopShortcut -Startup
+$zip = "$env:TEMP\AudLink-portable.zip"; Invoke-WebRequest "https://github.com/Ry0x7/AudLink/releases/download/v0.1.1/AudLink-0.1.1-win64-portable.zip" -OutFile $zip; Expand-Archive $zip "$env:TEMP\AudLink" -Force; & "$env:TEMP\AudLink\install-audlink.ps1" -DesktopShortcut -Startup
 ```
 
 Uninstall anytime via **Settings → Apps → AudLink** or `.\uninstall-audlink.ps1` (preserves `%LOCALAPPDATA%\AudLink` unless `-RemoveUserData` is passed).
 
-### Option 2: Build From Source
+### Option 3: Build From Source
 
 Requires Rust stable + Visual Studio 2022 Build Tools (C++ workload & Windows SDK). Pass `-j 2` to keep workstation CPU usage responsive:
 

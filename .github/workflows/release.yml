@@ -23,15 +23,62 @@ jobs:
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
 
+      - name: Resolve version
+        shell: pwsh
+        run: |
+          $ver = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne "v$ver") {
+            throw "Tag $env:GITHUB_REF_NAME does not match Cargo.toml version $ver"
+          }
+          "AUDLINK_VERSION=$ver" >> $env:GITHUB_ENV
+
       - name: Build release binary
         run: cargo build --release -j 2
+
+      - name: Verify PE icon & metadata
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ver = $env:AUDLINK_VERSION
+          $info = (Get-Item target\release\audlink.exe).VersionInfo
+          if ($info.ProductName -ne 'AudLink') { throw "ProductName is '$($info.ProductName)', expected 'AudLink'" }
+          if (-not "$($info.FileVersion)".StartsWith($ver)) { throw "FileVersion '$($info.FileVersion)' does not start with $ver" }
+          Write-Host "audlink.exe ProductName=$($info.ProductName) FileVersion=$($info.FileVersion)"
+          python installer\verify-pe-icon.py target\release\audlink.exe
+          if ($LASTEXITCODE -ne 0) { throw 'audlink.exe is missing RT_ICON / RT_GROUP_ICON resources' }
+
+      - name: Build Windows Installer (Inno Setup)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ver = $env:AUDLINK_VERSION
+          function Find-Iscc {
+            $c = @("${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe", "$env:ProgramFiles\Inno Setup 6\ISCC.exe") |
+              Where-Object { Test-Path $_ } | Select-Object -First 1
+            if (-not $c) { $c = (Get-Command ISCC.exe -ErrorAction SilentlyContinue).Source }
+            $c
+          }
+          $iscc = Find-Iscc
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw "choco install innosetup failed ($LASTEXITCODE)" }
+            $iscc = Find-Iscc
+          }
+          if (-not $iscc) { throw 'ISCC.exe not found' }
+          & $iscc "/DMyAppVersion=$ver" installer\AudLinkSetup.iss
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup compile failed ($LASTEXITCODE)" }
+
+          $setup = "installer\dist\AudLink-Setup-$ver-x64.exe"
+          python installer\verify-pe-icon.py $setup
+          if ($LASTEXITCODE -ne 0) { throw "$setup is missing RT_ICON / RT_GROUP_ICON resources" }
+          New-Item -ItemType Directory -Force -Path release-artifacts | Out-Null
+          Copy-Item $setup "release-artifacts\AudLink-Setup-$ver-x64.exe" -Force
 
       - name: Package portable archive and checksums
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $tag = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { 'v0.1.0' }
-          $ver = $tag.TrimStart('v')
+          $ver = $env:AUDLINK_VERSION
           $stage = Join-Path $PWD "release-stage\AudLink-$ver-win64-portable"
           $outDir = Join-Path $PWD 'release-artifacts'
           New-Item -ItemType Directory -Force -Path $stage, $outDir | Out-Null
@@ -49,19 +96,23 @@ jobs:
           Compress-Archive -Path "$stage\*" -DestinationPath $zipPath -Force
 
           $hashes = @(
-            (Get-FileHash (Join-Path $outDir 'audlink.exe') -Algorithm SHA256),
-            (Get-FileHash $zipPath -Algorithm SHA256)
+            (Get-FileHash (Join-Path $outDir "AudLink-Setup-$ver-x64.exe") -Algorithm SHA256),
+            (Get-FileHash $zipPath -Algorithm SHA256),
+            (Get-FileHash (Join-Path $outDir 'audlink.exe') -Algorithm SHA256)
           ) | ForEach-Object {
             "$($_.Hash.ToLowerInvariant())  $(Split-Path -Leaf $_.Path)"
           }
           Set-Content -Path (Join-Path $outDir 'SHA256SUMS.txt') -Value $hashes -Encoding ascii
+          Get-Content (Join-Path $outDir 'SHA256SUMS.txt')
 
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
+          fail_on_unmatched_files: true
           files: |
-            release-artifacts/audlink.exe
+            release-artifacts/AudLink-Setup-*-x64.exe
             release-artifacts/AudLink-*-win64-portable.zip
+            release-artifacts/audlink.exe
             release-artifacts/SHA256SUMS.txt
