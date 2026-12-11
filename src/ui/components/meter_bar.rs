@@ -7,7 +7,9 @@ use gpui::{
 };
 
 use crate::domain::models::MeterReading;
-use crate::ui::theme::{alpha, meter_db_to_height_pct, Palette, RADIUS_PILL};
+use crate::ui::design::theme::{alpha, Palette};
+use crate::ui::design::tokens::RADIUS_PILL;
+use crate::ui::model::meter_db_to_height_pct;
 
 /// `-12 dBFS` normalized threshold (mint -> amber).
 const AMBER_STOP: f32 = 0.80;
@@ -17,11 +19,11 @@ const RED_STOP: f32 = 0.95;
 /// Zone color for a normalized meter level: mint (nominal) -> amber (-12 dB) -> red (-3 dB).
 fn zone_color(level: f32, p: &Palette) -> Hsla {
     if level >= RED_STOP {
-        p.red
+        p.danger
     } else if level >= AMBER_STOP {
-        p.amber
+        p.warn
     } else {
-        p.mint
+        p.success
     }
 }
 
@@ -69,7 +71,7 @@ fn paint_bar(
     window.paint_quad(quad(
         rect,
         Corners::all(px(cap_r)),
-        p.inset,
+        p.bg_inset,
         Edges::default(),
         Hsla::transparent_black(),
         BorderStyle::Solid,
@@ -81,9 +83,9 @@ fn paint_bar(
     // Continuous 3-zone smooth gradient: mint (0..0.80) -> amber (0.80..0.95) -> red (0.95..1.0)
     if level > 0.003 {
         let zones: [(f32, f32, Hsla, Hsla); 3] = [
-            (0.0, AMBER_STOP, alpha(p.mint, 0.78), p.mint),
-            (AMBER_STOP, RED_STOP, p.mint, p.amber),
-            (RED_STOP, 1.0, p.amber, p.red),
+            (0.0, AMBER_STOP, alpha(p.success, 0.78), p.success),
+            (AMBER_STOP, RED_STOP, p.success, p.warn),
+            (RED_STOP, 1.0, p.warn, p.danger),
         ];
         let angle = if vertical { 0.0 } else { 90.0 };
 
@@ -174,7 +176,11 @@ pub fn vertical_meter(reading: MeterReading, p: &Palette) -> Div {
             div()
                 .size(px(4.5))
                 .rounded(px(RADIUS_PILL))
-                .bg(if reading.clipping { p.red } else { p.inset }),
+                .bg(if reading.clipping {
+                    p.danger
+                } else {
+                    p.bg_inset
+                }),
         )
         .child(
             div().flex_1().min_h(px(0.0)).w(px(11.0)).child(
@@ -263,7 +269,7 @@ pub fn gr_bar(gr_db: f32, p: &Palette) -> Div {
         .h(px(4.0))
         .overflow_hidden()
         .rounded(px(RADIUS_PILL))
-        .bg(p.inset)
+        .bg(p.bg_inset)
         .child(
             div()
                 .absolute()
@@ -272,7 +278,7 @@ pub fn gr_bar(gr_db: f32, p: &Palette) -> Div {
                 .right_0()
                 .w(relative(gr))
                 .rounded(px(RADIUS_PILL))
-                .bg(p.amber),
+                .bg(p.warn),
         )
 }
 
@@ -284,15 +290,15 @@ mod tests {
     #[test]
     fn zone_colors_and_gradient_lerp_match_meter_thresholds() {
         let p = Palette::for_theme(ThemeId::ObsidianPro);
-        assert_eq!(zone_color(0.0, &p), p.mint);
-        assert_eq!(zone_color(0.79, &p), p.mint);
-        assert_eq!(zone_color(0.80, &p), p.amber);
-        assert_eq!(zone_color(0.94, &p), p.amber);
-        assert_eq!(zone_color(0.95, &p), p.red);
+        assert_eq!(zone_color(0.0, &p), p.success);
+        assert_eq!(zone_color(0.79, &p), p.success);
+        assert_eq!(zone_color(0.80, &p), p.warn);
+        assert_eq!(zone_color(0.94, &p), p.warn);
+        assert_eq!(zone_color(0.95, &p), p.danger);
 
-        assert_eq!(lerp_hsla(p.mint, p.amber, 0.0), p.mint);
-        assert_eq!(lerp_hsla(p.mint, p.amber, 1.0), p.amber);
-        let mid = lerp_hsla(p.mint, p.amber, 0.5);
-        assert!((mid.l - (p.mint.l + p.amber.l) * 0.5).abs() < 1e-5);
+        assert_eq!(lerp_hsla(p.success, p.warn, 0.0), p.success);
+        assert_eq!(lerp_hsla(p.success, p.warn, 1.0), p.warn);
+        let mid = lerp_hsla(p.success, p.warn, 0.5);
+        assert!((mid.l - (p.success.l + p.warn.l) * 0.5).abs() < 1e-5);
     }
 }

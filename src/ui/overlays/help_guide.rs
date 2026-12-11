@@ -5,21 +5,23 @@
 use std::rc::Rc;
 use std::time::Duration;
 
+use gpui::assets::IconName;
 use gpui::{
     div, ease_out_quint, prelude::*, px, Animation, AnimationExt, Context, Div, ElementId,
     FontWeight, IntoElement, MouseButton,
 };
 
-use crate::ui::controls::{button, primary_button, segmented, ViewAction};
-use crate::ui::icons::{
+use crate::ui::components::controls::{button, primary_button, segmented, ViewAction};
+use crate::ui::design::icons::{
     brand_mark, icon, AUDIOPHILE_WAVE, EQ_BANDS, GEAR, GLOBE, HEADPHONES, MICROPHONE, MIXER,
     PAD_GRID, PLUG, PLUS, ROUTING, SHIELD_CHECK, SLIDERS, SPARKLES, SPEAKERS_DUAL, SPECTRUM_BARS,
     TAPE_REEL, WAVE, WAVEFORM,
 };
-use crate::ui::mixer_view::{clamp_scroll_y, MixerView};
-use crate::ui::theme::{
-    alpha, modal_shadows, opaque, specular_top_rim, NavPage, Palette, RADIUS_CARD, RADIUS_CONTROL,
-};
+use crate::ui::design::theme::{modal_shadows, opaque, specular_top_rim, Palette};
+use crate::ui::design::tokens::{RADIUS_CARD, RADIUS_CONTROL};
+use crate::ui::design::typography::{TEXT_CAPTION, TEXT_CONTROL, TEXT_PAGE_TITLE};
+use crate::ui::model::NavPage;
+use crate::ui::state::{clamp_scroll_y, MixerView};
 
 /// Guide tabs, in display order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -34,12 +36,12 @@ pub enum HelpTab {
 
 /// One feature card: glyph, title, plain-English body.
 pub struct HelpCard {
-    pub icon: &'static [u8],
+    pub icon: IconName,
     pub title: &'static str,
     pub body: &'static str,
 }
 
-const fn card(icon: &'static [u8], title: &'static str, body: &'static str) -> HelpCard {
+const fn card(icon: IconName, title: &'static str, body: &'static str) -> HelpCard {
     HelpCard { icon, title, body }
 }
 
@@ -196,14 +198,14 @@ impl MixerView {
                     .gap(px(2.0))
                     .child(
                         div()
-                            .text_size(px(18.0))
+                            .text_size(px(TEXT_PAGE_TITLE))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child("AudLink Guide"),
                     )
                     .child(
                         div()
-                            .text_size(px(12.5))
-                            .text_color(p.ink2)
+                            .text_size(px(TEXT_CONTROL))
+                            .text_color(p.text_secondary)
                             .child("Everything AudLink does, in plain English. Press F1 anytime."),
                     ),
             );
@@ -251,7 +253,7 @@ impl MixerView {
             .justify_between()
             .pt(px(12.0))
             .border_t_1()
-            .border_color(p.hairline)
+            .border_color(p.border_subtle)
             .child(
                 div()
                     .flex()
@@ -318,9 +320,9 @@ impl MixerView {
                                 .w(px(720.0))
                                 .overflow_hidden()
                                 .rounded(px(14.0))
-                                .bg(opaque(p.card))
+                                .bg(opaque(p.bg_surface))
                                 .border_1()
-                                .border_color(p.hairline)
+                                .border_color(p.border_subtle)
                                 .shadow(modal_shadows(dark))
                                 .flex()
                                 .flex_col()
@@ -367,19 +369,19 @@ fn help_card(c: &HelpCard, p: &Palette) -> Div {
         .items_start()
         .gap(px(12.0))
         .rounded(px(RADIUS_CARD))
-        .bg(p.inset)
+        .bg(p.bg_inset)
         .border_1()
-        .border_color(p.subtle)
+        .border_color(p.bg_subtle)
         .child(
             div()
                 .flex_none()
-                .size(px(36.0))
+                .size(px(38.0))
                 .flex()
                 .items_center()
                 .justify_center()
-                .rounded(px(9.0))
-                .bg(alpha(p.blue, 0.16))
-                .child(icon(c.icon, 18.0, p.blue)),
+                .rounded(px(RADIUS_CARD))
+                .bg(p.accent_subtle)
+                .child(icon(c.icon, 20.0, p.accent)),
         )
         .child(
             div()
@@ -390,15 +392,15 @@ fn help_card(c: &HelpCard, p: &Palette) -> Div {
                 .gap(px(3.0))
                 .child(
                     div()
-                        .text_size(px(13.0))
+                        .text_size(px(TEXT_CONTROL))
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(c.title),
                 )
                 .child(
                     div()
-                        .text_size(px(11.5))
+                        .text_size(px(TEXT_CAPTION))
                         .line_height(px(16.0))
-                        .text_color(p.ink2)
+                        .text_color(p.text_secondary)
                         .child(c.body),
                 ),
         )
@@ -411,9 +413,9 @@ fn shortcut_table(p: &Palette) -> Div {
             .flex()
             .flex_col()
             .rounded(px(RADIUS_CARD))
-            .bg(p.inset)
+            .bg(p.bg_inset)
             .border_1()
-            .border_color(p.subtle)
+            .border_color(p.bg_subtle)
             .px(px(14.0))
             .py(px(6.0)),
         |table, (cap, _, _, action)| {
@@ -429,15 +431,20 @@ fn shortcut_table(p: &Palette) -> Div {
                                 .px(px(8.0))
                                 .py(px(3.0))
                                 .rounded(px(RADIUS_CONTROL - 2.0))
-                                .bg(p.elevated)
+                                .bg(p.bg_elevated)
                                 .border_1()
-                                .border_color(p.hairline)
-                                .text_size(px(11.5))
+                                .border_color(p.border_subtle)
+                                .text_size(px(TEXT_CAPTION))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .child(*cap),
                         ),
                     )
-                    .child(div().text_size(px(12.5)).text_color(p.ink2).child(*action)),
+                    .child(
+                        div()
+                            .text_size(px(TEXT_CONTROL))
+                            .text_color(p.text_secondary)
+                            .child(*action),
+                    ),
             )
         },
     )
@@ -446,7 +453,7 @@ fn shortcut_table(p: &Palette) -> Div {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ui::theme::map_keystroke_to_action;
+    use crate::ui::model::map_keystroke_to_action;
 
     #[test]
     fn help_tabs_have_unique_labels_and_content() {

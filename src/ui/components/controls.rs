@@ -4,6 +4,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Duration;
 
+use gpui::assets::IconName;
 use gpui::{
     canvas, div, ease_out_quint, prelude::*, px, relative, Animation, AnimationExt, Bounds,
     Context, Div, ElementId, FontWeight, Hsla, IntoElement, MouseButton, MouseDownEvent,
@@ -11,9 +12,11 @@ use gpui::{
 };
 
 use crate::domain::models::{ChannelId, MixId};
-use crate::ui::icons::{icon, CHECK};
-use crate::ui::mixer_view::MixerView;
-use crate::ui::theme::{alpha, ink_on, Palette, RADIUS_CARD, RADIUS_CONTROL, RADIUS_PILL};
+use crate::ui::design::icons::{icon, CHECK};
+use crate::ui::design::theme::{alpha, ink_on, Palette};
+use crate::ui::design::tokens::{CONTROL_SM_PX, RADIUS_CARD, RADIUS_CONTROL, RADIUS_PILL, SPACE_3};
+use crate::ui::design::typography::{TEXT_CAPTION, TEXT_CONTROL};
+use crate::ui::state::MixerView;
 
 /// Identifies which single-line text input inside `MixerView` currently owns keyboard typing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,9 +89,9 @@ pub fn slider(
     let track = div()
         .absolute()
         .rounded(px(RADIUS_PILL))
-        .bg(p.inset)
+        .bg(p.bg_inset)
         .border_1()
-        .border_color(p.subtle)
+        .border_color(p.bg_subtle)
         .child({
             let f = div().absolute().rounded(px(RADIUS_PILL)).bg(fill);
             if vertical {
@@ -119,7 +122,7 @@ pub fn slider(
         .rounded(px(RADIUS_PILL))
         .bg(p.white)
         .border_1()
-        .border_color(alpha(p.ink3, 0.35))
+        .border_color(alpha(p.text_muted, 0.35))
         .shadow_sm();
     let anchor = div().absolute().flex().items_center().justify_center();
     let anchor = if vertical {
@@ -197,7 +200,7 @@ pub fn switch(
         .items_center()
         .when(on, |d| d.justify_end())
         .rounded(px(RADIUS_PILL))
-        .bg(if on { accent } else { p.hover })
+        .bg(if on { accent } else { p.bg_hover })
         .cursor_pointer()
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(cx.listener(move |view, _, _, cx| on_toggle(view, cx)))
@@ -217,7 +220,7 @@ pub fn segmented(
     p: &Palette,
     cx: &mut Context<MixerView>,
 ) -> Div {
-    segmented_sized(id, items, 12.0, 24.0, 12.0, p, cx)
+    segmented_sized(id, items, SPACE_3, CONTROL_SM_PX, TEXT_CONTROL, p, cx)
 }
 
 /// Compact segmented control for tight studio toolbars and the single-row Master Dock.
@@ -246,9 +249,9 @@ fn segmented_sized(
         .p(px(2.0))
         .gap(px(2.0))
         .rounded(px(RADIUS_CONTROL + 1.0))
-        .bg(p.inset)
+        .bg(p.bg_inset)
         .border_1()
-        .border_color(p.subtle);
+        .border_color(p.bg_subtle);
     for (idx, (label, active, action)) in items.into_iter().enumerate() {
         row = row.child(
             div()
@@ -259,15 +262,25 @@ fn segmented_sized(
                 .items_center()
                 .justify_center()
                 .rounded(px(RADIUS_CONTROL - 1.0))
+                .border_1()
                 .text_size(px(font_size))
                 .font_weight(if active {
                     FontWeight::SEMIBOLD
                 } else {
                     FontWeight::MEDIUM
                 })
-                .text_color(if active { p.ink } else { p.ink2 })
-                .when(active, |d| d.bg(p.elevated).shadow_sm())
-                .when(!active, |d| d.hover(|s| s.text_color(p.ink)))
+                .text_color(if active {
+                    p.text_primary
+                } else {
+                    p.text_secondary
+                })
+                .when(active, |d| {
+                    d.bg(p.bg_elevated).border_color(p.border_default)
+                })
+                .when(!active, |d| {
+                    d.border_color(gpui::transparent_black())
+                        .hover(|s| s.text_color(p.text_primary))
+                })
                 .cursor_pointer()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(move |view, _, _, cx| action(view, cx)))
@@ -280,7 +293,7 @@ fn segmented_sized(
 /// 28×28 borderless icon button with a hover plate; callers attach `on_click`.
 pub fn icon_button(
     id: impl Into<ElementId>,
-    data: &'static [u8],
+    data: IconName,
     tint: Hsla,
     p: &Palette,
 ) -> Stateful<Div> {
@@ -293,7 +306,7 @@ pub fn icon_button(
         .justify_center()
         .rounded(px(RADIUS_CONTROL))
         .cursor_pointer()
-        .hover(|s| s.bg(p.hover))
+        .hover(|s| s.bg(p.bg_hover))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .child(icon(data, 16.0, tint))
 }
@@ -315,28 +328,28 @@ pub fn toggle_pill(
         .items_center()
         .justify_center()
         .rounded(px(RADIUS_PILL))
-        .text_size(px(11.0))
+        .text_size(px(TEXT_CAPTION))
         .font_weight(FontWeight::SEMIBOLD)
         .cursor_pointer()
         .map(|d| {
             if active {
                 d.bg(accent).text_color(ink_on(accent))
             } else {
-                d.bg(p.inset)
-                    .text_color(p.ink2)
+                d.bg(p.bg_inset)
+                    .text_color(p.text_secondary)
                     .border_1()
-                    .border_color(p.hairline)
-                    .hover(|s| s.bg(p.hover))
+                    .border_color(p.border_subtle)
+                    .hover(|s| s.bg(p.bg_hover))
             }
         })
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .child(label.into())
 }
 
-/// Bordered rounded-8 button with an optional leading icon; callers attach handlers.
+/// Bordered 28px control-radius button with an optional leading icon; callers attach handlers.
 pub fn button(
     id: impl Into<ElementId>,
-    leading: Option<&'static [u8]>,
+    leading: Option<IconName>,
     label: impl Into<SharedString>,
     p: &Palette,
 ) -> Stateful<Div> {
@@ -349,16 +362,18 @@ pub fn button(
         .items_center()
         .gap(px(6.0))
         .rounded(px(RADIUS_CONTROL))
-        .bg(p.elevated)
+        .bg(p.bg_elevated)
         .border_1()
-        .border_color(p.hairline)
-        .text_size(px(12.0))
+        .border_color(p.border_default)
+        .text_size(px(TEXT_CONTROL))
         .font_weight(FontWeight::MEDIUM)
-        .text_color(p.ink)
+        .text_color(p.text_primary)
         .cursor_pointer()
-        .hover(|s| s.bg(p.hover))
+        .hover(|s| s.bg(p.bg_hover))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .when_some(leading, |d, data| d.child(icon(data, 16.0, p.ink2)))
+        .when_some(leading, |d, data| {
+            d.child(icon(data, 16.0, p.text_secondary))
+        })
         .child(label.into())
 }
 
@@ -378,12 +393,12 @@ pub fn primary_button(
         .justify_center()
         .gap(px(6.0))
         .rounded(px(RADIUS_CONTROL))
-        .bg(p.blue)
-        .text_color(ink_on(p.blue))
-        .text_size(px(12.5))
+        .bg(p.accent)
+        .text_color(p.accent_fg)
+        .text_size(px(TEXT_CONTROL))
         .font_weight(FontWeight::SEMIBOLD)
         .cursor_pointer()
-        .hover(|s| s.opacity(0.9))
+        .hover(|s| s.bg(p.accent_hover))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .child(label.into())
 }
@@ -391,7 +406,7 @@ pub fn primary_button(
 /// Popover/menu row with optional leading icon and trailing checkmark.
 pub fn menu_item(
     id: impl Into<ElementId>,
-    leading: Option<&'static [u8]>,
+    leading: Option<IconName>,
     label: impl Into<SharedString>,
     checked: bool,
     tint: Hsla,
@@ -406,14 +421,14 @@ pub fn menu_item(
         .items_center()
         .gap(px(8.0))
         .rounded(px(RADIUS_CONTROL - 2.0))
-        .text_size(px(13.0))
+        .text_size(px(TEXT_CONTROL))
         .text_color(tint)
         .cursor_pointer()
-        .hover(|s| s.bg(p.hover))
+        .hover(|s| s.bg(p.bg_hover))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .when_some(leading, |d, data| d.child(icon(data, 15.0, tint)))
         .child(div().flex_1().min_w(px(0.0)).truncate().child(label.into()))
-        .when(checked, |d| d.child(icon(CHECK, 14.0, p.blue)))
+        .when(checked, |d| d.child(icon(CHECK, 14.0, p.accent)))
 }
 
 /// Single-line Apple-Pro text input box driven by `MixerView`'s active `TextFieldId`.
@@ -423,7 +438,7 @@ pub fn text_input(
     field: TextFieldId,
     value: &str,
     placeholder: impl Into<SharedString>,
-    leading: Option<&'static [u8]>,
+    leading: Option<IconName>,
     focused: bool,
     p: &Palette,
     cx: &mut Context<MixerView>,
@@ -443,9 +458,9 @@ pub fn text_input(
         .items_center()
         .gap(px(6.0))
         .rounded(px(RADIUS_CONTROL))
-        .bg(p.inset)
+        .bg(p.bg_inset)
         .border_1()
-        .border_color(if focused { p.blue } else { p.hairline })
+        .border_color(if focused { p.accent } else { p.border_subtle })
         .cursor_text()
         .on_mouse_down(
             MouseButton::Left,
@@ -455,7 +470,11 @@ pub fn text_input(
             }),
         )
         .when_some(leading, |d, data| {
-            d.child(icon(data, 13.0, if focused { p.blue } else { p.ink3 }))
+            d.child(icon(
+                data,
+                13.0,
+                if focused { p.accent } else { p.text_muted },
+            ))
         })
         .child(
             div()
@@ -463,8 +482,8 @@ pub fn text_input(
                 .min_w(px(0.0))
                 .flex()
                 .items_center()
-                .text_size(px(12.0))
-                .text_color(if empty { p.ink3 } else { p.ink })
+                .text_size(px(TEXT_CONTROL))
+                .text_color(if empty { p.text_muted } else { p.text_primary })
                 .truncate()
                 .when(empty && focused, |d| {
                     d.child(
@@ -472,7 +491,7 @@ pub fn text_input(
                             .w(px(1.5))
                             .h(px(14.0))
                             .mr(px(2.0))
-                            .bg(p.blue)
+                            .bg(p.accent)
                             .flex_none(),
                     )
                 })
@@ -483,7 +502,7 @@ pub fn text_input(
                             .w(px(1.5))
                             .h(px(14.0))
                             .ml(px(1.0))
-                            .bg(p.blue)
+                            .bg(p.accent)
                             .flex_none(),
                     )
                 }),
@@ -508,14 +527,14 @@ pub fn gated_skeleton_rows(
                 .items_center()
                 .gap(px(10.0))
                 .rounded(px(RADIUS_CARD - 2.0))
-                .bg(p.inset)
+                .bg(p.bg_inset)
                 .border_1()
-                .border_color(p.subtle)
+                .border_color(p.bg_subtle)
                 .child(
                     div()
                         .size(px(22.0))
                         .rounded(px(6.0))
-                        .bg(p.elevated)
+                        .bg(p.bg_elevated)
                         .flex_none(),
                 )
                 .child(
@@ -529,14 +548,14 @@ pub fn gated_skeleton_rows(
                                 .w(relative(if idx % 2 == 0 { 0.55 } else { 0.42 }))
                                 .h(px(9.0))
                                 .rounded(px(RADIUS_PILL))
-                                .bg(p.elevated),
+                                .bg(p.bg_elevated),
                         )
                         .child(
                             div()
                                 .w(relative(0.28))
                                 .h(px(7.0))
                                 .rounded(px(RADIUS_PILL))
-                                .bg(alpha(p.elevated, 0.7)),
+                                .bg(alpha(p.bg_elevated, 0.7)),
                         ),
                 ),
         );
@@ -554,13 +573,13 @@ pub fn caption(text: impl Into<SharedString>, p: &Palette) -> Div {
         .px(px(8.0))
         .pt(px(6.0))
         .pb(px(2.0))
-        .text_size(px(11.0))
+        .text_size(px(TEXT_CAPTION))
         .font_weight(FontWeight::MEDIUM)
-        .text_color(p.ink3)
+        .text_color(p.text_muted)
         .child(text.into())
 }
 
 /// 1px hairline divider.
 pub fn divider(p: &Palette) -> Div {
-    div().my(px(4.0)).h(px(1.0)).w_full().bg(p.hairline)
+    div().my(px(4.0)).h(px(1.0)).w_full().bg(p.border_subtle)
 }

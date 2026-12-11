@@ -14,21 +14,21 @@ use crate::audio::app_discovery::process_stem;
 use crate::domain::models::{
     AudioAppInfo, AudioDirection, AudioSource, BananaBus, ChannelId, MixId,
 };
-use crate::ui::app_logo::{app_icon_badge, channel_avatar};
-use crate::ui::channel_strip::kind_visual;
-use crate::ui::controls::{
+use crate::ui::components::app_avatar::{app_icon_badge, channel_avatar};
+use crate::ui::components::controls::{
     caption, divider, gated_skeleton_rows, icon_button, menu_item, segmented, text_input,
     TextFieldId, ViewAction,
 };
-use crate::ui::icons::{
+use crate::ui::design::icons::{
     icon, CHECK, EYE, EYE_OFF, MICROPHONE, PENCIL, PLUS, REFRESH, SEARCH, SLIDERS, SPARKLES,
     SPEAKER, STOP_SQUARE, TRASH, VOLUME, WAVE,
 };
-use crate::ui::mixer_view::{clamp_scroll_y, MixerView};
-use crate::ui::theme::{
-    channel_kind_label, modal_shadows, opaque, specular_top_rim, Palette, ADDABLE_KINDS,
-    RADIUS_CARD, RADIUS_CONTROL, RADIUS_PILL,
-};
+use crate::ui::design::theme::{modal_shadows, opaque, specular_top_rim, Palette};
+use crate::ui::design::tokens::{RADIUS_CARD, RADIUS_CONTROL, RADIUS_PILL};
+use crate::ui::design::typography::{TEXT_CAPTION, TEXT_CONTROL};
+use crate::ui::model::{channel_kind_label, ADDABLE_KINDS};
+use crate::ui::pages::channel_card::kind_visual;
+use crate::ui::state::{clamp_scroll_y, MixerView};
 
 /// Active tab inside the `ChannelSource` picker popover.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -168,9 +168,9 @@ impl MixerView {
                         .max_h(px(420.0))
                         .overflow_hidden()
                         .rounded(px(RADIUS_CARD))
-                        .bg(opaque(p.card))
+                        .bg(opaque(p.bg_surface))
                         .border_1()
-                        .border_color(p.hairline)
+                        .border_color(p.border_subtle)
                         .shadow(modal_shadows(dark))
                         .flex()
                         .flex_col()
@@ -219,8 +219,8 @@ impl MixerView {
                 div()
                     .px(px(8.0))
                     .py(px(6.0))
-                    .text_size(px(12.0))
-                    .text_color(p.ink3)
+                    .text_size(px(TEXT_CONTROL))
+                    .text_color(p.text_muted)
                     .child("No saved profiles yet"),
             );
         } else {
@@ -234,7 +234,7 @@ impl MixerView {
                         None,
                         name,
                         active,
-                        p.ink,
+                        p.text_primary,
                         p,
                     )
                     .on_click(cx.listener(move |view, _, _, cx| {
@@ -252,7 +252,7 @@ impl MixerView {
                 Some(PLUS),
                 "Save Current Mix",
                 false,
-                p.ink,
+                p.text_primary,
                 p,
             )
             .on_click(cx.listener(move |view, _, _, cx| {
@@ -267,7 +267,7 @@ impl MixerView {
                     Some(PLUS),
                     "Save as New Profile",
                     false,
-                    p.ink,
+                    p.text_primary,
                     p,
                 )
                 .on_click(cx.listener(|view, _, _, cx| {
@@ -291,7 +291,7 @@ impl MixerView {
                         "Start Audio Engine"
                     },
                     false,
-                    if running { p.ink } else { p.mint },
+                    if running { p.text_primary } else { p.success },
                     p,
                 )
                 .on_click(cx.listener(|view, _, _, cx| {
@@ -305,7 +305,7 @@ impl MixerView {
                     Some(SPARKLES),
                     "Run Setup Wizard",
                     false,
-                    p.ink,
+                    p.text_primary,
                     p,
                 )
                 .on_click(cx.listener(|view, _, _, cx| {
@@ -320,7 +320,7 @@ impl MixerView {
                     Some(SLIDERS),
                     "Reset to Studio Defaults",
                     false,
-                    p.red,
+                    p.danger,
                     p,
                 )
                 .on_click(cx.listener(|view, _, _, cx| {
@@ -333,8 +333,8 @@ impl MixerView {
                     .px(px(8.0))
                     .pt(px(6.0))
                     .pb(px(2.0))
-                    .text_size(px(11.0))
-                    .text_color(p.ink3)
+                    .text_size(px(TEXT_CAPTION))
+                    .text_color(p.text_muted)
                     .child(format!(
                         "{} · {} kHz · API {}",
                         self.engine_status.backend_name,
@@ -378,7 +378,7 @@ impl MixerView {
                     .child(caption("Add Channel", p))
                     .when(tab == AddChannelTab::RunningApp, |d| {
                         d.child(
-                            icon_button("pop-add-app-ref", REFRESH, p.ink2, p)
+                            icon_button("pop-add-app-ref", REFRESH, p.text_secondary, p)
                                 .size(px(24.0))
                                 .on_click(cx.listener(|view, _, _, cx| {
                                     view.refresh_audio_apps(cx);
@@ -426,8 +426,8 @@ impl MixerView {
                             div()
                                 .py(px(16.0))
                                 .text_center()
-                                .text_size(px(12.0))
-                                .text_color(p.ink3)
+                                .text_size(px(TEXT_CONTROL))
+                                .text_color(p.text_muted)
                                 .child("No matching running apps found."),
                         );
                     } else {
@@ -465,7 +465,7 @@ impl MixerView {
                             Some(MICROPHONE),
                             "Default Microphone",
                             false,
-                            p.ink,
+                            p.text_primary,
                             p,
                         )
                         .on_click(cx.listener(|view, _, _, cx| {
@@ -484,7 +484,7 @@ impl MixerView {
                             Some(SPEAKER),
                             "System Audio (Loopback)",
                             false,
-                            p.ink,
+                            p.text_primary,
                             p,
                         )
                         .on_click(cx.listener(|view, _, _, cx| {
@@ -508,7 +508,7 @@ impl MixerView {
                                 Some(MICROPHONE),
                                 name.clone(),
                                 false,
-                                p.ink,
+                                p.text_primary,
                                 p,
                             )
                             .on_click(cx.listener(
@@ -540,7 +540,7 @@ impl MixerView {
                                 Some(SPEAKER),
                                 name.clone(),
                                 false,
-                                p.ink,
+                                p.text_primary,
                                 p,
                             )
                             .on_click(cx.listener(
@@ -574,10 +574,10 @@ impl MixerView {
                             .items_center()
                             .gap(px(8.0))
                             .rounded(px(6.0))
-                            .text_size(px(12.5))
-                            .text_color(p.ink)
+                            .text_size(px(TEXT_CONTROL))
+                            .text_color(p.text_primary)
                             .cursor_pointer()
-                            .hover(|s| s.bg(p.hover))
+                            .hover(|s| s.bg(p.bg_hover))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .child(icon(svg_data, 15.0, tint))
                             .child(channel_kind_label(kind))
@@ -619,7 +619,7 @@ impl MixerView {
                     .gap(px(8.0))
                     .rounded(px(6.0))
                     .cursor_pointer()
-                    .hover(|s| s.bg(p.hover))
+                    .hover(|s| s.bg(p.bg_hover))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(channel_avatar(ch, 20.0, p))
                     .child(
@@ -627,15 +627,15 @@ impl MixerView {
                             .flex_1()
                             .min_w(px(0.0))
                             .truncate()
-                            .text_size(px(12.5))
-                            .text_color(p.ink)
+                            .text_size(px(TEXT_CONTROL))
+                            .text_color(p.text_primary)
                             .child(ch.name.clone()),
                     )
                     .child(
                         div()
-                            .text_size(px(12.0))
+                            .text_size(px(TEXT_CONTROL))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(p.blue)
+                            .text_color(p.accent)
                             .child("Show"),
                     )
                     .on_click(cx.listener(move |view, _, _, cx| {
@@ -654,7 +654,7 @@ impl MixerView {
                     Some(EYE),
                     "Show All Hidden",
                     false,
-                    p.blue,
+                    p.accent,
                     p,
                 )
                 .on_click(cx.listener(|view, _, _, cx| {
@@ -687,7 +687,7 @@ impl MixerView {
                     Some(PENCIL),
                     "Rename Channel",
                     false,
-                    p.ink,
+                    p.text_primary,
                     p,
                 )
                 .on_click(cx.listener(move |view, _, _, cx| {
@@ -701,7 +701,7 @@ impl MixerView {
                     Some(SPARKLES),
                     "Effects & Plugins",
                     false,
-                    p.ink,
+                    p.text_primary,
                     p,
                 )
                 .on_click(cx.listener(move |view, _, _, cx| {
@@ -715,7 +715,7 @@ impl MixerView {
                     Some(SLIDERS),
                     "Quick FX Sheet",
                     false,
-                    p.ink,
+                    p.text_primary,
                     p,
                 )
                 .on_click(cx.listener(move |view, _, _, cx| view.open_fx(id, cx))),
@@ -726,7 +726,7 @@ impl MixerView {
                     Some(EYE_OFF),
                     "Hide Channel",
                     false,
-                    p.ink,
+                    p.text_primary,
                     p,
                 )
                 .on_click(cx.listener(move |view, _, _, cx| {
@@ -740,7 +740,7 @@ impl MixerView {
                     Some(VOLUME),
                     "Reset Volumes",
                     false,
-                    p.ink,
+                    p.text_primary,
                     p,
                 )
                 .on_click(cx.listener(move |view, _, _, cx| {
@@ -750,12 +750,18 @@ impl MixerView {
             )
             .child(divider(p))
             .child(
-                menu_item("pop-ch-del", Some(TRASH), "Remove Channel", false, p.red, p).on_click(
-                    cx.listener(move |view, _, _, cx| {
-                        view.close_popover(cx);
-                        view.delete_channel(id, cx);
-                    }),
-                ),
+                menu_item(
+                    "pop-ch-del",
+                    Some(TRASH),
+                    "Remove Channel",
+                    false,
+                    p.danger,
+                    p,
+                )
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    view.close_popover(cx);
+                    view.delete_channel(id, cx);
+                })),
             );
         Some((220.0, 240.0, col))
     }
@@ -794,7 +800,7 @@ impl MixerView {
                     .child(caption(format!("Source · {}", ch.name), p))
                     .when(tab == SourcePickerTab::RunningApps, |d| {
                         d.child(
-                            icon_button("pop-src-refresh", REFRESH, p.ink2, p)
+                            icon_button("pop-src-refresh", REFRESH, p.text_secondary, p)
                                 .size(px(24.0))
                                 .on_click(cx.listener(|view, _, _, cx| {
                                     view.refresh_audio_apps(cx);
@@ -842,8 +848,8 @@ impl MixerView {
                             div()
                                 .py(px(16.0))
                                 .text_center()
-                                .text_size(px(12.0))
-                                .text_color(p.ink3)
+                                .text_size(px(TEXT_CONTROL))
+                                .text_color(p.text_muted)
                                 .child("No matching running apps."),
                         );
                     } else {
@@ -894,7 +900,7 @@ impl MixerView {
                             None,
                             "No Source (Silent)",
                             matches!(current, AudioSource::None),
-                            p.ink2,
+                            p.text_secondary,
                             p,
                         )
                         .on_click(cx.listener(move |view, _, _, cx| {
@@ -908,7 +914,7 @@ impl MixerView {
                             Some(MICROPHONE),
                             "Default Microphone",
                             matches!(current, AudioSource::DefaultInput),
-                            p.ink,
+                            p.text_primary,
                             p,
                         )
                         .on_click(cx.listener(move |view, _, _, cx| {
@@ -922,7 +928,7 @@ impl MixerView {
                             Some(SPEAKER),
                             "System Audio (All Apps)",
                             matches!(current, AudioSource::DefaultSystemLoopback),
-                            p.ink,
+                            p.text_primary,
                             p,
                         )
                         .on_click(cx.listener(move |view, _, _, cx| {
@@ -945,7 +951,7 @@ impl MixerView {
                                 Some(MICROPHONE),
                                 dev.name.clone(),
                                 active,
-                                p.ink,
+                                p.text_primary,
                                 p,
                             )
                             .on_click(cx.listener(
@@ -980,7 +986,7 @@ impl MixerView {
                                 Some(SPEAKER),
                                 dev.name.clone(),
                                 active,
-                                p.ink,
+                                p.text_primary,
                                 p,
                             )
                             .on_click(cx.listener(
@@ -1036,7 +1042,7 @@ impl MixerView {
                     None,
                     "System default",
                     current.is_none(),
-                    p.ink,
+                    p.text_primary,
                     p,
                 )
                 .on_click(cx.listener(move |view, _, _, cx| {
@@ -1054,7 +1060,7 @@ impl MixerView {
                     None,
                     dev.name.clone(),
                     active,
-                    p.ink,
+                    p.text_primary,
                     p,
                 )
                 .on_click(cx.listener(move |view, _, _, cx| {
@@ -1082,7 +1088,7 @@ impl MixerView {
                     None,
                     "Disabled (Single Output)",
                     current.is_none(),
-                    p.ink2,
+                    p.text_secondary,
                     p,
                 )
                 .on_click(cx.listener(|view, _, _, cx| {
@@ -1100,7 +1106,7 @@ impl MixerView {
                     Some(SPEAKER),
                     dev.name.clone(),
                     active,
-                    p.ink,
+                    p.text_primary,
                     p,
                 )
                 .on_click(cx.listener(move |view, _, _, cx| {
@@ -1126,14 +1132,18 @@ impl MixerView {
             (BananaBus::A3, SLIDERS, "A3 · Aux Out"),
             (BananaBus::B2, MICROPHONE, "B2 · Voice / Rec"),
         ] {
-            let accent = if bus.is_hardware() { p.blue } else { p.mint };
+            let accent = if bus.is_hardware() {
+                p.accent
+            } else {
+                p.success
+            };
             col = col.child(
                 div()
                     .p(px(8.0))
                     .rounded(px(RADIUS_CONTROL))
-                    .bg(p.elevated)
+                    .bg(p.bg_elevated)
                     .border_1()
-                    .border_color(p.subtle)
+                    .border_color(p.bg_subtle)
                     .flex()
                     .flex_col()
                     .gap(px(6.0))
@@ -1146,9 +1156,9 @@ impl MixerView {
                             .child(
                                 div()
                                     .flex_none()
-                                    .text_size(px(11.5))
+                                    .text_size(px(TEXT_CAPTION))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(p.ink)
+                                    .text_color(p.text_primary)
                                     .child(label),
                             )
                             .child(self.dock_device_pill(bus, 120.0, p, cx)),
@@ -1179,7 +1189,7 @@ impl MixerView {
                     None,
                     "System default",
                     current.is_none(),
-                    p.ink,
+                    p.text_primary,
                     p,
                 )
                 .on_click(cx.listener(move |view, _, _, cx| {
@@ -1197,7 +1207,7 @@ impl MixerView {
                     None,
                     dev.name.clone(),
                     active,
-                    p.ink,
+                    p.text_primary,
                     p,
                 )
                 .on_click(cx.listener(move |view, _, _, cx| {
@@ -1230,9 +1240,9 @@ impl MixerView {
         for toast in &self.toasts {
             let id = toast.id;
             let dot = match toast.kind {
-                ToastKind::Info => p.blue,
-                ToastKind::Success => p.mint,
-                ToastKind::Error => p.red,
+                ToastKind::Info => p.accent,
+                ToastKind::Success => p.success,
+                ToastKind::Error => p.danger,
             };
             stack = stack.child(
                 div()
@@ -1240,9 +1250,9 @@ impl MixerView {
                     .px(px(12.0))
                     .py(px(10.0))
                     .rounded(px(RADIUS_CARD))
-                    .bg(opaque(p.elevated))
+                    .bg(opaque(p.bg_elevated))
                     .border_1()
-                    .border_color(p.hairline)
+                    .border_color(p.border_subtle)
                     .shadow_lg()
                     .flex()
                     .items_center()
@@ -1264,9 +1274,9 @@ impl MixerView {
                         div()
                             .flex_1()
                             .min_w(px(0.0))
-                            .text_size(px(12.5))
+                            .text_size(px(TEXT_CONTROL))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(p.ink)
+                            .text_color(p.text_primary)
                             .child(toast.text.clone()),
                     ),
             );
@@ -1297,7 +1307,7 @@ fn app_picker_row(
         .gap(px(9.0))
         .rounded(px(RADIUS_CONTROL - 1.0))
         .cursor_pointer()
-        .hover(|s| s.bg(p.hover))
+        .hover(|s| s.bg(p.bg_hover))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .child(app_icon_badge(&app.process_name, Some(app.pid), 38.0, p))
         .child(
@@ -1314,9 +1324,9 @@ fn app_picker_row(
                         .child(
                             div()
                                 .truncate()
-                                .text_size(px(12.5))
+                                .text_size(px(TEXT_CONTROL))
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(p.ink)
+                                .text_color(p.text_primary)
                                 .child(app.display_name.clone()),
                         )
                         .when(app.has_active_audio_session, |d| {
@@ -1325,7 +1335,7 @@ fn app_picker_row(
                                     .size(px(6.0))
                                     .flex_none()
                                     .rounded(px(RADIUS_PILL))
-                                    .bg(p.mint),
+                                    .bg(p.success),
                             )
                         }),
                 )
@@ -1333,11 +1343,11 @@ fn app_picker_row(
                     div()
                         .truncate()
                         .text_size(px(10.5))
-                        .text_color(p.ink3)
+                        .text_color(p.text_muted)
                         .child(meta),
                 ),
         )
-        .when(checked, |d| d.child(icon(CHECK, 14.0, p.blue)))
+        .when(checked, |d| d.child(icon(CHECK, 14.0, p.accent)))
 }
 
 #[cfg(test)]

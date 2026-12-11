@@ -15,19 +15,21 @@ use crate::system::state_store::{default_state_path, flush_mixer_state};
 use crate::system::updater::{
     check_for_update, current_install_mode, download_and_apply_update, UpdateCheckOutcome,
 };
-use crate::ui::controls::{
+use crate::ui::components::controls::{
     button, icon_button, primary_button, segmented, switch, text_input, toggle_pill, TextFieldId,
     ViewAction,
 };
-use crate::ui::icons::{
+use crate::ui::design::icons::{
     icon, CHECK, CHEVRON_DOWN, FOLDER, GEAR, LINK, PLUS, REFRESH, SPARKLES, SPEAKERS_DUAL, TRASH,
 };
-use crate::ui::mixer_view::{MixerView, UpdateStatus};
-use crate::ui::overlays::{PopoverKind, ToastKind};
-use crate::ui::theme::{
-    alpha, device_display_name, ink_on, tabular_nums, Palette, UiMode, RADIUS_CARD, RADIUS_CONTROL,
-    RADIUS_PILL,
+use crate::ui::design::theme::{alpha, ink_on, Palette};
+use crate::ui::design::tokens::{RADIUS_CARD, RADIUS_CONTROL, RADIUS_PILL};
+use crate::ui::design::typography::{
+    tabular_nums, MONO_FONT_FAMILY, TEXT_CAPTION, TEXT_CONTROL, TEXT_PAGE_TITLE, TEXT_SECTION,
 };
+use crate::ui::model::{device_display_name, UiMode};
+use crate::ui::overlays::popovers::{PopoverKind, ToastKind};
+use crate::ui::state::{MixerView, UpdateStatus};
 
 const SAMPLE_RATE_CHOICES: [(u32, &str); 3] =
     [(44_100, "44.1 kHz"), (48_000, "48 kHz"), (96_000, "96 kHz")];
@@ -37,17 +39,17 @@ fn settings_group(title: &'static str, p: &Palette) -> Div {
     div()
         .p(px(16.0))
         .rounded(px(RADIUS_CARD))
-        .bg(p.card)
+        .bg(p.bg_surface)
         .border_1()
-        .border_color(p.hairline)
+        .border_color(p.border_default)
         .flex()
         .flex_col()
         .gap(px(12.0))
         .child(
             div()
-                .text_size(px(13.5))
+                .text_size(px(TEXT_SECTION))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(p.ink)
+                .text_color(p.text_primary)
                 .child(title),
         )
 }
@@ -73,15 +75,15 @@ fn setting_row(
                 .gap(px(2.0))
                 .child(
                     div()
-                        .text_size(px(12.5))
+                        .text_size(px(TEXT_CONTROL))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(p.ink)
+                        .text_color(p.text_primary)
                         .child(title.into()),
                 )
                 .child(
                     div()
-                        .text_size(px(11.5))
-                        .text_color(p.ink3)
+                        .text_size(px(TEXT_CAPTION))
+                        .text_color(p.text_muted)
                         .child(subtitle.into()),
                 ),
         )
@@ -100,14 +102,14 @@ impl MixerView {
             .gap(px(10.0))
             .child(
                 div()
-                    .size(px(36.0))
+                    .size(px(38.0))
                     .flex_none()
                     .flex()
                     .items_center()
                     .justify_center()
-                    .rounded(px(9.0))
-                    .bg(alpha(p.blue, 0.14))
-                    .child(icon(GEAR, 18.0, p.blue)),
+                    .rounded(px(RADIUS_CARD))
+                    .bg(p.accent_subtle)
+                    .child(icon(GEAR, 20.0, p.accent)),
             )
             .child(
                 div()
@@ -116,14 +118,14 @@ impl MixerView {
                     .gap(px(2.0))
                     .child(
                         div()
-                            .text_size(px(17.0))
+                            .text_size(px(TEXT_PAGE_TITLE))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child("Settings"),
                     )
                     .child(
                         div()
-                            .text_size(px(12.0))
-                            .text_color(p.ink2)
+                            .text_size(px(TEXT_CONTROL))
+                            .text_color(p.text_secondary)
                             .child("Saved automatically to AudLink settings.json"),
                     ),
             );
@@ -136,7 +138,7 @@ impl MixerView {
                 switch(
                     "set-launch-startup",
                     s.launch_at_startup,
-                    p.blue,
+                    p.accent,
                     &p,
                     cx,
                     |view, cx| view.set_launch_at_startup(!view.settings.launch_at_startup, cx),
@@ -149,21 +151,21 @@ impl MixerView {
                 switch(
                     "set-start-min",
                     s.start_minimized,
-                    p.blue,
+                    p.accent,
                     &p,
                     cx,
                     |view, cx| view.set_start_minimized(!view.settings.start_minimized, cx),
                 ),
                 &p,
             ))
-            .child(div().h(px(1.0)).w_full().bg(p.subtle))
+            .child(div().h(px(1.0)).w_full().bg(p.bg_subtle))
             .child(setting_row(
                 "Minimize to system tray",
                 "Hide AudLink to the tray when clicking the minimize button",
                 switch(
                     "set-min-tray",
                     s.minimize_to_tray,
-                    p.blue,
+                    p.accent,
                     &p,
                     cx,
                     |view, cx| {
@@ -180,7 +182,7 @@ impl MixerView {
                 switch(
                     "set-close-tray",
                     s.close_to_tray,
-                    p.blue,
+                    p.accent,
                     &p,
                     cx,
                     |view, cx| {
@@ -200,11 +202,12 @@ impl MixerView {
                     ElementId::Name(format!("set-sr-{rate}").into()),
                     label,
                     self.draft_sample_rate == rate,
-                    p.blue,
+                    p.accent,
                     &p,
                 )
                 .h(px(26.0))
                 .px(px(10.0))
+                .font_family(MONO_FONT_FAMILY)
                 .font_features(tabular_nums())
                 .on_click(cx.listener(move |view, _, _, cx| {
                     view.draft_sample_rate = rate;
@@ -221,11 +224,12 @@ impl MixerView {
                     ElementId::Name(format!("set-buf-{frames}").into()),
                     format!("{frames} ({ms:.1} ms)"),
                     self.draft_buffer_frames == frames,
-                    p.blue,
+                    p.accent,
                     &p,
                 )
                 .h(px(26.0))
                 .px(px(10.0))
+                .font_family(MONO_FONT_FAMILY)
                 .font_features(tabular_nums())
                 .on_click(cx.listener(move |view, _, _, cx| {
                     view.draft_buffer_frames = frames;
@@ -257,7 +261,7 @@ impl MixerView {
                 switch(
                     "set-exclusive",
                     self.draft_exclusive_mode,
-                    p.amber,
+                    p.warn,
                     &p,
                     cx,
                     |view, cx| {
@@ -275,9 +279,10 @@ impl MixerView {
                     .justify_between()
                     .child(
                         div()
-                            .text_size(px(11.5))
+                            .text_size(px(TEXT_CAPTION))
+                            .font_family(MONO_FONT_FAMILY)
                             .font_features(tabular_nums())
-                            .text_color(p.ink3)
+                            .text_color(p.text_muted)
                             .child(format!(
                                 "Backend: {} · Control API {}",
                                 self.engine_status.backend_name, self.config.bind_addr
@@ -309,22 +314,22 @@ impl MixerView {
                 .items_center()
                 .gap(px(6.0))
                 .rounded(px(RADIUS_CONTROL))
-                .bg(p.elevated)
+                .bg(p.bg_elevated)
                 .border_1()
-                .border_color(p.hairline)
+                .border_color(p.border_subtle)
                 .cursor_pointer()
-                .hover(|st| st.bg(p.hover))
-                .child(icon(SPEAKERS_DUAL, 14.0, p.blue))
+                .hover(|st| st.bg(p.bg_hover))
+                .child(icon(SPEAKERS_DUAL, 14.0, p.accent))
                 .child(
                     div()
                         .flex_1()
                         .min_w(px(0.0))
                         .truncate()
-                        .text_size(px(12.0))
-                        .text_color(p.ink)
+                        .text_size(px(TEXT_CONTROL))
+                        .text_color(p.text_primary)
                         .child(secondary_name),
                 )
-                .child(icon(CHEVRON_DOWN, 11.0, p.ink3)),
+                .child(icon(CHEVRON_DOWN, 11.0, p.text_muted)),
             PopoverKind::SecondarySpeakers,
             cx,
         );
@@ -336,14 +341,14 @@ impl MixerView {
                 switch(
                     "set-audiophile",
                     s.audiophile_mode,
-                    p.mint,
+                    p.success,
                     &p,
                     cx,
                     |view, cx| view.set_audiophile_mode(!view.settings.audiophile_mode, cx),
                 ),
                 &p,
             ))
-            .child(div().h(px(1.0)).w_full().bg(p.subtle))
+            .child(div().h(px(1.0)).w_full().bg(p.bg_subtle))
             .child(setting_row(
                 "Secondary Speakers (Headset / IEM + Speakers)",
                 "Enable instant 1-click IEM | Speakers | Both switching in the Master Dock",
@@ -360,28 +365,32 @@ impl MixerView {
                     .px(px(10.0))
                     .py(px(6.0))
                     .rounded(px(RADIUS_CONTROL - 1.0))
-                    .bg(p.inset)
+                    .bg(p.bg_inset)
                     .flex()
                     .items_center()
                     .gap(px(8.0))
                     .child(div().size(px(6.0)).rounded(px(RADIUS_PILL)).bg(if exists {
-                        p.mint
+                        p.success
                     } else {
-                        p.ink3
+                        p.text_muted
                     }))
                     .child(
                         div()
                             .flex_1()
                             .min_w(px(0.0))
                             .truncate()
-                            .text_size(px(11.5))
-                            .text_color(if exists { p.ink2 } else { p.ink3 })
+                            .text_size(px(TEXT_CAPTION))
+                            .text_color(if exists {
+                                p.text_secondary
+                            } else {
+                                p.text_muted
+                            })
                             .child(dir.display().to_string()),
                     )
                     .child(
                         div()
                             .text_size(px(10.5))
-                            .text_color(p.ink3)
+                            .text_color(p.text_muted)
                             .child(if exists { "Default" } else { "Not found" }),
                     ),
             );
@@ -396,35 +405,35 @@ impl MixerView {
                     .px(px(10.0))
                     .py(px(6.0))
                     .rounded(px(RADIUS_CONTROL - 1.0))
-                    .bg(p.inset)
+                    .bg(p.bg_inset)
                     .border_1()
-                    .border_color(p.subtle)
+                    .border_color(p.bg_subtle)
                     .flex()
                     .items_center()
                     .gap(px(8.0))
                     .child(div().size(px(6.0)).rounded(px(RADIUS_PILL)).bg(if exists {
-                        p.blue
+                        p.accent
                     } else {
-                        p.amber
+                        p.warn
                     }))
                     .child(
                         div()
                             .flex_1()
                             .min_w(px(0.0))
                             .truncate()
-                            .text_size(px(12.0))
-                            .text_color(p.ink)
+                            .text_size(px(TEXT_CONTROL))
+                            .text_color(p.text_primary)
                             .child(path.clone()),
                     )
                     .child(
                         icon_button(
                             ElementId::Name(format!("set-vst-rm-{idx}").into()),
                             TRASH,
-                            p.ink3,
+                            p.text_muted,
                             &p,
                         )
                         .size(px(24.0))
-                        .hover(|s| s.bg(alpha(p.red, 0.14)))
+                        .hover(|s| s.bg(alpha(p.danger, 0.14)))
                         .on_click(cx.listener(move |view, _, _, cx| {
                             view.remove_vst_scan_path(&path_rm, cx);
                         })),
@@ -469,18 +478,18 @@ impl MixerView {
             .when(!s.vst_scan_paths.is_empty(), |d| {
                 d.child(
                     div()
-                        .text_size(px(11.0))
+                        .text_size(px(TEXT_CAPTION))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(p.ink3)
+                        .text_color(p.text_muted)
                         .child("Custom Folders"),
                 )
                 .child(custom_dirs_col)
             })
             .child(
                 div()
-                    .text_size(px(11.0))
+                    .text_size(px(TEXT_CAPTION))
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(p.ink3)
+                    .text_color(p.text_muted)
                     .child("Standard System Folders"),
             )
             .child(default_dirs_col);
@@ -558,15 +567,15 @@ impl MixerView {
                 .px(px(10.0))
                 .rounded(px(RADIUS_CONTROL))
                 .bg(if recording {
-                    alpha(p.blue, 0.08)
+                    alpha(p.accent, 0.08)
                 } else {
-                    p.inset
+                    p.bg_inset
                 })
                 .border_1()
                 .border_color(if recording {
-                    alpha(p.blue, 0.45)
+                    alpha(p.accent, 0.45)
                 } else {
-                    p.subtle
+                    p.bg_subtle
                 })
                 .child(
                     div()
@@ -578,16 +587,16 @@ impl MixerView {
                         .child(
                             div()
                                 .truncate()
-                                .text_size(px(12.5))
+                                .text_size(px(TEXT_CONTROL))
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(p.ink)
+                                .text_color(p.text_primary)
                                 .child(title),
                         )
                         .child(
                             div()
                                 .truncate()
-                                .text_size(px(11.0))
-                                .text_color(p.ink3)
+                                .text_size(px(TEXT_CAPTION))
+                                .text_color(p.text_muted)
                                 .child(subtitle),
                         ),
                 )
@@ -607,7 +616,8 @@ impl MixerView {
                                 .items_center()
                                 .justify_center()
                                 .rounded(px(RADIUS_CONTROL))
-                                .text_size(px(11.5))
+                                .text_size(px(TEXT_CAPTION))
+                                .font_family(MONO_FONT_FAMILY)
                                 .font_features(tabular_nums())
                                 .font_weight(if recording || bound {
                                     FontWeight::SEMIBOLD
@@ -617,22 +627,24 @@ impl MixerView {
                                 .cursor_pointer()
                                 .map(|d| {
                                     if recording {
-                                        d.bg(alpha(p.blue, 0.18))
+                                        d.bg(alpha(p.accent, 0.18))
                                             .border_1()
-                                            .border_color(p.blue)
-                                            .text_color(p.blue)
+                                            .border_color(p.accent)
+                                            .text_color(p.accent)
                                     } else if bound {
-                                        d.bg(p.elevated)
+                                        d.bg(p.bg_elevated)
                                             .border_1()
-                                            .border_color(p.hairline)
-                                            .text_color(p.ink)
-                                            .hover(|st| st.bg(p.hover))
+                                            .border_color(p.border_subtle)
+                                            .text_color(p.text_primary)
+                                            .hover(|st| st.bg(p.bg_hover))
                                     } else {
-                                        d.bg(p.card)
+                                        d.bg(p.bg_surface)
                                             .border_1()
-                                            .border_color(p.subtle)
-                                            .text_color(p.ink3)
-                                            .hover(|st| st.bg(p.hover).text_color(p.ink2))
+                                            .border_color(p.bg_subtle)
+                                            .text_color(p.text_muted)
+                                            .hover(|st| {
+                                                st.bg(p.bg_hover).text_color(p.text_secondary)
+                                            })
                                     }
                                 })
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -651,7 +663,7 @@ impl MixerView {
                                 )
                                 .h(px(28.0))
                                 .px(px(8.0))
-                                .text_color(p.ink2)
+                                .text_color(p.text_secondary)
                                 .on_click(cx.listener(
                                     move |view, _, _, cx| {
                                         view.clear_hotkey(action, cx);
@@ -676,9 +688,9 @@ impl MixerView {
             div()
                 .pt(px(6.0))
                 .pb(px(2.0))
-                .text_size(px(11.0))
+                .text_size(px(TEXT_CAPTION))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(p.ink3)
+                .text_color(p.text_muted)
                 .child("Soundboard Pads (1–6)"),
         );
         for pad_idx in 0u8..6 {
@@ -699,9 +711,9 @@ impl MixerView {
         let keybinds_card = div()
             .p(px(16.0))
             .rounded(px(RADIUS_CARD))
-            .bg(p.card)
+            .bg(p.bg_surface)
             .border_1()
-            .border_color(p.hairline)
+            .border_color(p.border_default)
             .flex()
             .flex_col()
             .gap(px(10.0))
@@ -718,15 +730,15 @@ impl MixerView {
                             .gap(px(2.0))
                             .child(
                                 div()
-                                    .text_size(px(13.5))
+                                    .text_size(px(TEXT_CONTROL))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(p.ink)
+                                    .text_color(p.text_primary)
                                     .child("Global Keybinds"),
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.5))
-                                    .text_color(p.ink3)
+                                    .text_size(px(TEXT_CAPTION))
+                                    .text_color(p.text_muted)
                                     .child("Click any pill to record a system-wide Windows shortcut (active even while gaming)"),
                             ),
                     )
@@ -751,21 +763,21 @@ impl MixerView {
                 .p(px(10.0))
                 .rounded(px(RADIUS_CONTROL + 2.0))
                 .bg(if selected {
-                    alpha(p.blue, 0.12)
+                    alpha(p.accent, 0.12)
                 } else {
-                    p.inset
+                    p.bg_inset
                 })
                 .border_1()
-                .border_color(if selected { p.blue } else { p.hairline })
+                .border_color(if selected { p.accent } else { p.border_subtle })
                 .flex()
                 .flex_col()
                 .gap(px(8.0))
                 .cursor_pointer()
                 .hover(|st| {
                     st.bg(if selected {
-                        alpha(p.blue, 0.16)
+                        alpha(p.accent, 0.16)
                     } else {
-                        p.hover
+                        p.bg_hover
                     })
                 })
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -777,9 +789,9 @@ impl MixerView {
                         .h(px(30.0))
                         .px(px(8.0))
                         .rounded(px(7.0))
-                        .bg(preview.canvas)
+                        .bg(preview.bg_canvas)
                         .border_1()
-                        .border_color(preview.hairline)
+                        .border_color(preview.border_subtle)
                         .flex()
                         .items_center()
                         .justify_between()
@@ -788,9 +800,9 @@ impl MixerView {
                                 .w(px(42.0))
                                 .h(px(14.0))
                                 .rounded(px(4.0))
-                                .bg(preview.card)
+                                .bg(preview.bg_surface)
                                 .border_1()
-                                .border_color(preview.hairline),
+                                .border_color(preview.border_subtle),
                         )
                         .child(
                             div()
@@ -801,13 +813,13 @@ impl MixerView {
                                     div()
                                         .size(px(9.0))
                                         .rounded(px(RADIUS_PILL))
-                                        .bg(preview.blue),
+                                        .bg(preview.accent),
                                 )
                                 .child(
                                     div()
                                         .size(px(9.0))
                                         .rounded(px(RADIUS_PILL))
-                                        .bg(preview.mint),
+                                        .bg(preview.success),
                                 ),
                         ),
                 )
@@ -827,21 +839,21 @@ impl MixerView {
                                 .child(
                                     div()
                                         .truncate()
-                                        .text_size(px(12.0))
+                                        .text_size(px(TEXT_CONTROL))
                                         .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(p.ink)
+                                        .text_color(p.text_primary)
                                         .child(theme.display_name()),
                                 )
                                 .child(
                                     div()
                                         .px(px(6.0))
                                         .rounded(px(RADIUS_PILL))
-                                        .bg(preview.canvas)
+                                        .bg(preview.bg_canvas)
                                         .border_1()
-                                        .border_color(preview.hairline)
+                                        .border_color(preview.border_subtle)
                                         .text_size(px(9.5))
                                         .font_weight(FontWeight::MEDIUM)
-                                        .text_color(preview.ink2)
+                                        .text_color(preview.text_secondary)
                                         .child(if theme.is_dark() { "Dark" } else { "Light" }),
                                 ),
                         )
@@ -854,8 +866,8 @@ impl MixerView {
                                     .items_center()
                                     .justify_center()
                                     .rounded(px(RADIUS_PILL))
-                                    .bg(p.blue)
-                                    .child(icon(CHECK, 11.0, ink_on(p.blue))),
+                                    .bg(p.accent)
+                                    .child(icon(CHECK, 11.0, ink_on(p.accent))),
                             )
                         }),
                 )
@@ -869,12 +881,12 @@ impl MixerView {
                     .gap(px(2.0))
                     .child(
                         div()
-                            .text_size(px(12.5))
+                            .text_size(px(TEXT_CONTROL))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(p.ink)
+                            .text_color(p.text_primary)
                             .child("Theme"),
                     )
-                    .child(div().text_size(px(11.5)).text_color(p.ink3).child(
+                    .child(div().text_size(px(TEXT_CAPTION)).text_color(p.text_muted).child(
                         "16 curated themes, including Catppuccin and soft, glare-free light modes",
                     )),
             ),
@@ -883,7 +895,7 @@ impl MixerView {
                     div()
                         .text_size(px(10.5))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(p.ink3)
+                        .text_color(p.text_muted)
                         .child(group.to_uppercase()),
                 )
                 .child(
@@ -915,23 +927,27 @@ impl MixerView {
                     None => base
                         .px(px(10.0))
                         .bg(if selected {
-                            alpha(p.blue, 0.14)
+                            alpha(p.accent, 0.14)
                         } else {
-                            p.inset
+                            p.bg_inset
                         })
                         .border_1()
-                        .border_color(if selected { p.blue } else { p.hairline })
-                        .text_size(px(11.5))
+                        .border_color(if selected { p.accent } else { p.border_subtle })
+                        .text_size(px(TEXT_CAPTION))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(if selected { p.blue } else { p.ink2 })
-                        .hover(|st| st.bg(p.hover))
+                        .text_color(if selected { p.accent } else { p.text_secondary })
+                        .hover(|st| st.bg(p.bg_hover))
                         .child(choice.display_name()),
                     Some(hex) => {
                         let swatch: gpui::Hsla = gpui::rgb(hex).into();
                         base.w(px(26.0))
                             .bg(swatch)
                             .border_2()
-                            .border_color(if selected { p.ink } else { p.hairline })
+                            .border_color(if selected {
+                                p.text_primary
+                            } else {
+                                p.border_subtle
+                            })
                             .hover(|st| st.opacity(0.85))
                             .when(selected, |d| d.child(icon(CHECK, 12.0, ink_on(swatch))))
                     }
@@ -946,14 +962,14 @@ impl MixerView {
 
         let appearance_card = settings_group("Appearance & Workspace", &p)
             .child(theme_gallery)
-            .child(div().h(px(1.0)).w_full().bg(p.subtle))
+            .child(div().h(px(1.0)).w_full().bg(p.bg_subtle))
             .child(setting_row(
                 "Accent Color",
                 "Recolors buttons, sliders and highlights; Theme Default keeps each theme's own accent",
                 accent_pills,
                 &p,
             ))
-            .child(div().h(px(1.0)).w_full().bg(p.subtle))
+            .child(div().h(px(1.0)).w_full().bg(p.bg_subtle))
             .child(setting_row(
                 "Workspace Mode",
                 "Simple shows plain-English % sliders and presets; Pro unlocks dB readouts, Solo, Mono, Focusrite XLR input routing, and full DSP",
@@ -982,14 +998,14 @@ impl MixerView {
                 ),
                 &p,
             ))
-            .child(div().h(px(1.0)).w_full().bg(p.subtle))
+            .child(div().h(px(1.0)).w_full().bg(p.bg_subtle))
             .child(setting_row(
                 "Voicemeeter Bus Matrix (A1–A3 / B1–B2)",
                 "Opt-in: displays A1–A3 / B1–B2 switches on channel strips and independent A2/A3/B2 outputs in the Master Dock",
                 switch(
                     "set-voicemeeter-mode",
                     s.voicemeeter_mode,
-                    p.amber,
+                    p.warn,
                     &p,
                     cx,
                     |view, cx| view.set_voicemeeter_mode(!view.settings.voicemeeter_mode, cx),
@@ -1075,7 +1091,7 @@ impl MixerView {
                 switch(
                     "set-auto-update",
                     self.settings.auto_update,
-                    p.blue,
+                    p.accent,
                     p,
                     cx,
                     |view, cx| {
@@ -1087,7 +1103,7 @@ impl MixerView {
                 p,
             ))
             .when_some(status, |d, (title, subtitle)| {
-                d.child(div().h(px(1.0)).w_full().bg(p.subtle))
+                d.child(div().h(px(1.0)).w_full().bg(p.bg_subtle))
                     .child(setting_row(title, subtitle, div(), p))
             })
             .when_some(available, |d, rel| {
@@ -1101,7 +1117,7 @@ impl MixerView {
                         .to_owned()
                 };
                 let url = rel.html_url.clone();
-                d.child(div().h(px(1.0)).w_full().bg(p.subtle))
+                d.child(div().h(px(1.0)).w_full().bg(p.bg_subtle))
                     .child(setting_row(
                         format!("v{} available", rel.version),
                         notes,

@@ -17,21 +17,25 @@ use crate::domain::models::{
     MIN_COMP_THRESHOLD_DB, MIN_EQ_FREQ_HZ, MIN_EQ_GAIN_DB, MIN_GATE_THRESHOLD_DB,
     MIN_LIMITER_CEILING_DB,
 };
-use crate::ui::app_logo::channel_avatar;
-use crate::ui::controls::{
+use crate::ui::components::app_avatar::channel_avatar;
+use crate::ui::components::controls::{
     button, icon_button, segmented, slider, switch, toggle_pill, SliderInput, ViewAction,
 };
-use crate::ui::effects_page::{
+use crate::ui::components::meter_bar::gr_bar;
+use crate::ui::design::icons::WIN_CLOSE;
+use crate::ui::design::theme::{alpha, modal_shadows, opaque, specular_top_rim, Palette};
+use crate::ui::design::tokens::{RADIUS_CARD, RADIUS_CONTROL, RADIUS_PILL};
+use crate::ui::design::typography::{
+    tabular_nums, MONO_FONT_FAMILY, TEXT_CAPTION, TEXT_CONTROL, TEXT_SECTION,
+};
+use crate::ui::model::{
+    format_db, format_hz, format_ratio, hz_to_ratio, pad_point_to_xy, range_to_ratio, ratio_to_hz,
+    ratio_to_range, VOICE_PRESETS,
+};
+use crate::ui::pages::effects::{
     is_hardware_input_channel, render_input_mode_selector, spatial_preset_label,
 };
-use crate::ui::icons::WIN_CLOSE;
-use crate::ui::meter_bar::gr_bar;
-use crate::ui::mixer_view::{clamp_scroll_y, MixerView};
-use crate::ui::theme::{
-    alpha, format_db, format_hz, format_ratio, hz_to_ratio, modal_shadows, opaque, pad_point_to_xy,
-    range_to_ratio, ratio_to_hz, ratio_to_range, specular_top_rim, tabular_nums, Palette,
-    RADIUS_CARD, RADIUS_CONTROL, RADIUS_PILL, VOICE_PRESETS,
-};
+use crate::ui::state::{clamp_scroll_y, MixerView};
 
 const HPF_MIN_HZ: f32 = 20.0;
 const HPF_MAX_HZ: f32 = 500.0;
@@ -52,9 +56,9 @@ fn section_card(p: &Palette) -> Div {
         .gap(px(10.0))
         .p(px(12.0))
         .rounded(px(RADIUS_CARD))
-        .bg(p.elevated)
+        .bg(p.bg_elevated)
         .border_1()
-        .border_color(p.hairline)
+        .border_color(p.border_subtle)
 }
 
 pub(crate) fn next_linear(
@@ -109,14 +113,14 @@ impl MixerView {
             .gap(px(10.0))
             .pb(px(12.0))
             .border_b_1()
-            .border_color(p.hairline)
+            .border_color(p.border_subtle)
             .child(channel_avatar(&ch, 32.0, &p))
             .child(
                 div()
                     .flex_1()
                     .min_w(px(0.0))
                     .truncate()
-                    .text_size(px(15.0))
+                    .text_size(px(TEXT_SECTION))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(format!("{} — Sound FX", ch.name)),
             )
@@ -127,14 +131,18 @@ impl MixerView {
                     .gap(px(6.0))
                     .child(
                         div()
-                            .text_size(px(12.0))
-                            .text_color(if fx_on { p.ink2 } else { p.ink3 })
+                            .text_size(px(TEXT_CONTROL))
+                            .text_color(if fx_on {
+                                p.text_secondary
+                            } else {
+                                p.text_muted
+                            })
                             .child(if fx_on { "FX On" } else { "FX Off" }),
                     )
                     .child(switch(
                         "fx-master-sw",
                         fx_on,
-                        p.blue,
+                        p.accent,
                         &p,
                         cx,
                         move |v, cx| v.toggle_fx_bypass(id, cx),
@@ -150,7 +158,7 @@ impl MixerView {
                 cx,
             ))
             .child(
-                icon_button("fx-close", WIN_CLOSE, p.ink2, &p).on_click(cx.listener(
+                icon_button("fx-close", WIN_CLOSE, p.text_secondary, &p).on_click(cx.listener(
                     |view, _, _, cx| {
                         view.fx_sheet = None;
                         cx.notify();
@@ -202,9 +210,9 @@ impl MixerView {
                                 .max_h(px(620.0))
                                 .overflow_hidden()
                                 .rounded(px(14.0))
-                                .bg(opaque(p.card))
+                                .bg(opaque(p.bg_surface))
                                 .border_1()
-                                .border_color(p.hairline)
+                                .border_color(p.border_subtle)
                                 .shadow(modal_shadows(dark))
                                 .flex()
                                 .flex_col()
@@ -274,12 +282,12 @@ impl MixerView {
                     ElementId::Name(format!("fx-preset-{preset:?}").into()),
                     label,
                     active,
-                    p.blue,
+                    p.accent,
                     p,
                 )
                 .h(px(30.0))
                 .px(px(12.0))
-                .text_size(px(12.0))
+                .text_size(px(TEXT_CONTROL))
                 .on_click(cx.listener(move |view, _, _, cx| {
                     view.apply_voice_preset(id, preset, cx);
                 })),
@@ -294,13 +302,20 @@ impl MixerView {
                     .justify_between()
                     .child(
                         div()
-                            .text_size(px(12.5))
+                            .text_size(px(TEXT_CONTROL))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child("Voice Presets"),
                     )
                     .when(
                         dsp_engaged && ch.simple_fx.preset == VoicePreset::Custom,
-                        |d| d.child(div().text_size(px(11.0)).text_color(p.ink3).child("Custom")),
+                        |d| {
+                            d.child(
+                                div()
+                                    .text_size(px(TEXT_CAPTION))
+                                    .text_color(p.text_muted)
+                                    .child("Custom"),
+                            )
+                        },
                     ),
             )
             .child(preset_row);
@@ -329,15 +344,15 @@ impl MixerView {
                             .justify_between()
                             .child(
                                 div()
-                                    .text_size(px(12.5))
+                                    .text_size(px(TEXT_CONTROL))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child("Voice Smoothness"),
                             )
                             .child(
                                 div()
-                                    .text_size(px(12.0))
+                                    .text_size(px(TEXT_CONTROL))
                                     .font_weight(FontWeight::MEDIUM)
-                                    .text_color(p.ink2)
+                                    .text_color(p.text_secondary)
                                     .child(format!("{comp_pct}%")),
                             ),
                     )
@@ -345,7 +360,7 @@ impl MixerView {
                         "fx-easy-comp",
                         false,
                         comp,
-                        p.blue,
+                        p.accent,
                         p,
                         cx,
                         move |v, input, cx| {
@@ -367,8 +382,8 @@ impl MixerView {
                     ))
                     .child(
                         div()
-                            .text_size(px(11.0))
-                            .text_color(p.ink3)
+                            .text_size(px(TEXT_CAPTION))
+                            .text_color(p.text_muted)
                             .child("Evens out loud peaks and quiet words"),
                     ),
             )
@@ -381,7 +396,7 @@ impl MixerView {
                             .justify_between()
                             .child(
                                 div()
-                                    .text_size(px(12.5))
+                                    .text_size(px(TEXT_CONTROL))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child("Noise Reduction"),
                             )
@@ -396,15 +411,19 @@ impl MixerView {
                                             .items_center()
                                             .gap(px(5.0))
                                             .child(div().size(px(6.0)).rounded(px(RADIUS_PILL)).bg(
-                                                if reading.gate_open { p.mint } else { p.ink3 },
+                                                if reading.gate_open {
+                                                    p.success
+                                                } else {
+                                                    p.text_muted
+                                                },
                                             ))
                                             .child(
                                                 div()
-                                                    .text_size(px(11.0))
+                                                    .text_size(px(TEXT_CAPTION))
                                                     .text_color(if reading.gate_open {
-                                                        p.mint
+                                                        p.success
                                                     } else {
-                                                        p.ink3
+                                                        p.text_muted
                                                     })
                                                     .child(if reading.gate_open {
                                                         "Voice Active"
@@ -415,9 +434,9 @@ impl MixerView {
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(12.0))
+                                            .text_size(px(TEXT_CONTROL))
                                             .font_weight(FontWeight::MEDIUM)
-                                            .text_color(p.ink2)
+                                            .text_color(p.text_secondary)
                                             .child(format!("{gate_pct}%")),
                                     ),
                             ),
@@ -426,7 +445,7 @@ impl MixerView {
                         "fx-easy-gate",
                         false,
                         gate,
-                        p.mint,
+                        p.success,
                         p,
                         cx,
                         move |v, input, cx| {
@@ -448,8 +467,8 @@ impl MixerView {
                     ))
                     .child(
                         div()
-                            .text_size(px(11.0))
-                            .text_color(p.ink3)
+                            .text_size(px(TEXT_CAPTION))
+                            .text_color(p.text_muted)
                             .child("Cuts keyboard clicks & room hum between sentences"),
                     ),
             )
@@ -467,21 +486,21 @@ impl MixerView {
                                 .gap(px(2.0))
                                 .child(
                                     div()
-                                        .text_size(px(12.5))
+                                        .text_size(px(TEXT_CONTROL))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .child("Mono Mix"),
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(11.0))
-                                        .text_color(p.ink3)
+                                        .text_size(px(TEXT_CAPTION))
+                                        .text_color(p.text_muted)
                                         .child("Center left & right channels"),
                                 ),
                         )
                         .child(switch(
                             "fx-easy-mono",
                             ch.mono,
-                            p.blue,
+                            p.accent,
                             p,
                             cx,
                             move |v, cx| v.toggle_channel_mono(id, cx),
@@ -506,15 +525,15 @@ impl MixerView {
                         preset,
                         SpatialPreset::Orbit8DSlow | SpatialPreset::Orbit8DClub
                     ) {
-                        p.mint
+                        p.success
                     } else {
-                        p.blue
+                        p.accent
                     },
                     p,
                 )
                 .h(px(26.0))
                 .px(px(10.0))
-                .text_size(px(11.5))
+                .text_size(px(TEXT_CAPTION))
                 .on_click(cx.listener(move |view, _, _, cx| {
                     view.apply_channel_spatial_preset(id, preset, cx);
                 })),
@@ -533,17 +552,17 @@ impl MixerView {
                     .justify_between()
                     .child(
                         div()
-                            .text_size(px(12.5))
+                            .text_size(px(TEXT_CONTROL))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child("Spatial & 8D Audio"),
                     )
                     .child(
                         div()
-                            .text_size(px(11.0))
+                            .text_size(px(TEXT_CAPTION))
                             .text_color(if sp.mode == SpatialMode::Off {
-                                p.ink3
+                                p.text_muted
                             } else {
-                                p.blue
+                                p.accent
                             })
                             .child(spatial_badge),
                     ),
@@ -579,7 +598,7 @@ impl MixerView {
         let is_color = ip.mode == IntellipanMode::ColorPanel;
         let color_active = ip.enabled && (ip.color_x.abs() > 0.01 || ip.color_y.abs() > 0.01);
         let pan_active = ip.enabled && (ip.pan_x.abs() > 0.01 || ip.pan_y.abs() > 0.01);
-        let pad_accent = if is_color { p.blue } else { p.mint };
+        let pad_accent = if is_color { p.accent } else { p.success };
 
         let (left_lbl, right_lbl, top_lbl, bottom_lbl) = if is_color {
             ("Warm", "Bright", "Presence", "Smooth")
@@ -608,15 +627,25 @@ impl MixerView {
                 .justify_center()
                 .gap(px(5.0))
                 .rounded(px(RADIUS_CONTROL - 1.0))
-                .text_size(px(11.5))
+                .border_1()
+                .text_size(px(TEXT_CAPTION))
                 .font_weight(if selected {
                     FontWeight::SEMIBOLD
                 } else {
                     FontWeight::MEDIUM
                 })
-                .text_color(if selected { p.ink } else { p.ink2 })
-                .when(selected, |d| d.bg(p.elevated).shadow_sm())
-                .when(!selected, |d| d.hover(|s| s.text_color(p.ink)))
+                .text_color(if selected {
+                    p.text_primary
+                } else {
+                    p.text_secondary
+                })
+                .when(selected, |d| {
+                    d.bg(p.bg_elevated).border_color(p.border_default)
+                })
+                .when(!selected, |d| {
+                    d.border_color(gpui::transparent_black())
+                        .hover(|s| s.text_color(p.text_primary))
+                })
                 .cursor_pointer()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(label)
@@ -637,16 +666,16 @@ impl MixerView {
             .p(px(2.0))
             .gap(px(2.0))
             .rounded(px(RADIUS_CONTROL + 1.0))
-            .bg(p.inset)
+            .bg(p.bg_inset)
             .border_1()
-            .border_color(p.subtle)
+            .border_color(p.bg_subtle)
             .child(
                 ip_tab(
                     "fx-ip-tab-color",
                     "Tone Color",
                     is_color,
                     color_active,
-                    p.blue,
+                    p.accent,
                 )
                 .on_click(cx.listener(move |v, _, _, cx| {
                     let mut next = v.channel(id).map(|c| c.intellipan).unwrap_or(ip);
@@ -656,14 +685,19 @@ impl MixerView {
                 })),
             )
             .child(
-                ip_tab("fx-ip-tab-pan", "Stereo Pan", !is_color, pan_active, p.mint).on_click(
-                    cx.listener(move |v, _, _, cx| {
-                        let mut next = v.channel(id).map(|c| c.intellipan).unwrap_or(ip);
-                        next.mode = IntellipanMode::StereoPan;
-                        next.sync_active_xy();
-                        v.set_intellipan(id, next, cx);
-                    }),
-                ),
+                ip_tab(
+                    "fx-ip-tab-pan",
+                    "Stereo Pan",
+                    !is_color,
+                    pan_active,
+                    p.success,
+                )
+                .on_click(cx.listener(move |v, _, _, cx| {
+                    let mut next = v.channel(id).map(|c| c.intellipan).unwrap_or(ip);
+                    next.mode = IntellipanMode::StereoPan;
+                    next.sync_active_xy();
+                    v.set_intellipan(id, next, cx);
+                })),
             );
 
         let pad = div()
@@ -671,12 +705,12 @@ impl MixerView {
             .relative()
             .size(px(PAD_SIZE_PX))
             .rounded(px(10.0))
-            .bg(p.inset)
+            .bg(p.bg_inset)
             .border_1()
             .border_color(if ip.enabled {
                 alpha(pad_accent, 0.45)
             } else {
-                p.hairline
+                p.border_subtle
             })
             .cursor_pointer()
             // Subtle hairline crosshairs
@@ -687,7 +721,7 @@ impl MixerView {
                     .bottom_0()
                     .left(relative(0.5))
                     .w(px(1.0))
-                    .bg(p.hairline),
+                    .bg(p.border_subtle),
             )
             .child(
                 div()
@@ -696,7 +730,7 @@ impl MixerView {
                     .right_0()
                     .top(relative(0.5))
                     .h(px(1.0))
-                    .bg(p.hairline),
+                    .bg(p.border_subtle),
             )
             // Axis captions
             .child(
@@ -708,7 +742,7 @@ impl MixerView {
                     .flex()
                     .justify_center()
                     .text_size(px(10.0))
-                    .text_color(p.ink3)
+                    .text_color(p.text_muted)
                     .child(top_lbl),
             )
             .child(
@@ -720,7 +754,7 @@ impl MixerView {
                     .flex()
                     .justify_center()
                     .text_size(px(10.0))
-                    .text_color(p.ink3)
+                    .text_color(p.text_muted)
                     .child(bottom_lbl),
             )
             .child(
@@ -732,7 +766,7 @@ impl MixerView {
                     .flex()
                     .items_center()
                     .text_size(px(10.0))
-                    .text_color(p.ink3)
+                    .text_color(p.text_muted)
                     .child(left_lbl),
             )
             .child(
@@ -744,7 +778,7 @@ impl MixerView {
                     .flex()
                     .items_center()
                     .text_size(px(10.0))
-                    .text_color(p.ink3)
+                    .text_color(p.text_muted)
                     .child(right_lbl),
             )
             // Interactive circular puck
@@ -762,7 +796,7 @@ impl MixerView {
                             .size(px(18.0))
                             .flex_none()
                             .rounded(px(RADIUS_PILL))
-                            .bg(if ip.enabled { pad_accent } else { p.ink3 })
+                            .bg(if ip.enabled { pad_accent } else { p.text_muted })
                             .border_2()
                             .border_color(p.white)
                             .shadow_sm(),
@@ -837,14 +871,14 @@ impl MixerView {
                     .justify_between()
                     .child(
                         div()
-                            .text_size(px(12.5))
+                            .text_size(px(TEXT_CONTROL))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child("Tone & Pan Pad"),
                     )
                     .child(switch(
                         "fx-ip-en",
                         ip.enabled,
-                        p.blue,
+                        p.accent,
                         p,
                         cx,
                         move |v, cx| {
@@ -869,16 +903,18 @@ impl MixerView {
                             .child(
                                 div()
                                     .text_size(px(10.5))
+                                    .font_family(MONO_FONT_FAMILY)
                                     .font_features(tabular_nums())
-                                    .text_color(p.ink2)
+                                    .text_color(p.text_secondary)
                                     .child(readout_text),
                             )
                             .when_some(other_summary, |d, summary| {
                                 d.child(
                                     div()
                                         .text_size(px(9.5))
+                                        .font_family(MONO_FONT_FAMILY)
                                         .font_features(tabular_nums())
-                                        .text_color(p.ink3)
+                                        .text_color(p.text_muted)
                                         .child(summary),
                                 )
                             }),
@@ -894,7 +930,7 @@ impl MixerView {
                                     .h(px(24.0))
                                     .px(px(6.0))
                                     .justify_center()
-                                    .text_size(px(11.0))
+                                    .text_size(px(TEXT_CAPTION))
                                     .on_click(cx.listener(move |v, _, _, cx| {
                                         let mut cur =
                                             v.channel(id).map(|c| c.intellipan).unwrap_or(ip);
@@ -908,7 +944,7 @@ impl MixerView {
                                     .h(px(24.0))
                                     .px(px(6.0))
                                     .justify_center()
-                                    .text_size(px(11.0))
+                                    .text_size(px(TEXT_CAPTION))
                                     .on_click(cx.listener(move |v, _, _, cx| {
                                         let mut cur =
                                             v.channel(id).map(|c| c.intellipan).unwrap_or(ip);
@@ -944,14 +980,14 @@ impl MixerView {
                     .justify_between()
                     .child(
                         div()
-                            .text_size(px(12.5))
+                            .text_size(px(TEXT_CONTROL))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child("High-Pass Filter"),
                     )
                     .child(switch(
                         "dsp-hpf-sw",
                         hpf.enabled,
-                        p.blue,
+                        p.accent,
                         p,
                         cx,
                         move |v, cx| {
@@ -968,7 +1004,7 @@ impl MixerView {
                 "Cutoff",
                 format_hz(hpf.freq_hz),
                 hz_to_ratio(hpf.freq_hz, HPF_MIN_HZ, HPF_MAX_HZ),
-                p.blue,
+                p.accent,
                 p,
                 cx,
                 move |v, input, cx| {
@@ -1002,9 +1038,9 @@ impl MixerView {
                         .min_w(px(0.0))
                         .p(px(10.0))
                         .rounded(px(RADIUS_CONTROL))
-                        .bg(p.inset)
+                        .bg(p.bg_inset)
                         .border_1()
-                        .border_color(p.subtle)
+                        .border_color(p.bg_subtle)
                         .flex()
                         .flex_col()
                         .gap(px(6.0))
@@ -1015,9 +1051,13 @@ impl MixerView {
                                 .justify_between()
                                 .child(
                                     div()
-                                        .text_size(px(11.5))
+                                        .text_size(px(TEXT_CAPTION))
                                         .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(if band.enabled { p.ink } else { p.ink3 })
+                                        .text_color(if band.enabled {
+                                            p.text_primary
+                                        } else {
+                                            p.text_muted
+                                        })
                                         .child(BAND_NAMES[idx]),
                                 )
                                 .child(
@@ -1025,7 +1065,7 @@ impl MixerView {
                                         ElementId::Name(format!("dsp-eq-b-en-{idx}").into()),
                                         if band.enabled { "On" } else { "Off" },
                                         band.enabled,
-                                        p.blue,
+                                        p.accent,
                                         p,
                                     )
                                     .h(px(18.0))
@@ -1050,7 +1090,7 @@ impl MixerView {
                             "Freq",
                             format_hz(band.freq_hz),
                             hz_to_ratio(band.freq_hz, MIN_EQ_FREQ_HZ, MAX_EQ_FREQ_HZ),
-                            p.blue,
+                            p.accent,
                             p,
                             cx,
                             move |v, input, cx| {
@@ -1074,7 +1114,7 @@ impl MixerView {
                             "Gain",
                             format_db(band.gain_db),
                             range_to_ratio(band.gain_db, MIN_EQ_GAIN_DB, MAX_EQ_GAIN_DB),
-                            p.mint,
+                            p.success,
                             p,
                             cx,
                             move |v, input, cx| {
@@ -1107,14 +1147,14 @@ impl MixerView {
                     .justify_between()
                     .child(
                         div()
-                            .text_size(px(12.5))
+                            .text_size(px(TEXT_CONTROL))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child("4-Band Parametric EQ"),
                     )
                     .child(switch(
                         "dsp-eq-sw",
                         dsp.eq.enabled,
-                        p.blue,
+                        p.accent,
                         p,
                         cx,
                         move |v, cx| {
@@ -1139,7 +1179,7 @@ impl MixerView {
                             .gap(px(8.0))
                             .child(
                                 div()
-                                    .text_size(px(12.5))
+                                    .text_size(px(TEXT_CONTROL))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child("Noise Gate"),
                             )
@@ -1151,20 +1191,21 @@ impl MixerView {
                                     .items_center()
                                     .gap(px(4.0))
                                     .rounded(px(RADIUS_PILL))
-                                    .bg(p.inset)
-                                    .child(
-                                        div()
-                                            .size(px(5.0))
-                                            .rounded(px(RADIUS_PILL))
-                                            .bg(if reading.gate_open { p.mint } else { p.ink3 }),
-                                    )
+                                    .bg(p.bg_inset)
+                                    .child(div().size(px(5.0)).rounded(px(RADIUS_PILL)).bg(
+                                        if reading.gate_open {
+                                            p.success
+                                        } else {
+                                            p.text_muted
+                                        },
+                                    ))
                                     .child(
                                         div()
                                             .text_size(px(10.5))
                                             .text_color(if reading.gate_open {
-                                                p.mint
+                                                p.success
                                             } else {
-                                                p.ink3
+                                                p.text_muted
                                             })
                                             .child(if reading.gate_open {
                                                 "Open"
@@ -1177,7 +1218,7 @@ impl MixerView {
                     .child(switch(
                         "dsp-gate-sw",
                         gate.enabled,
-                        p.mint,
+                        p.success,
                         p,
                         cx,
                         move |v, cx| {
@@ -1198,7 +1239,7 @@ impl MixerView {
                     MIN_GATE_THRESHOLD_DB,
                     MAX_GATE_THRESHOLD_DB,
                 ),
-                p.mint,
+                p.success,
                 p,
                 cx,
                 move |v, input, cx| {
@@ -1229,14 +1270,14 @@ impl MixerView {
                     .justify_between()
                     .child(
                         div()
-                            .text_size(px(12.5))
+                            .text_size(px(TEXT_CONTROL))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child("Compressor"),
                     )
                     .child(switch(
                         "dsp-comp-sw",
                         comp.enabled,
-                        p.blue,
+                        p.accent,
                         p,
                         cx,
                         move |v, cx| {
@@ -1257,7 +1298,7 @@ impl MixerView {
                     MIN_COMP_THRESHOLD_DB,
                     MAX_COMP_THRESHOLD_DB,
                 ),
-                p.blue,
+                p.accent,
                 p,
                 cx,
                 move |v, input, cx| {
@@ -1282,7 +1323,7 @@ impl MixerView {
                 "Ratio",
                 format_ratio(comp.ratio),
                 range_to_ratio(comp.ratio, MIN_COMP_RATIO, MAX_COMP_RATIO),
-                p.blue,
+                p.accent,
                 p,
                 cx,
                 move |v, input, cx| {
@@ -1307,7 +1348,7 @@ impl MixerView {
                 "Makeup",
                 format_db(comp.makeup_gain_db),
                 range_to_ratio(comp.makeup_gain_db, MIN_COMP_MAKEUP_DB, MAX_COMP_MAKEUP_DB),
-                p.blue,
+                p.accent,
                 p,
                 cx,
                 move |v, input, cx| {
@@ -1335,8 +1376,8 @@ impl MixerView {
                     .child(
                         div()
                             .w(px(64.0))
-                            .text_size(px(11.0))
-                            .text_color(p.ink3)
+                            .text_size(px(TEXT_CAPTION))
+                            .text_color(p.text_muted)
                             .child("Reduction"),
                     )
                     .child(
@@ -1348,8 +1389,8 @@ impl MixerView {
                         div()
                             .w(px(54.0))
                             .text_right()
-                            .text_size(px(11.0))
-                            .text_color(p.amber)
+                            .text_size(px(TEXT_CAPTION))
+                            .text_color(p.warn)
                             .child(format!("-{:.1} dB", reading.comp_gain_reduction_db.abs())),
                     ),
             );
@@ -1364,14 +1405,14 @@ impl MixerView {
                     .justify_between()
                     .child(
                         div()
-                            .text_size(px(12.5))
+                            .text_size(px(TEXT_CONTROL))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child("Brickwall Limiter"),
                     )
                     .child(switch(
                         "dsp-lim-sw",
                         lim.enabled,
-                        p.amber,
+                        p.warn,
                         p,
                         cx,
                         move |v, cx| {
@@ -1392,7 +1433,7 @@ impl MixerView {
                     MIN_LIMITER_CEILING_DB,
                     MAX_LIMITER_CEILING_DB,
                 ),
-                p.amber,
+                p.warn,
                 p,
                 cx,
                 move |v, input, cx| {
@@ -1444,8 +1485,8 @@ pub(crate) fn param_slider_row(
             div()
                 .w(px(64.0))
                 .flex_none()
-                .text_size(px(11.5))
-                .text_color(p.ink2)
+                .text_size(px(TEXT_CAPTION))
+                .text_color(p.text_secondary)
                 .child(label),
         )
         .child(
@@ -1459,10 +1500,11 @@ pub(crate) fn param_slider_row(
                 .w(px(58.0))
                 .flex_none()
                 .text_right()
-                .text_size(px(11.5))
+                .text_size(px(TEXT_CAPTION))
+                .font_family(MONO_FONT_FAMILY)
                 .font_features(tabular_nums())
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(p.ink)
+                .text_color(p.text_primary)
                 .child(value),
         )
 }

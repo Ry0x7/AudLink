@@ -8,19 +8,21 @@ use std::rc::Rc;
 use gpui::{div, prelude::*, px, Context, Div, ElementId, FontWeight, Hsla, MouseButton};
 
 use crate::domain::models::{AudioDirection, AuditionMode, BananaBus, DualOutputMode};
-use crate::ui::controls::{icon_button, segmented_compact, slider, ViewAction};
-use crate::ui::icons::{
+use crate::ui::components::controls::{icon_button, segmented_compact, slider, ViewAction};
+use crate::ui::components::meter_bar::horizontal_meter;
+use crate::ui::components::spectrum_view::render_spectrum_bars;
+use crate::ui::design::icons::{
     icon, ALERT_TRIANGLE, BROADCAST, CHEVRON_DOWN, HEADPHONES, IEM_EARPHONE, RECORD_DOT, SLIDERS,
     STOP_SQUARE, VOLUME, VOLUME_MUTED,
 };
-use crate::ui::meter_bar::horizontal_meter;
-use crate::ui::mixer_view::MixerView;
-use crate::ui::overlays::{PopoverKind, ToastKind};
-use crate::ui::spectrum_view::render_spectrum_bars;
-use crate::ui::theme::{
-    alpha, device_display_name, format_db, format_duration_ms, format_percent, gain_db_to_ratio,
-    tabular_nums, Palette, RADIUS_CONTROL, RADIUS_PILL,
+use crate::ui::design::theme::{alpha, Palette};
+use crate::ui::design::tokens::{RADIUS_CONTROL, RADIUS_PILL};
+use crate::ui::design::typography::{tabular_nums, MONO_FONT_FAMILY, TEXT_CAPTION, TEXT_CONTROL};
+use crate::ui::model::{
+    device_display_name, format_db, format_duration_ms, format_percent, gain_db_to_ratio,
 };
+use crate::ui::overlays::popovers::{PopoverKind, ToastKind};
+use crate::ui::state::MixerView;
 
 fn bus_tag(bus: BananaBus) -> &'static str {
     match bus {
@@ -33,7 +35,7 @@ fn bus_tag(bus: BananaBus) -> &'static str {
 }
 
 fn dock_separator(p: &Palette) -> Div {
-    div().flex_none().w(px(1.0)).h(px(40.0)).bg(p.hairline)
+    div().flex_none().w(px(1.0)).h(px(40.0)).bg(p.border_subtle)
 }
 
 impl MixerView {
@@ -61,21 +63,21 @@ impl MixerView {
                 .items_center()
                 .gap(px(5.0))
                 .rounded(px(RADIUS_CONTROL - 1.0))
-                .bg(p.inset)
+                .bg(p.bg_inset)
                 .border_1()
-                .border_color(p.subtle)
+                .border_color(p.bg_subtle)
                 .cursor_pointer()
-                .hover(|s| s.bg(p.hover))
+                .hover(|s| s.bg(p.bg_hover))
                 .child(
                     div()
                         .flex_1()
                         .min_w(px(0.0))
                         .truncate()
-                        .text_size(px(11.5))
-                        .text_color(p.ink2)
+                        .text_size(px(TEXT_CAPTION))
+                        .text_color(p.text_secondary)
                         .child(name),
                 )
-                .child(icon(CHEVRON_DOWN, 11.0, p.ink3)),
+                .child(icon(CHEVRON_DOWN, 11.0, p.text_muted)),
             PopoverKind::OutputDevice(bus),
             cx,
         )
@@ -107,7 +109,7 @@ impl MixerView {
                 ElementId::Name(format!("dock-fdr-{tag}").into()),
                 false,
                 gain_db_to_ratio(gain),
-                if muted { p.ink3 } else { accent },
+                if muted { p.text_muted } else { accent },
                 p,
                 cx,
                 move |view, input, cx| view.bus_slider_input(bus, input, cx),
@@ -118,10 +120,11 @@ impl MixerView {
                     .w(px(48.0))
                     .flex_none()
                     .text_right()
-                    .text_size(px(11.5))
+                    .text_size(px(TEXT_CAPTION))
+                    .font_family(MONO_FONT_FAMILY)
                     .font_features(tabular_nums())
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(if muted { p.ink3 } else { p.ink })
+                    .text_color(if muted { p.text_muted } else { p.text_primary })
                     .cursor_pointer()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |view, _, _, cx| view.set_bus_gain(bus, 0.0, cx)))
@@ -131,11 +134,11 @@ impl MixerView {
                 icon_button(
                     ElementId::Name(format!("dock-mute-{tag}").into()),
                     if muted { VOLUME_MUTED } else { VOLUME },
-                    if muted { p.red } else { p.ink2 },
+                    if muted { p.danger } else { p.text_secondary },
                     p,
                 )
                 .size(px(24.0))
-                .when(muted, |d| d.bg(alpha(p.red, 0.14)))
+                .when(muted, |d| d.bg(alpha(p.danger, 0.14)))
                 .on_click(cx.listener(move |view, _, _, cx| view.toggle_bus_mute(bus, cx))),
             )
     }
@@ -181,16 +184,16 @@ impl MixerView {
                     .flex()
                     .items_center()
                     .gap(px(7.0))
-                    .child(icon(my_mix_icon, 16.0, p.blue))
+                    .child(icon(my_mix_icon, 16.0, p.accent))
                     .child(
                         div()
                             .flex_none()
-                            .text_size(px(12.0))
+                            .text_size(px(TEXT_CONTROL))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.ink)
+                            .text_color(p.text_primary)
                             .child(my_mix_label),
                     )
-                    .child(self.dock_device_pill(BananaBus::A1, 156.0, &p, cx))
+                    .child(self.dock_device_pill(BananaBus::A1, 112.0, &p, cx))
                     .child(
                         div()
                             .flex_none()
@@ -200,7 +203,7 @@ impl MixerView {
                             .child(
                                 div()
                                     .text_size(px(10.5))
-                                    .text_color(p.ink3)
+                                    .text_color(p.text_muted)
                                     .child("Hearing"),
                             )
                             .child(segmented_compact(
@@ -228,7 +231,7 @@ impl MixerView {
                     .flex()
                     .items_center()
                     .gap(px(8.0))
-                    .child(self.bus_fader_row(BananaBus::A1, p.blue, &p, cx))
+                    .child(self.bus_fader_row(BananaBus::A1, p.accent, &p, cx))
                     .when(has_speakers, |d| {
                         d.child(
                             div()
@@ -236,7 +239,12 @@ impl MixerView {
                                 .flex()
                                 .items_center()
                                 .gap(px(4.0))
-                                .child(div().text_size(px(10.5)).text_color(p.ink3).child("Out"))
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(p.text_muted)
+                                        .child("Out"),
+                                )
                                 .child(segmented_compact(
                                     "dock-dual-out",
                                     vec![
@@ -275,14 +283,14 @@ impl MixerView {
                 .items_center()
                 .gap(px(4.0))
                 .rounded(px(RADIUS_PILL))
-                .bg(alpha(p.amber, 0.16))
+                .bg(alpha(p.warn, 0.16))
                 .border_1()
-                .border_color(alpha(p.amber, 0.45))
+                .border_color(alpha(p.warn, 0.45))
                 .text_size(px(10.5))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(p.amber)
+                .text_color(p.warn)
                 .cursor_pointer()
-                .hover(|s| s.bg(alpha(p.amber, 0.24)))
+                .hover(|s| s.bg(alpha(p.warn, 0.24)))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(|view, _, _, cx| {
                     view.push_toast(
@@ -291,7 +299,7 @@ impl MixerView {
                         cx,
                     );
                 }))
-                .child(icon(ALERT_TRIANGLE, 11.5, p.amber))
+                .child(icon(ALERT_TRIANGLE, 11.5, p.warn))
                 .child("Echo")
         });
 
@@ -307,13 +315,13 @@ impl MixerView {
                     .flex()
                     .items_center()
                     .gap(px(7.0))
-                    .child(icon(BROADCAST, 16.0, p.mint))
+                    .child(icon(BROADCAST, 16.0, p.success))
                     .child(
                         div()
                             .flex_none()
-                            .text_size(px(12.0))
+                            .text_size(px(TEXT_CONTROL))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.ink)
+                            .text_color(p.text_primary)
                             .child(stream_label),
                     )
                     .child(self.dock_device_pill(BananaBus::B1, 156.0, &p, cx))
@@ -324,7 +332,7 @@ impl MixerView {
                     .flex()
                     .items_center()
                     .gap(px(8.0))
-                    .child(self.bus_fader_row(BananaBus::B1, p.mint, &p, cx))
+                    .child(self.bus_fader_row(BananaBus::B1, p.success, &p, cx))
                     .child(
                         div()
                             .w(px(48.0))
@@ -335,9 +343,9 @@ impl MixerView {
 
         // 3. Live Mini 32-Band Master Spectrum
         let spec_accent = match audition {
-            AuditionMode::Monitor => p.blue,
-            AuditionMode::Stream => p.mint,
-            AuditionMode::Both => p.blue,
+            AuditionMode::Monitor => p.accent,
+            AuditionMode::Stream => p.success,
+            AuditionMode::Both => p.accent,
         };
         let spectrum_box = div()
             .flex_none()
@@ -346,9 +354,9 @@ impl MixerView {
             .px(px(6.0))
             .py(px(4.0))
             .rounded(px(RADIUS_CONTROL))
-            .bg(p.inset)
+            .bg(p.bg_inset)
             .border_1()
-            .border_color(p.subtle)
+            .border_color(p.bg_subtle)
             .flex()
             .items_end()
             .child(render_spectrum_bars(
@@ -371,23 +379,24 @@ impl MixerView {
             .justify_center()
             .gap(px(6.0))
             .rounded(px(RADIUS_PILL))
-            .text_size(px(11.5))
+            .text_size(px(TEXT_CAPTION))
+            .font_family(MONO_FONT_FAMILY)
             .font_features(tabular_nums())
             .font_weight(FontWeight::SEMIBOLD)
             .cursor_pointer()
             .map(|d| {
                 if rec {
-                    d.bg(p.red)
+                    d.bg(p.danger)
                         .text_color(p.white)
                         .child(icon(STOP_SQUARE, 14.0, p.white))
                         .child(format_duration_ms(self.recorder.elapsed_ms))
                 } else {
-                    d.bg(p.elevated)
+                    d.bg(p.bg_elevated)
                         .border_1()
-                        .border_color(p.hairline)
-                        .text_color(p.ink)
-                        .hover(|s| s.bg(p.hover))
-                        .child(icon(RECORD_DOT, 14.0, p.red))
+                        .border_color(p.border_subtle)
+                        .text_color(p.text_primary)
+                        .hover(|s| s.bg(p.bg_hover))
+                        .child(icon(RECORD_DOT, 14.0, p.danger))
                         .child("Rec")
                 }
             })
@@ -405,15 +414,15 @@ impl MixerView {
                     .items_center()
                     .gap(px(5.0))
                     .rounded(px(RADIUS_CONTROL))
-                    .bg(p.elevated)
+                    .bg(p.bg_elevated)
                     .border_1()
-                    .border_color(p.hairline)
-                    .text_size(px(11.5))
+                    .border_color(p.border_subtle)
+                    .text_size(px(TEXT_CAPTION))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(p.ink)
+                    .text_color(p.text_primary)
                     .cursor_pointer()
-                    .hover(|s| s.bg(p.hover))
-                    .child(icon(SLIDERS, 16.0, p.blue))
+                    .hover(|s| s.bg(p.bg_hover))
+                    .child(icon(SLIDERS, 16.0, p.accent))
                     .child("A2–B2"),
                 PopoverKind::VoicemeeterOutputs,
                 cx,
@@ -438,9 +447,9 @@ impl MixerView {
             .flex_row()
             .items_center()
             .gap(px(12.0))
-            .bg(p.titlebar)
+            .bg(p.bg_sidebar)
             .border_t_1()
-            .border_color(p.hairline)
+            .border_color(p.border_subtle)
             .child(my_mix_section)
             .child(dock_separator(&p))
             .child(stream_section)

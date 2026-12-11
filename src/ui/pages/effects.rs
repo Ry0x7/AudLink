@@ -25,23 +25,28 @@ use crate::domain::models::{
     MIN_SPATIAL_WIDTH,
 };
 use crate::dsp::evaluate_eq_response_db;
-use crate::ui::app_logo::channel_avatar;
-use crate::ui::controls::{
+use crate::ui::components::app_avatar::channel_avatar;
+use crate::ui::components::controls::{
     button, gated_skeleton_rows, icon_button, segmented, segmented_compact, switch, text_input,
     toggle_pill, TextFieldId, ViewAction,
 };
-use crate::ui::fx_sheet::{next_hz, next_linear, param_slider_row};
-use crate::ui::icons::{
+use crate::ui::components::meter_bar::gr_bar;
+use crate::ui::components::spectrum_view::paint_spectrum_bands;
+use crate::ui::design::icons::{
     icon, ARROW_DOWN, ARROW_UP, EQ_BANDS, GLOBE, MICROPHONE, PLUG, PLUS, REFRESH, SEARCH, SLIDERS,
     SPARKLES, TRASH,
 };
-use crate::ui::meter_bar::gr_bar;
-use crate::ui::mixer_view::{clamp_scroll_y, MixerView};
-use crate::ui::spectrum_view::paint_spectrum_bands;
-use crate::ui::theme::{
-    alpha, format_db, format_hz, format_ratio, hz_to_ratio, range_to_ratio, ratio_to_hz,
-    tabular_nums, Palette, RADIUS_CARD, RADIUS_CONTROL, RADIUS_PILL,
+use crate::ui::design::theme::{alpha, Palette};
+use crate::ui::design::tokens::{RADIUS_CARD, RADIUS_CONTROL, RADIUS_PILL};
+use crate::ui::design::typography::{
+    tabular_nums, MONO_FONT_FAMILY, TEXT_BODY, TEXT_CAPTION, TEXT_CONTROL, TEXT_PAGE_TITLE,
+    TEXT_SECTION,
 };
+use crate::ui::model::{
+    format_db, format_hz, format_ratio, hz_to_ratio, range_to_ratio, ratio_to_hz,
+};
+use crate::ui::overlays::fx_sheet::{next_hz, next_linear, param_slider_row};
+use crate::ui::state::{clamp_scroll_y, MixerView};
 
 const EQ_MIN_DB: f32 = -18.0;
 const EQ_MAX_DB: f32 = 18.0;
@@ -339,9 +344,9 @@ fn active_fx_stage_count(ch: &ChannelState) -> usize {
 
 fn format_pill(fmt: PluginFormat, p: &Palette) -> Div {
     let (label, tint) = match fmt {
-        PluginFormat::Vst3 => ("VST3", p.blue),
-        PluginFormat::Vst2 => ("VST2", p.amber),
-        PluginFormat::Clap => ("CLAP", p.mint),
+        PluginFormat::Vst3 => ("VST3", p.accent),
+        PluginFormat::Vst2 => ("VST2", p.warn),
+        PluginFormat::Clap => ("CLAP", p.success),
     };
     div()
         .px(px(6.0))
@@ -395,10 +400,10 @@ pub(crate) fn render_input_mode_selector(
                         .flex()
                         .items_center()
                         .gap(px(7.0))
-                        .child(icon(MICROPHONE, 14.0, p.blue))
+                        .child(icon(MICROPHONE, 14.0, p.accent))
                         .child(
                             div()
-                                .text_size(px(12.5))
+                                .text_size(px(TEXT_CONTROL))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .child("Input Channel"),
                         ),
@@ -433,8 +438,8 @@ pub(crate) fn render_input_mode_selector(
         )
         .child(
             div()
-                .text_size(px(11.0))
-                .text_color(p.ink3)
+                .text_size(px(TEXT_CAPTION))
+                .text_color(p.text_muted)
                 .child("Focusrite / 2-ch USB interfaces: pick Ch 1 (XLR) to mirror your mic cleanly and mute unplugged Ch 2 Hi-Z static."),
         )
 }
@@ -443,9 +448,9 @@ fn fx_card(p: &Palette) -> Div {
     div()
         .p(px(14.0))
         .rounded(px(RADIUS_CARD))
-        .bg(p.card)
+        .bg(p.bg_surface)
         .border_1()
-        .border_color(p.hairline)
+        .border_color(p.border_default)
         .flex()
         .flex_col()
         .gap(px(10.0))
@@ -468,7 +473,7 @@ impl MixerView {
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_color(p.ink2)
+                .text_color(p.text_secondary)
                 .child("Create a channel in Mixer to configure Effects & Plugins.");
         };
 
@@ -489,14 +494,14 @@ impl MixerView {
                     .gap(px(10.0))
                     .child(
                         div()
-                            .size(px(36.0))
+                            .size(px(38.0))
                             .flex_none()
                             .flex()
                             .items_center()
                             .justify_center()
-                            .rounded(px(9.0))
-                            .bg(alpha(p.blue, 0.14))
-                            .child(icon(EQ_BANDS, 18.0, p.blue)),
+                            .rounded(px(RADIUS_CARD))
+                            .bg(p.accent_subtle)
+                            .child(icon(EQ_BANDS, 20.0, p.accent)),
                     )
                     .child(
                         div()
@@ -505,14 +510,14 @@ impl MixerView {
                             .gap(px(2.0))
                             .child(
                                 div()
-                                    .text_size(px(17.0))
+                                    .text_size(px(TEXT_PAGE_TITLE))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child(format!("Effects & Plugins · {}", ch.name)),
                             )
                             .child(
                                 div()
-                                    .text_size(px(12.0))
-                                    .text_color(p.ink2)
+                                    .text_size(px(TEXT_CONTROL))
+                                    .text_color(p.text_secondary)
                                     .child("8-band parametric EQ, RNNoise, dynamics, Intellipan, and native VST3/VST2/CLAP rack"),
                             ),
                     ),
@@ -524,15 +529,15 @@ impl MixerView {
                     .gap(px(10.0))
                     .child(
                         div()
-                            .text_size(px(12.0))
+                            .text_size(px(TEXT_CONTROL))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(if fx_on { p.ink } else { p.ink3 })
+                            .text_color(if fx_on { p.text_primary } else { p.text_muted })
                             .child(if fx_on { "DSP Active" } else { "DSP Bypassed" }),
                     )
                     .child(switch(
                         "eff-master-sw",
                         fx_on,
-                        p.blue,
+                        p.accent,
                         &p,
                         cx,
                         move |view, cx| view.toggle_fx_bypass(id, cx),
@@ -598,11 +603,21 @@ impl MixerView {
                     .items_center()
                     .gap(px(8.0))
                     .rounded(px(RADIUS_CONTROL + 2.0))
-                    .bg(if active { alpha(p.blue, 0.16) } else { p.card })
+                    .bg(if active {
+                        alpha(p.accent, 0.16)
+                    } else {
+                        p.bg_surface
+                    })
                     .border_1()
-                    .border_color(if active { p.blue } else { p.hairline })
+                    .border_color(if active { p.accent } else { p.border_subtle })
                     .cursor_pointer()
-                    .hover(|s| s.bg(if active { alpha(p.blue, 0.2) } else { p.hover }))
+                    .hover(|s| {
+                        s.bg(if active {
+                            alpha(p.accent, 0.2)
+                        } else {
+                            p.bg_hover
+                        })
+                    })
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |view, _, _, cx| {
                         view.select_effects_channel(cid, cx);
@@ -612,13 +627,17 @@ impl MixerView {
                         div()
                             .max_w(px(120.0))
                             .truncate()
-                            .text_size(px(12.5))
+                            .text_size(px(TEXT_CONTROL))
                             .font_weight(if active {
                                 FontWeight::SEMIBOLD
                             } else {
                                 FontWeight::MEDIUM
                             })
-                            .text_color(if active { p.ink } else { p.ink2 })
+                            .text_color(if active {
+                                p.text_primary
+                            } else {
+                                p.text_secondary
+                            })
                             .child(ch.name.clone()),
                     )
                     .when(count > 0, |d| {
@@ -629,11 +648,12 @@ impl MixerView {
                                 .flex()
                                 .items_center()
                                 .rounded(px(RADIUS_PILL))
-                                .bg(if active { p.blue } else { p.elevated })
+                                .bg(if active { p.accent } else { p.bg_elevated })
                                 .text_size(px(10.0))
+                                .font_family(MONO_FONT_FAMILY)
                                 .font_features(tabular_nums())
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(if active { p.white } else { p.ink2 })
+                                .text_color(if active { p.white } else { p.text_secondary })
                                 .child(format!("{count} FX")),
                         )
                     }),
@@ -661,7 +681,7 @@ impl MixerView {
                 )
                 .h(px(24.0))
                 .px(px(9.0))
-                .text_size(px(11.0))
+                .text_size(px(TEXT_CAPTION))
                 .on_click(cx.listener(move |view, _, _, cx| {
                     let target = preset.to_eq_config();
                     view.mutate_channel_dsp(id, |d| d.eq = target, cx);
@@ -686,12 +706,12 @@ impl MixerView {
             .w_full()
             .h(px(210.0))
             .rounded(px(RADIUS_CONTROL + 2.0))
-            .bg(p.inset)
+            .bg(p.bg_inset)
             .border_1()
             .border_color(if eq.enabled {
-                alpha(p.blue, 0.35)
+                alpha(p.accent, 0.35)
             } else {
-                p.hairline
+                p.border_subtle
             })
             .overflow_hidden()
             .cursor_pointer()
@@ -712,9 +732,9 @@ impl MixerView {
                             b,
                             &spectrum_for_paint,
                             if eq_for_paint.enabled {
-                                p_paint.blue
+                                p_paint.accent
                             } else {
-                                p_paint.mint
+                                p_paint.success
                             },
                             &p_paint,
                             false,
@@ -727,16 +747,16 @@ impl MixerView {
                             let x = ox + eq_freq_to_norm_x(hz) * w;
                             window.paint_quad(fill(
                                 bounds(point(px(x), px(oy)), size(px(1.0), px(h))),
-                                p_paint.subtle,
+                                p_paint.bg_subtle,
                             ));
                         }
                         // Horizontal dB grid lines (0 dB stronger)
                         for &db in &EQ_GRID_DB {
                             let y = oy + eq_db_to_norm_y(db) * h;
                             let color = if db == 0.0 {
-                                p_paint.hairline
+                                p_paint.border_subtle
                             } else {
-                                p_paint.subtle
+                                p_paint.bg_subtle
                             };
                             window.paint_quad(fill(
                                 bounds(point(px(ox), px(y)), size(px(w), px(1.0))),
@@ -756,9 +776,9 @@ impl MixerView {
                         }
 
                         let curve_color = if eq_for_paint.enabled {
-                            p_paint.blue
+                            p_paint.accent
                         } else {
-                            p_paint.ink3
+                            p_paint.text_muted
                         };
                         let zero_y = oy + eq_db_to_norm_y(0.0) * h;
 
@@ -799,36 +819,24 @@ impl MixerView {
                     .left(px(8.0))
                     .top(px(6.0))
                     .text_size(px(10.0))
+                    .font_family(MONO_FONT_FAMILY)
                     .font_features(tabular_nums())
-                    .text_color(p.ink3)
+                    .text_color(p.text_muted)
                     .child("+18 dB"),
             )
             .child(
                 div()
                     .absolute()
-                    .left(px(8.0))
+                    .left(px(6.0))
                     .bottom(px(6.0))
+                    .px(px(2.0))
+                    .rounded(px(3.0))
+                    .bg(alpha(p.bg_inset, 0.85))
                     .text_size(px(10.0))
+                    .font_family(MONO_FONT_FAMILY)
                     .font_features(tabular_nums())
-                    .text_color(p.ink3)
+                    .text_color(p.text_muted)
                     .child("-18 dB"),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .left(px(54.0))
-                    .bottom(px(6.0))
-                    .right(px(10.0))
-                    .flex()
-                    .justify_between()
-                    .text_size(px(10.0))
-                    .font_features(tabular_nums())
-                    .text_color(p.ink3)
-                    .child("50 Hz")
-                    .child("250 Hz")
-                    .child("1 kHz")
-                    .child("4 kHz")
-                    .child("16 kHz"),
             )
             // 8 band nodes positioned over the canvas
             .children((0..EQ_BAND_COUNT).map(|idx| {
@@ -837,11 +845,11 @@ impl MixerView {
                 let ny = eq_db_to_norm_y(b.gain_db);
                 let is_sel = idx == sel_band;
                 let node_bg = if !eq.enabled || !b.enabled {
-                    p.ink3
+                    p.text_muted
                 } else if is_sel {
-                    p.blue
+                    p.accent
                 } else {
-                    p.mint
+                    p.success
                 };
                 div()
                     .absolute()
@@ -861,7 +869,7 @@ impl MixerView {
                             .rounded(px(RADIUS_PILL))
                             .bg(node_bg)
                             .border_2()
-                            .border_color(if is_sel { p.white } else { p.card })
+                            .border_color(if is_sel { p.white } else { p.bg_surface })
                             .text_size(px(9.5))
                             .font_weight(FontWeight::BOLD)
                             .text_color(p.white)
@@ -945,18 +953,18 @@ impl MixerView {
                     .py(px(6.0))
                     .rounded(px(RADIUS_CONTROL))
                     .bg(if selected {
-                        alpha(p.blue, 0.16)
+                        alpha(p.accent, 0.16)
                     } else {
-                        p.inset
+                        p.bg_inset
                     })
                     .border_1()
-                    .border_color(if selected { p.blue } else { p.subtle })
+                    .border_color(if selected { p.accent } else { p.bg_subtle })
                     .cursor_pointer()
                     .hover(|s| {
                         s.bg(if selected {
-                            alpha(p.blue, 0.2)
+                            alpha(p.accent, 0.2)
                         } else {
-                            p.hover
+                            p.bg_hover
                         })
                     })
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -976,18 +984,22 @@ impl MixerView {
                                 div()
                                     .text_size(px(10.5))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(if b.enabled { p.ink } else { p.ink3 })
+                                    .text_color(if b.enabled {
+                                        p.text_primary
+                                    } else {
+                                        p.text_muted
+                                    })
                                     .child(format!("B{}", idx + 1)),
                             )
                             .child(div().size(px(5.0)).rounded(px(RADIUS_PILL)).bg(
                                 if b.enabled && eq.enabled {
                                     if selected {
-                                        p.blue
+                                        p.accent
                                     } else {
-                                        p.mint
+                                        p.success
                                     }
                                 } else {
-                                    p.ink3
+                                    p.text_muted
                                 },
                             )),
                     )
@@ -995,21 +1007,23 @@ impl MixerView {
                         div()
                             .truncate()
                             .text_size(px(10.5))
+                            .font_family(MONO_FONT_FAMILY)
                             .font_features(tabular_nums())
-                            .text_color(p.ink2)
+                            .text_color(p.text_secondary)
                             .child(format_hz(b.freq_hz)),
                     )
                     .child(
                         div()
                             .text_size(px(10.5))
+                            .font_family(MONO_FONT_FAMILY)
                             .font_features(tabular_nums())
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(if b.gain_db.abs() < 0.05 {
-                                p.ink3
+                                p.text_muted
                             } else if b.gain_db > 0.0 {
-                                p.mint
+                                p.success
                             } else {
-                                p.amber
+                                p.warn
                             })
                             .child(format_db(b.gain_db)),
                     ),
@@ -1029,7 +1043,7 @@ impl MixerView {
                     ElementId::Name(format!("eq-kind-{kind:?}").into()),
                     lbl,
                     band.kind == kind,
-                    p.blue,
+                    p.accent,
                     p,
                 )
                 .on_click(cx.listener(move |view, _, _, cx| {
@@ -1041,9 +1055,9 @@ impl MixerView {
         let band_editor = div()
             .p(px(12.0))
             .rounded(px(RADIUS_CONTROL))
-            .bg(p.inset)
+            .bg(p.bg_inset)
             .border_1()
-            .border_color(p.subtle)
+            .border_color(p.bg_subtle)
             .flex()
             .flex_col()
             .gap(px(8.0))
@@ -1060,7 +1074,7 @@ impl MixerView {
                             .gap(px(8.0))
                             .child(
                                 div()
-                                    .text_size(px(12.0))
+                                    .text_size(px(TEXT_CONTROL))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child(format!("Band {} Controls", sel_band + 1)),
                             )
@@ -1073,14 +1087,14 @@ impl MixerView {
                             .gap(px(6.0))
                             .child(
                                 div()
-                                    .text_size(px(11.0))
-                                    .text_color(p.ink3)
+                                    .text_size(px(TEXT_CAPTION))
+                                    .text_color(p.text_muted)
                                     .child(if band.enabled { "Active" } else { "Bypassed" }),
                             )
                             .child(switch(
                                 ElementId::Name(format!("eq-band-en-{sel_band}").into()),
                                 band.enabled,
-                                p.blue,
+                                p.accent,
                                 p,
                                 cx,
                                 move |view, cx| {
@@ -1106,7 +1120,7 @@ impl MixerView {
                         "Gain",
                         format_db(band.gain_db),
                         range_to_ratio(band.gain_db, MIN_EQ_GAIN_DB, MAX_EQ_GAIN_DB),
-                        p.mint,
+                        p.success,
                         p,
                         cx,
                         move |view, input, cx| {
@@ -1132,7 +1146,7 @@ impl MixerView {
                         "Freq",
                         format_hz(band.freq_hz),
                         hz_to_ratio(band.freq_hz, MIN_EQ_FREQ_HZ, MAX_EQ_FREQ_HZ),
-                        p.blue,
+                        p.accent,
                         p,
                         cx,
                         move |view, input, cx| {
@@ -1157,7 +1171,7 @@ impl MixerView {
                         "Q",
                         format!("{:.2}", band.q),
                         range_to_ratio(band.q, MIN_EQ_Q, MAX_EQ_Q),
-                        p.amber,
+                        p.warn,
                         p,
                         cx,
                         move |view, input, cx| {
@@ -1193,7 +1207,7 @@ impl MixerView {
                     .child(switch(
                         "eq-hpf-sw",
                         hpf.enabled,
-                        p.blue,
+                        p.accent,
                         p,
                         cx,
                         move |view, cx| {
@@ -1211,7 +1225,7 @@ impl MixerView {
                     ))
                     .child(
                         div()
-                            .text_size(px(12.0))
+                            .text_size(px(TEXT_CONTROL))
                             .font_weight(FontWeight::MEDIUM)
                             .child("High-Pass Rumble Filter"),
                     ),
@@ -1221,7 +1235,7 @@ impl MixerView {
                 "Cutoff",
                 format_hz(hpf.freq_hz),
                 hz_to_ratio(hpf.freq_hz, HPF_MIN_HZ, HPF_MAX_HZ),
-                p.blue,
+                p.accent,
                 p,
                 cx,
                 move |view, input, cx| {
@@ -1255,14 +1269,14 @@ impl MixerView {
                             .gap(px(10.0))
                             .child(
                                 div()
-                                    .text_size(px(14.0))
+                                    .text_size(px(TEXT_SECTION))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child("8-Band Visual Equalizer"),
                             )
                             .child(switch(
                                 "eq-master-sw",
                                 eq.enabled,
-                                p.blue,
+                                p.accent,
                                 p,
                                 cx,
                                 move |view, cx| {
@@ -1276,7 +1290,29 @@ impl MixerView {
                     )
                     .child(preset_row),
             )
-            .child(graph)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(graph)
+                    // Frequency axis in its own footer row, clear of the plot and dB captions.
+                    .child(
+                        div()
+                            .flex()
+                            .justify_between()
+                            .px(px(8.0))
+                            .text_size(px(10.0))
+                            .font_family(MONO_FONT_FAMILY)
+                            .font_features(tabular_nums())
+                            .text_color(p.text_muted)
+                            .child("50 Hz")
+                            .child("250 Hz")
+                            .child("1 kHz")
+                            .child("4 kHz")
+                            .child("16 kHz"),
+                    ),
+            )
             .child(band_strip)
             .child(band_editor)
             .child(hpf_row)
@@ -1306,12 +1342,12 @@ impl MixerView {
                     ElementId::Name(format!("eff-vpre-{preset:?}").into()),
                     label,
                     active,
-                    p.blue,
+                    p.accent,
                     p,
                 )
                 .h(px(28.0))
                 .px(px(12.0))
-                .text_size(px(12.0))
+                .text_size(px(TEXT_CONTROL))
                 .on_click(cx.listener(move |view, _, _, cx| {
                     view.apply_voice_preset(id, preset, cx);
                 })),
@@ -1329,18 +1365,18 @@ impl MixerView {
                             .flex()
                             .items_center()
                             .gap(px(8.0))
-                            .child(icon(SPARKLES, 15.0, p.blue))
+                            .child(icon(SPARKLES, 15.0, p.accent))
                             .child(
                                 div()
-                                    .text_size(px(13.5))
+                                    .text_size(px(TEXT_SECTION))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child("Voice Chain Presets"),
                             ),
                     )
                     .child(
                         div()
-                            .text_size(px(11.0))
-                            .text_color(p.ink3)
+                            .text_size(px(TEXT_CAPTION))
+                            .text_color(p.text_muted)
                             .child("One-click studio vocal chains (EQ + Dynamics + RNNoise)"),
                     ),
             )
@@ -1363,21 +1399,21 @@ impl MixerView {
                             .gap(px(2.0))
                             .child(
                                 div()
-                                    .text_size(px(13.0))
+                                    .text_size(px(TEXT_CONTROL))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child("RNNoise Neural Suppression"),
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.0))
-                                    .text_color(p.ink3)
+                                    .text_size(px(TEXT_CAPTION))
+                                    .text_color(p.text_muted)
                                     .child("Real-time AI removal of fans, AC, and keyboard noise"),
                             ),
                     )
                     .child(switch(
                         "eff-rnnoise-sw",
                         ns.enabled,
-                        p.mint,
+                        p.success,
                         p,
                         cx,
                         move |view, cx| {
@@ -1394,7 +1430,7 @@ impl MixerView {
                 "Strength",
                 format!("{ns_pct}%"),
                 ns.strength,
-                p.mint,
+                p.success,
                 p,
                 cx,
                 move |view, input, cx| {
@@ -1416,119 +1452,123 @@ impl MixerView {
             ));
 
         // De-Esser
-        let de_esser_card =
-            fx_card(p)
-                .flex_1()
-                .min_w(px(0.0))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(2.0))
-                                .child(
-                                    div()
-                                        .text_size(px(13.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .child("De-Esser (4:1 Split-Band)"),
-                                )
-                                .child(div().text_size(px(11.0)).text_color(p.ink3).child(
-                                    "Tames harsh S / T sibilance without dulling voice body",
-                                )),
-                        )
-                        .child(switch(
-                            "eff-deesser-sw",
-                            de.enabled,
-                            p.amber,
-                            p,
-                            cx,
-                            move |view, cx| {
-                                view.mutate_channel_dsp(
-                                    id,
-                                    |d| d.de_esser.enabled = !d.de_esser.enabled,
-                                    cx,
-                                );
-                            },
-                        )),
-                )
-                .child(param_slider_row(
-                    "eff-deesser-hz",
-                    "Freq",
-                    format_hz(de.freq_hz),
-                    hz_to_ratio(de.freq_hz, DEESSER_MIN_HZ, DEESSER_MAX_HZ),
-                    p.amber,
-                    p,
-                    cx,
-                    move |view, input, cx| {
-                        view.mutate_channel_dsp(
-                            id,
-                            |d| {
-                                d.de_esser.freq_hz = next_hz(
-                                    input,
-                                    d.de_esser.freq_hz,
-                                    DEESSER_MIN_HZ,
-                                    DEESSER_MAX_HZ,
-                                    6_500.0,
-                                );
-                            },
-                            cx,
-                        );
-                    },
-                ))
-                .child(param_slider_row(
-                    "eff-deesser-th",
-                    "Threshold",
-                    format_db(de.threshold_db),
-                    range_to_ratio(de.threshold_db, DEESSER_MIN_TH_DB, DEESSER_MAX_TH_DB),
-                    p.amber,
-                    p,
-                    cx,
-                    move |view, input, cx| {
-                        view.mutate_channel_dsp(
-                            id,
-                            |d| {
-                                d.de_esser.threshold_db = next_linear(
-                                    input,
-                                    d.de_esser.threshold_db,
-                                    DEESSER_MIN_TH_DB,
-                                    DEESSER_MAX_TH_DB,
-                                    1.0,
-                                    -24.0,
-                                );
-                            },
-                            cx,
-                        );
-                    },
-                ))
-                .child(param_slider_row(
-                    "eff-deesser-rng",
-                    "Max Cut",
-                    format_db(-de.range_db),
-                    range_to_ratio(de.range_db, DEESSER_MIN_RANGE_DB, DEESSER_MAX_RANGE_DB),
-                    p.amber,
-                    p,
-                    cx,
-                    move |view, input, cx| {
-                        view.mutate_channel_dsp(
-                            id,
-                            |d| {
-                                d.de_esser.range_db = next_linear(
-                                    input,
-                                    d.de_esser.range_db,
-                                    DEESSER_MIN_RANGE_DB,
-                                    DEESSER_MAX_RANGE_DB,
-                                    0.5,
-                                    6.0,
-                                );
-                            },
-                            cx,
-                        );
-                    },
-                ));
+        let de_esser_card = fx_card(p)
+            .flex_1()
+            .min_w(px(0.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_size(px(TEXT_CONTROL))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("De-Esser (4:1 Split-Band)"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(TEXT_CAPTION))
+                                    .text_color(p.text_muted)
+                                    .child(
+                                        "Tames harsh S / T sibilance without dulling voice body",
+                                    ),
+                            ),
+                    )
+                    .child(switch(
+                        "eff-deesser-sw",
+                        de.enabled,
+                        p.warn,
+                        p,
+                        cx,
+                        move |view, cx| {
+                            view.mutate_channel_dsp(
+                                id,
+                                |d| d.de_esser.enabled = !d.de_esser.enabled,
+                                cx,
+                            );
+                        },
+                    )),
+            )
+            .child(param_slider_row(
+                "eff-deesser-hz",
+                "Freq",
+                format_hz(de.freq_hz),
+                hz_to_ratio(de.freq_hz, DEESSER_MIN_HZ, DEESSER_MAX_HZ),
+                p.warn,
+                p,
+                cx,
+                move |view, input, cx| {
+                    view.mutate_channel_dsp(
+                        id,
+                        |d| {
+                            d.de_esser.freq_hz = next_hz(
+                                input,
+                                d.de_esser.freq_hz,
+                                DEESSER_MIN_HZ,
+                                DEESSER_MAX_HZ,
+                                6_500.0,
+                            );
+                        },
+                        cx,
+                    );
+                },
+            ))
+            .child(param_slider_row(
+                "eff-deesser-th",
+                "Threshold",
+                format_db(de.threshold_db),
+                range_to_ratio(de.threshold_db, DEESSER_MIN_TH_DB, DEESSER_MAX_TH_DB),
+                p.warn,
+                p,
+                cx,
+                move |view, input, cx| {
+                    view.mutate_channel_dsp(
+                        id,
+                        |d| {
+                            d.de_esser.threshold_db = next_linear(
+                                input,
+                                d.de_esser.threshold_db,
+                                DEESSER_MIN_TH_DB,
+                                DEESSER_MAX_TH_DB,
+                                1.0,
+                                -24.0,
+                            );
+                        },
+                        cx,
+                    );
+                },
+            ))
+            .child(param_slider_row(
+                "eff-deesser-rng",
+                "Max Cut",
+                format_db(-de.range_db),
+                range_to_ratio(de.range_db, DEESSER_MIN_RANGE_DB, DEESSER_MAX_RANGE_DB),
+                p.warn,
+                p,
+                cx,
+                move |view, input, cx| {
+                    view.mutate_channel_dsp(
+                        id,
+                        |d| {
+                            d.de_esser.range_db = next_linear(
+                                input,
+                                d.de_esser.range_db,
+                                DEESSER_MIN_RANGE_DB,
+                                DEESSER_MAX_RANGE_DB,
+                                0.5,
+                                6.0,
+                            );
+                        },
+                        cx,
+                    );
+                },
+            ));
 
         // Noise Gate
         let gate_card = fx_card(p)
@@ -1546,7 +1586,7 @@ impl MixerView {
                             .gap(px(8.0))
                             .child(
                                 div()
-                                    .text_size(px(13.0))
+                                    .text_size(px(TEXT_CONTROL))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child("Noise Gate"),
                             )
@@ -1558,20 +1598,21 @@ impl MixerView {
                                     .items_center()
                                     .gap(px(4.0))
                                     .rounded(px(RADIUS_PILL))
-                                    .bg(p.inset)
-                                    .child(
-                                        div()
-                                            .size(px(5.0))
-                                            .rounded(px(RADIUS_PILL))
-                                            .bg(if reading.gate_open { p.mint } else { p.ink3 }),
-                                    )
+                                    .bg(p.bg_inset)
+                                    .child(div().size(px(5.0)).rounded(px(RADIUS_PILL)).bg(
+                                        if reading.gate_open {
+                                            p.success
+                                        } else {
+                                            p.text_muted
+                                        },
+                                    ))
                                     .child(
                                         div()
                                             .text_size(px(10.5))
                                             .text_color(if reading.gate_open {
-                                                p.mint
+                                                p.success
                                             } else {
-                                                p.ink3
+                                                p.text_muted
                                             })
                                             .child(if reading.gate_open {
                                                 "Open"
@@ -1584,7 +1625,7 @@ impl MixerView {
                     .child(switch(
                         "eff-gate-sw",
                         gate.enabled,
-                        p.mint,
+                        p.success,
                         p,
                         cx,
                         move |view, cx| {
@@ -1605,7 +1646,7 @@ impl MixerView {
                     MIN_GATE_THRESHOLD_DB,
                     MAX_GATE_THRESHOLD_DB,
                 ),
-                p.mint,
+                p.success,
                 p,
                 cx,
                 move |view, input, cx| {
@@ -1630,7 +1671,7 @@ impl MixerView {
                 "Release",
                 format!("{:.0} ms", gate.release_ms),
                 range_to_ratio(gate.release_ms, MIN_GATE_RELEASE_MS, MAX_GATE_RELEASE_MS),
-                p.mint,
+                p.success,
                 p,
                 cx,
                 move |view, input, cx| {
@@ -1662,14 +1703,14 @@ impl MixerView {
                     .justify_between()
                     .child(
                         div()
-                            .text_size(px(13.0))
+                            .text_size(px(TEXT_CONTROL))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child("Compressor"),
                     )
                     .child(switch(
                         "eff-comp-sw",
                         comp.enabled,
-                        p.blue,
+                        p.accent,
                         p,
                         cx,
                         move |view, cx| {
@@ -1690,7 +1731,7 @@ impl MixerView {
                     MIN_COMP_THRESHOLD_DB,
                     MAX_COMP_THRESHOLD_DB,
                 ),
-                p.blue,
+                p.accent,
                 p,
                 cx,
                 move |view, input, cx| {
@@ -1715,7 +1756,7 @@ impl MixerView {
                 "Ratio",
                 format_ratio(comp.ratio),
                 range_to_ratio(comp.ratio, MIN_COMP_RATIO, MAX_COMP_RATIO),
-                p.blue,
+                p.accent,
                 p,
                 cx,
                 move |view, input, cx| {
@@ -1740,7 +1781,7 @@ impl MixerView {
                 "Makeup",
                 format_db(comp.makeup_gain_db),
                 range_to_ratio(comp.makeup_gain_db, MIN_COMP_MAKEUP_DB, MAX_COMP_MAKEUP_DB),
-                p.blue,
+                p.accent,
                 p,
                 cx,
                 move |view, input, cx| {
@@ -1768,8 +1809,8 @@ impl MixerView {
                     .child(
                         div()
                             .w(px(64.0))
-                            .text_size(px(11.0))
-                            .text_color(p.ink3)
+                            .text_size(px(TEXT_CAPTION))
+                            .text_color(p.text_muted)
                             .child("Reduction"),
                     )
                     .child(
@@ -1781,9 +1822,10 @@ impl MixerView {
                         div()
                             .w(px(58.0))
                             .text_right()
-                            .text_size(px(11.0))
+                            .text_size(px(TEXT_CAPTION))
+                            .font_family(MONO_FONT_FAMILY)
                             .font_features(tabular_nums())
-                            .text_color(p.amber)
+                            .text_color(p.warn)
                             .child(format!("-{:.1} dB", reading.comp_gain_reduction_db.abs())),
                     ),
             );
@@ -1797,14 +1839,14 @@ impl MixerView {
                     .justify_between()
                     .child(
                         div()
-                            .text_size(px(13.0))
+                            .text_size(px(TEXT_CONTROL))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child("Brickwall Limiter"),
                     )
                     .child(switch(
                         "eff-lim-sw",
                         lim.enabled,
-                        p.amber,
+                        p.warn,
                         p,
                         cx,
                         move |view, cx| {
@@ -1825,7 +1867,7 @@ impl MixerView {
                     MIN_LIMITER_CEILING_DB,
                     MAX_LIMITER_CEILING_DB,
                 ),
-                p.amber,
+                p.warn,
                 p,
                 cx,
                 move |view, input, cx| {
@@ -1882,7 +1924,7 @@ impl MixerView {
                             )
                             .child(lim_card),
                     )
-                    .child(self.render_intellipan_card(ch, p, cx).bg(p.card)),
+                    .child(self.render_intellipan_card(ch, p, cx).bg(p.bg_surface)),
             )
     }
 
@@ -1896,9 +1938,9 @@ impl MixerView {
         let sp = ch.dsp_chain.spatial;
         let mode = sp.mode;
         let active_accent = match mode {
-            SpatialMode::Orbit8D => p.mint,
-            SpatialMode::Spatial3D => p.blue,
-            SpatialMode::Off => p.ink3,
+            SpatialMode::Orbit8D => p.success,
+            SpatialMode::Spatial3D => p.accent,
+            SpatialMode::Off => p.text_muted,
         };
 
         let make_mode = |target: SpatialMode| -> ViewAction {
@@ -1935,7 +1977,7 @@ impl MixerView {
                     .child(icon(GLOBE, 16.0, active_accent))
                     .child(
                         div()
-                            .text_size(px(14.0))
+                            .text_size(px(TEXT_BODY))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child("Spatial Audio & 8D Audio"),
                     )
@@ -1947,21 +1989,22 @@ impl MixerView {
                             .items_center()
                             .rounded(px(RADIUS_PILL))
                             .bg(if mode == SpatialMode::Off {
-                                p.elevated
+                                p.bg_elevated
                             } else {
                                 alpha(active_accent, 0.14)
                             })
                             .border_1()
                             .border_color(if mode == SpatialMode::Off {
-                                p.subtle
+                                p.bg_subtle
                             } else {
                                 alpha(active_accent, 0.35)
                             })
                             .text_size(px(10.5))
+                            .font_family(MONO_FONT_FAMILY)
                             .font_features(tabular_nums())
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(if mode == SpatialMode::Off {
-                                p.ink3
+                                p.text_muted
                             } else {
                                 active_accent
                             })
@@ -1999,9 +2042,9 @@ impl MixerView {
                 preset,
                 SpatialPreset::Orbit8DSlow | SpatialPreset::Orbit8DClub
             ) {
-                p.mint
+                p.success
             } else {
-                p.blue
+                p.accent
             };
             preset_row = preset_row.child(
                 toggle_pill(
@@ -2013,7 +2056,7 @@ impl MixerView {
                 )
                 .h(px(26.0))
                 .px(px(10.0))
-                .text_size(px(11.5))
+                .text_size(px(TEXT_CAPTION))
                 .on_click(cx.listener(move |view, _, _, cx| {
                     view.apply_channel_spatial_preset(id, preset, cx);
                 })),
@@ -2037,10 +2080,10 @@ impl MixerView {
             .flex_none()
             .size(px(SPATIAL_RADAR_PX))
             .rounded(px(RADIUS_CARD))
-            .bg(p.inset)
+            .bg(p.bg_inset)
             .border_1()
             .border_color(if mode == SpatialMode::Off {
-                p.hairline
+                p.border_subtle
             } else {
                 alpha(active_accent, 0.42)
             })
@@ -2064,9 +2107,9 @@ impl MixerView {
                         // 3 concentric acoustic rings
                         for (idx, frac) in [0.36_f32, 0.68, 1.0].into_iter().enumerate() {
                             let color = if idx == 2 {
-                                p_paint.hairline
+                                p_paint.border_subtle
                             } else {
-                                p_paint.subtle
+                                p_paint.bg_subtle
                             };
                             paint_radar_circle(cx, cy, max_r * frac, 1.0, color, window);
                         }
@@ -2077,29 +2120,29 @@ impl MixerView {
                                 point(px(cx - max_r), px(cy - 0.5)),
                                 size(px(max_r * 2.0), px(1.0)),
                             ),
-                            p_paint.subtle,
+                            p_paint.bg_subtle,
                         ));
                         window.paint_quad(fill(
                             bounds(
                                 point(px(cx - 0.5), px(cy - max_r)),
                                 size(px(1.0), px(max_r * 2.0)),
                             ),
-                            p_paint.subtle,
+                            p_paint.bg_subtle,
                         ));
 
                         // Centered listener head + headphone earcup silhouette
-                        paint_radar_disc(cx, cy, 10.0, alpha(p_paint.elevated, 0.95), window);
-                        paint_radar_circle(cx, cy, 10.0, 1.25, p_paint.hairline, window);
+                        paint_radar_disc(cx, cy, 10.0, alpha(p_paint.bg_elevated, 0.95), window);
+                        paint_radar_circle(cx, cy, 10.0, 1.25, p_paint.border_subtle, window);
                         // Nose/front direction pip
-                        paint_radar_disc(cx, cy - 11.5, 2.2, p_paint.ink2, window);
+                        paint_radar_disc(cx, cy - 11.5, 2.2, p_paint.text_secondary, window);
                         // L/R earcup pads
                         window.paint_quad(fill(
                             bounds(point(px(cx - 13.0), px(cy - 4.5)), size(px(3.0), px(9.0))),
-                            p_paint.ink3,
+                            p_paint.text_muted,
                         ));
                         window.paint_quad(fill(
                             bounds(point(px(cx + 10.0), px(cy - 4.5)), size(px(3.0), px(9.0))),
-                            p_paint.ink3,
+                            p_paint.text_muted,
                         ));
 
                         match sp_paint.mode {
@@ -2115,10 +2158,10 @@ impl MixerView {
                                 ray.move_to(point(px(cx), px(cy)));
                                 ray.line_to(point(px(sx), px(sy)));
                                 if let Ok(path) = ray.build() {
-                                    window.paint_path(path, alpha(p_paint.blue, 0.55));
+                                    window.paint_path(path, alpha(p_paint.accent, 0.55));
                                 }
                                 // Soft spatial halo around source puck
-                                paint_radar_disc(sx, sy, 14.0, alpha(p_paint.blue, 0.16), window);
+                                paint_radar_disc(sx, sy, 14.0, alpha(p_paint.accent, 0.16), window);
                             }
                             SpatialMode::Orbit8D => {
                                 let orbit_r = (sp_paint.depth.clamp(0.32, 1.0)) * max_r;
@@ -2129,7 +2172,7 @@ impl MixerView {
                                             cy,
                                             orbit_r,
                                             2.0,
-                                            alpha(p_paint.mint, 0.78),
+                                            alpha(p_paint.success, 0.78),
                                             window,
                                         );
                                         // Static direction arrow at +45° (CW) or -45° (CCW)
@@ -2160,7 +2203,7 @@ impl MixerView {
                                         ));
                                         arrow.close();
                                         if let Ok(path) = arrow.build() {
-                                            window.paint_path(path, p_paint.mint);
+                                            window.paint_path(path, p_paint.success);
                                         }
                                     }
                                     OrbitPattern::PingPong => {
@@ -2180,20 +2223,20 @@ impl MixerView {
                                             }
                                         }
                                         if let Ok(path) = arc.build() {
-                                            window.paint_path(path, alpha(p_paint.mint, 0.82));
+                                            window.paint_path(path, alpha(p_paint.success, 0.82));
                                         }
                                         paint_radar_disc(
                                             cx - orbit_r,
                                             cy,
                                             4.0,
-                                            p_paint.mint,
+                                            p_paint.success,
                                             window,
                                         );
                                         paint_radar_disc(
                                             cx + orbit_r,
                                             cy,
                                             4.0,
-                                            p_paint.mint,
+                                            p_paint.success,
                                             window,
                                         );
                                     }
@@ -2216,8 +2259,9 @@ impl MixerView {
                     .flex()
                     .justify_center()
                     .text_size(px(9.5))
+                    .font_family(MONO_FONT_FAMILY)
                     .font_features(tabular_nums())
-                    .text_color(p.ink3)
+                    .text_color(p.text_muted)
                     .child("Front 0°"),
             )
             .child(
@@ -2229,8 +2273,9 @@ impl MixerView {
                     .flex()
                     .justify_center()
                     .text_size(px(9.5))
+                    .font_family(MONO_FONT_FAMILY)
                     .font_features(tabular_nums())
-                    .text_color(p.ink3)
+                    .text_color(p.text_muted)
                     .child("Back 180°"),
             )
             .child(
@@ -2242,8 +2287,9 @@ impl MixerView {
                     .flex()
                     .items_center()
                     .text_size(px(9.5))
+                    .font_family(MONO_FONT_FAMILY)
                     .font_features(tabular_nums())
-                    .text_color(p.ink3)
+                    .text_color(p.text_muted)
                     .child("L -90°"),
             )
             .child(
@@ -2255,8 +2301,9 @@ impl MixerView {
                     .flex()
                     .items_center()
                     .text_size(px(9.5))
+                    .font_family(MONO_FONT_FAMILY)
                     .font_features(tabular_nums())
-                    .text_color(p.ink3)
+                    .text_color(p.text_muted)
                     .child("R +90°"),
             )
             // Draggable source puck (Spatial 3D mode)
@@ -2275,7 +2322,7 @@ impl MixerView {
                                 .size(px(16.0))
                                 .flex_none()
                                 .rounded(px(RADIUS_PILL))
-                                .bg(p.blue)
+                                .bg(p.accent)
                                 .border_2()
                                 .border_color(p.white)
                                 .shadow_sm(),
@@ -2299,13 +2346,14 @@ impl MixerView {
                                 .flex()
                                 .items_center()
                                 .rounded(px(RADIUS_PILL))
-                                .bg(alpha(p.card, 0.92))
+                                .bg(alpha(p.bg_surface, 0.92))
                                 .border_1()
-                                .border_color(alpha(p.mint, 0.45))
+                                .border_color(alpha(p.success, 0.45))
                                 .text_size(px(10.0))
+                                .font_family(MONO_FONT_FAMILY)
                                 .font_features(tabular_nums())
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(p.mint)
+                                .text_color(p.success)
                                 .child(format!("{:.2} Hz", sp.orbit_rate_hz)),
                         ),
                 )
@@ -2385,7 +2433,7 @@ impl MixerView {
                     MIN_SPATIAL_AZIMUTH_DEG,
                     MAX_SPATIAL_AZIMUTH_DEG,
                 ),
-                p.blue,
+                p.accent,
                 p,
                 cx,
                 move |view, input, cx| {
@@ -2409,7 +2457,7 @@ impl MixerView {
                 "Width",
                 format!("{}%", (sp.width * 100.0).round() as u32),
                 range_to_ratio(sp.width, MIN_SPATIAL_WIDTH, MAX_SPATIAL_WIDTH),
-                p.blue,
+                p.accent,
                 p,
                 cx,
                 move |view, input, cx| {
@@ -2433,7 +2481,7 @@ impl MixerView {
                 "Room Depth",
                 format!("{}%", (sp.depth * 100.0).round() as u32),
                 range_to_ratio(sp.depth, MIN_SPATIAL_DEPTH, MAX_SPATIAL_DEPTH),
-                p.blue,
+                p.accent,
                 p,
                 cx,
                 move |view, input, cx| {
@@ -2457,7 +2505,7 @@ impl MixerView {
                 "Crossfeed",
                 format!("{}%", (sp.crossfeed * 100.0).round() as u32),
                 range_to_ratio(sp.crossfeed, MIN_SPATIAL_CROSSFEED, MAX_SPATIAL_CROSSFEED),
-                p.amber,
+                p.warn,
                 p,
                 cx,
                 move |view, input, cx| {
@@ -2485,7 +2533,7 @@ impl MixerView {
                     MIN_SPATIAL_ORBIT_RATE_HZ,
                     MAX_SPATIAL_ORBIT_RATE_HZ,
                 ),
-                p.mint,
+                p.success,
                 p,
                 cx,
                 move |view, input, cx| {
@@ -2519,8 +2567,8 @@ impl MixerView {
                             .gap(px(8.0))
                             .child(
                                 div()
-                                    .text_size(px(11.5))
-                                    .text_color(p.ink2)
+                                    .text_size(px(TEXT_CAPTION))
+                                    .text_color(p.text_secondary)
                                     .child("Orbit Pattern"),
                             )
                             .child(segmented_compact(
@@ -2553,14 +2601,14 @@ impl MixerView {
                             .gap(px(8.0))
                             .child(
                                 div()
-                                    .text_size(px(11.5))
-                                    .text_color(p.ink2)
+                                    .text_size(px(TEXT_CAPTION))
+                                    .text_color(p.text_secondary)
                                     .child("Bass Mono (<120 Hz)"),
                             )
                             .child(switch(
                                 "eff-sp-bass-mono",
                                 sp.bass_mono,
-                                p.blue,
+                                p.accent,
                                 p,
                                 cx,
                                 move |view, cx| {
@@ -2586,7 +2634,7 @@ impl MixerView {
                         .items_center()
                         .gap(px(6.0))
                         .child(radar)
-                        .child(div().text_size(px(10.5)).text_color(p.ink3).child(
+                        .child(div().text_size(px(10.5)).text_color(p.text_muted).child(
                             if mode == SpatialMode::Orbit8D {
                                 "Click ring to adjust room depth"
                             } else {
@@ -2617,10 +2665,10 @@ impl MixerView {
                     .flex()
                     .items_center()
                     .gap(px(8.0))
-                    .child(icon(PLUG, 16.0, p.blue))
+                    .child(icon(PLUG, 16.0, p.accent))
                     .child(
                         div()
-                            .text_size(px(14.0))
+                            .text_size(px(TEXT_BODY))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child("Native VST3 / VST2 / CLAP Plugin Rack"),
                     )
@@ -2631,10 +2679,11 @@ impl MixerView {
                             .flex()
                             .items_center()
                             .rounded(px(RADIUS_PILL))
-                            .bg(p.elevated)
+                            .bg(p.bg_elevated)
                             .text_size(px(10.5))
+                            .font_family(MONO_FONT_FAMILY)
                             .font_features(tabular_nums())
-                            .text_color(p.ink2)
+                            .text_color(p.text_secondary)
                             .child(format!("{} installed", catalog.len())),
                     ),
             )
@@ -2688,11 +2737,11 @@ impl MixerView {
                 .px(px(14.0))
                 .py(px(16.0))
                 .rounded(px(RADIUS_CONTROL))
-                .bg(p.inset)
+                .bg(p.bg_inset)
                 .border_1()
-                .border_color(p.subtle)
-                .text_size(px(12.0))
-                .text_color(p.ink3)
+                .border_color(p.bg_subtle)
+                .text_size(px(TEXT_CONTROL))
+                .text_color(p.text_muted)
                 .child("No audio plugins loaded on this channel. Click + Add Plugin to insert VST3, VST2, or CLAP effects.")
                 .into_any_element()
         } else {
@@ -2712,8 +2761,8 @@ impl MixerView {
                 .gap(px(6.0))
                 .child(
                     div()
-                        .text_size(px(11.5))
-                        .text_color(p.ink2)
+                        .text_size(px(TEXT_CAPTION))
+                        .text_color(p.text_secondary)
                         .child("Scanning VST3, VST2, and CLAP folders in background..."),
                 )
                 .child(gated_skeleton_rows("vst", 4, self.scan_nonce, p))
@@ -2745,12 +2794,12 @@ impl MixerView {
             .px(px(12.0))
             .py(px(8.0))
             .rounded(px(RADIUS_CONTROL))
-            .bg(p.inset)
+            .bg(p.bg_inset)
             .border_1()
             .border_color(if slot.enabled {
-                alpha(p.blue, 0.3)
+                alpha(p.accent, 0.3)
             } else {
-                p.subtle
+                p.bg_subtle
             })
             .flex()
             .items_center()
@@ -2758,15 +2807,16 @@ impl MixerView {
             .child(
                 div()
                     .w(px(18.0))
-                    .text_size(px(11.0))
+                    .text_size(px(TEXT_CAPTION))
+                    .font_family(MONO_FONT_FAMILY)
                     .font_features(tabular_nums())
-                    .text_color(p.ink3)
+                    .text_color(p.text_muted)
                     .child(format!("{}", idx + 1)),
             )
             .child(switch(
                 ElementId::Name(format!("plug-en-{slot_id}").into()),
                 slot.enabled,
-                p.blue,
+                p.accent,
                 p,
                 cx,
                 move |view, cx| view.toggle_channel_plugin(ch_id, slot_id, cx),
@@ -2777,9 +2827,13 @@ impl MixerView {
                     .flex_1()
                     .min_w(px(0.0))
                     .truncate()
-                    .text_size(px(12.5))
+                    .text_size(px(TEXT_CONTROL))
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(if slot.enabled { p.ink } else { p.ink3 })
+                    .text_color(if slot.enabled {
+                        p.text_primary
+                    } else {
+                        p.text_muted
+                    })
                     .child(slot.name.clone()),
             )
             .child(
@@ -2798,7 +2852,11 @@ impl MixerView {
                 icon_button(
                     ElementId::Name(format!("plug-up-{slot_id}").into()),
                     ARROW_UP,
-                    if idx > 0 { p.ink2 } else { p.ink3 },
+                    if idx > 0 {
+                        p.text_secondary
+                    } else {
+                        p.text_muted
+                    },
                     p,
                 )
                 .size(px(24.0))
@@ -2813,7 +2871,11 @@ impl MixerView {
                 icon_button(
                     ElementId::Name(format!("plug-dn-{slot_id}").into()),
                     ARROW_DOWN,
-                    if idx + 1 < total { p.ink2 } else { p.ink3 },
+                    if idx + 1 < total {
+                        p.text_secondary
+                    } else {
+                        p.text_muted
+                    },
                     p,
                 )
                 .size(px(24.0))
@@ -2828,11 +2890,11 @@ impl MixerView {
                 icon_button(
                     ElementId::Name(format!("plug-rm-{slot_id}").into()),
                     TRASH,
-                    p.ink3,
+                    p.text_muted,
                     p,
                 )
                 .size(px(24.0))
-                .hover(|s| s.bg(alpha(p.red, 0.14)))
+                .hover(|s| s.bg(alpha(p.danger, 0.14)))
                 .on_click(cx.listener(move |view, _, _, cx| {
                     view.remove_channel_plugin(ch_id, slot_id, cx);
                 })),
@@ -2856,7 +2918,7 @@ impl MixerView {
                     ElementId::Name(format!("plug-flt-{fmt:?}").into()),
                     label,
                     self.plugin_format_filter == fmt,
-                    p.blue,
+                    p.accent,
                     p,
                 )
                 .on_click(cx.listener(move |view, _, _, cx| {
@@ -2885,8 +2947,8 @@ impl MixerView {
                 div()
                     .py(px(16.0))
                     .text_center()
-                    .text_size(px(12.0))
-                    .text_color(p.ink3)
+                    .text_size(px(TEXT_CONTROL))
+                    .text_color(p.text_muted)
                     .child(if catalog.is_empty() {
                         "No VST3, VST2, or CLAP plugins found. Add custom folders in Settings and click Scan Plugins."
                     } else {
@@ -2902,14 +2964,14 @@ impl MixerView {
                         .px(px(10.0))
                         .py(px(7.0))
                         .rounded(px(RADIUS_CONTROL - 1.0))
-                        .bg(p.elevated)
+                        .bg(p.bg_elevated)
                         .border_1()
-                        .border_color(p.subtle)
+                        .border_color(p.bg_subtle)
                         .flex()
                         .items_center()
                         .gap(px(10.0))
                         .cursor_pointer()
-                        .hover(|s| s.bg(p.hover))
+                        .hover(|s| s.bg(p.bg_hover))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(move |view, _, _, cx| {
                             view.add_channel_plugin(ch_id, plugin_clone.clone(), cx);
@@ -2920,20 +2982,20 @@ impl MixerView {
                                 .flex_1()
                                 .min_w(px(0.0))
                                 .truncate()
-                                .text_size(px(12.5))
+                                .text_size(px(TEXT_CONTROL))
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(p.ink)
+                                .text_color(p.text_primary)
                                 .child(desc.name.clone()),
                         )
                         .child(
                             div()
                                 .max_w(px(160.0))
                                 .truncate()
-                                .text_size(px(11.0))
-                                .text_color(p.ink3)
+                                .text_size(px(TEXT_CAPTION))
+                                .text_color(p.text_muted)
                                 .child(desc.vendor.clone()),
                         )
-                        .child(icon(PLUS, 14.0, p.blue)),
+                        .child(icon(PLUS, 14.0, p.accent)),
                 );
             }
         }
@@ -2941,9 +3003,9 @@ impl MixerView {
         div()
             .p(px(12.0))
             .rounded(px(RADIUS_CONTROL))
-            .bg(p.inset)
+            .bg(p.bg_inset)
             .border_1()
-            .border_color(alpha(p.blue, 0.35))
+            .border_color(alpha(p.accent, 0.35))
             .flex()
             .flex_col()
             .gap(px(10.0))

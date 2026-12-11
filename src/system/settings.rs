@@ -178,7 +178,7 @@ impl AccentColor {
     pub const fn resolve_hex(self, is_dark: bool) -> Option<u32> {
         let (dark, light) = match self {
             Self::ThemeDefault => return None,
-            Self::ElectricBlue => (0x0A84FF, 0x0058C7),
+            Self::ElectricBlue => (0x006EE6, 0x0058C7),
             Self::Mauve => (0xCBA6F7, 0x7C3AED),
             Self::SakuraPink => (0xF5A3C7, 0xC2185B),
             Self::Mint => (0x5EE6A8, 0x047857),

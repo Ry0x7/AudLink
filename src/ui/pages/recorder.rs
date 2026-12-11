@@ -8,14 +8,19 @@ use gpui::{
 };
 
 use crate::domain::models::{OutputBus, RecordingFileInfo};
-use crate::ui::controls::{button, icon_button, segmented, ViewAction};
-use crate::ui::icons::{icon, FOLDER, PLAY, RECORD_DOT, REFRESH, STOP_SQUARE, TAPE_REEL, TRASH};
-use crate::ui::meter_bar::horizontal_meter;
-use crate::ui::mixer_view::MixerView;
-use crate::ui::theme::{
-    alpha, format_bytes, format_duration_ms, tabular_nums, Palette, RADIUS_CARD, RADIUS_CONTROL,
-    RADIUS_PILL,
+use crate::ui::components::controls::{button, icon_button, segmented, ViewAction};
+use crate::ui::components::meter_bar::horizontal_meter;
+use crate::ui::design::icons::{
+    icon, FOLDER, PLAY, RECORD_DOT, REFRESH, STOP_SQUARE, TAPE_REEL, TRASH,
 };
+use crate::ui::design::theme::{alpha, Palette};
+use crate::ui::design::tokens::{RADIUS_CARD, RADIUS_CONTROL, RADIUS_PILL};
+use crate::ui::design::typography::{
+    tabular_nums, MONO_FONT_FAMILY, TEXT_BODY, TEXT_CAPTION, TEXT_CONTROL, TEXT_PAGE_TITLE,
+    TEXT_SECTION,
+};
+use crate::ui::model::{format_bytes, format_duration_ms};
+use crate::ui::state::MixerView;
 
 impl MixerView {
     pub(crate) fn render_recorder_page(&self, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -43,14 +48,14 @@ impl MixerView {
                     .gap(px(10.0))
                     .child(
                         div()
-                            .size(px(36.0))
+                            .size(px(38.0))
                             .flex_none()
                             .flex()
                             .items_center()
                             .justify_center()
-                            .rounded(px(9.0))
-                            .bg(alpha(if rec { p.red } else { p.blue }, 0.14))
-                            .child(icon(TAPE_REEL, 18.0, if rec { p.red } else { p.blue })),
+                            .rounded(px(RADIUS_CARD))
+                            .bg(alpha(if rec { p.danger } else { p.accent }, 0.16))
+                            .child(icon(TAPE_REEL, 20.0, if rec { p.danger } else { p.accent })),
                     )
                     .child(
                         div()
@@ -59,14 +64,17 @@ impl MixerView {
                             .gap(px(2.0))
                             .child(
                                 div()
-                                    .text_size(px(17.0))
+                                    .text_size(px(TEXT_PAGE_TITLE))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child("Studio Recorder"),
                             )
                             .child(
-                                div().text_size(px(12.0)).text_color(p.ink2).child(
-                                    "Lossless 16-bit PCM WAV tape deck with lock-free capture",
-                                ),
+                                div()
+                                    .text_size(px(TEXT_CONTROL))
+                                    .text_color(p.text_secondary)
+                                    .child(
+                                        "Lossless 16-bit PCM WAV tape deck with lock-free capture",
+                                    ),
                             ),
                     ),
             )
@@ -95,18 +103,18 @@ impl MixerView {
             .justify_center()
             .gap(px(10.0))
             .rounded(px(RADIUS_PILL))
-            .text_size(px(14.0))
+            .text_size(px(TEXT_BODY))
             .font_weight(FontWeight::SEMIBOLD)
             .cursor_pointer()
             .map(|d| {
                 if rec {
-                    d.bg(p.red)
+                    d.bg(p.danger)
                         .text_color(p.white)
                         .hover(|s| s.opacity(0.9))
                         .child(icon(STOP_SQUARE, 16.0, p.white))
                         .child("Stop Recording")
                 } else {
-                    d.bg(p.red)
+                    d.bg(p.danger)
                         .text_color(p.white)
                         .hover(|s| s.opacity(0.9))
                         .child(icon(RECORD_DOT, 16.0, p.white))
@@ -132,9 +140,13 @@ impl MixerView {
         let deck_card = div()
             .p(px(18.0))
             .rounded(px(RADIUS_CARD))
-            .bg(p.card)
+            .bg(p.bg_surface)
             .border_1()
-            .border_color(if rec { alpha(p.red, 0.5) } else { p.hairline })
+            .border_color(if rec {
+                alpha(p.danger, 0.5)
+            } else {
+                p.border_subtle
+            })
             .flex()
             .flex_col()
             .gap(px(16.0))
@@ -164,14 +176,19 @@ impl MixerView {
                                                 div()
                                                     .size(px(8.0))
                                                     .rounded(px(RADIUS_PILL))
-                                                    .bg(if rec { p.red } else { p.ink3 }),
+                                                    .bg(if rec { p.danger } else { p.text_muted }),
                                             )
                                             .child(
                                                 div()
                                                     .text_size(px(28.0))
                                                     .font_weight(FontWeight::SEMIBOLD)
+                                                    .font_family(MONO_FONT_FAMILY)
                                                     .font_features(tabular_nums())
-                                                    .text_color(if rec { p.ink } else { p.ink2 })
+                                                    .text_color(if rec {
+                                                        p.text_primary
+                                                    } else {
+                                                        p.text_secondary
+                                                    })
                                                     .child(format_duration_ms(
                                                         self.recorder.elapsed_ms,
                                                     )),
@@ -179,8 +196,8 @@ impl MixerView {
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(11.5))
-                                            .text_color(p.ink3)
+                                            .text_size(px(TEXT_CAPTION))
+                                            .text_color(p.text_muted)
                                             .child(active_meta),
                                     ),
                             ),
@@ -194,9 +211,9 @@ impl MixerView {
                             .when(rec, |d| d.opacity(0.55))
                             .child(
                                 div()
-                                    .text_size(px(11.0))
+                                    .text_size(px(TEXT_CAPTION))
                                     .font_weight(FontWeight::MEDIUM)
-                                    .text_color(p.ink3)
+                                    .text_color(p.text_muted)
                                     .child("Source Bus"),
                             )
                             .child(segmented(
@@ -224,18 +241,22 @@ impl MixerView {
                             .flex()
                             .items_center()
                             .justify_between()
-                            .child(div().text_size(px(11.0)).text_color(p.ink3).child(
-                                if source == OutputBus::Stream {
-                                    "Stream Mix Input Level"
-                                } else {
-                                    "My Mix Input Level"
-                                },
-                            ))
                             .child(
                                 div()
-                                    .text_size(px(11.0))
+                                    .text_size(px(TEXT_CAPTION))
+                                    .text_color(p.text_muted)
+                                    .child(if source == OutputBus::Stream {
+                                        "Stream Mix Input Level"
+                                    } else {
+                                        "My Mix Input Level"
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(TEXT_CAPTION))
+                                    .font_family(MONO_FONT_FAMILY)
                                     .font_features(tabular_nums())
-                                    .text_color(p.ink3)
+                                    .text_color(p.text_muted)
                                     .child(format!("{} frames", self.recorder.frames_written)),
                             ),
                     )
@@ -245,9 +266,9 @@ impl MixerView {
         let mut library = div()
             .p(px(16.0))
             .rounded(px(RADIUS_CARD))
-            .bg(p.card)
+            .bg(p.bg_surface)
             .border_1()
-            .border_color(p.hairline)
+            .border_color(p.border_default)
             .flex()
             .flex_col()
             .gap(px(10.0))
@@ -263,7 +284,7 @@ impl MixerView {
                             .gap(px(8.0))
                             .child(
                                 div()
-                                    .text_size(px(13.5))
+                                    .text_size(px(TEXT_SECTION))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child("Saved Recordings"),
                             )
@@ -274,10 +295,11 @@ impl MixerView {
                                     .flex()
                                     .items_center()
                                     .rounded(px(RADIUS_PILL))
-                                    .bg(p.elevated)
-                                    .text_size(px(11.0))
+                                    .bg(p.bg_elevated)
+                                    .text_size(px(TEXT_CAPTION))
+                                    .font_family(MONO_FONT_FAMILY)
                                     .font_features(tabular_nums())
-                                    .text_color(p.ink2)
+                                    .text_color(p.text_secondary)
                                     .child(format!("{}", self.recordings.len())),
                             ),
                     )
@@ -299,15 +321,15 @@ impl MixerView {
                     .gap(px(4.0))
                     .child(
                         div()
-                            .text_size(px(13.0))
+                            .text_size(px(TEXT_CONTROL))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(p.ink2)
+                            .text_color(p.text_secondary)
                             .child("No recordings yet"),
                     )
                     .child(
                         div()
-                            .text_size(px(11.5))
-                            .text_color(p.ink3)
+                            .text_size(px(TEXT_CAPTION))
+                            .text_color(p.text_muted)
                             .child("Press Start Recording above to capture a WAV track."),
                     ),
             );
@@ -352,15 +374,15 @@ impl MixerView {
             .py(px(9.0))
             .rounded(px(RADIUS_CONTROL))
             .bg(if is_playing {
-                alpha(p.blue, 0.12)
+                alpha(p.accent, 0.12)
             } else {
-                p.inset
+                p.bg_inset
             })
             .border_1()
             .border_color(if is_playing {
-                alpha(p.blue, 0.45)
+                alpha(p.accent, 0.45)
             } else {
-                p.subtle
+                p.bg_subtle
             })
             .flex()
             .items_center()
@@ -374,9 +396,13 @@ impl MixerView {
                     .items_center()
                     .justify_center()
                     .rounded(px(RADIUS_PILL))
-                    .bg(if is_playing { p.blue } else { p.elevated })
+                    .bg(if is_playing { p.accent } else { p.bg_elevated })
                     .border_1()
-                    .border_color(if is_playing { p.blue } else { p.hairline })
+                    .border_color(if is_playing {
+                        p.accent
+                    } else {
+                        p.border_subtle
+                    })
                     .cursor_pointer()
                     .hover(|s| s.opacity(0.9))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -390,7 +416,7 @@ impl MixerView {
                     .child(icon(
                         if is_playing { STOP_SQUARE } else { PLAY },
                         12.0,
-                        if is_playing { p.white } else { p.ink },
+                        if is_playing { p.white } else { p.text_primary },
                     )),
             )
             .child(
@@ -398,38 +424,40 @@ impl MixerView {
                     .flex_1()
                     .min_w(px(0.0))
                     .truncate()
-                    .text_size(px(12.5))
+                    .text_size(px(TEXT_CONTROL))
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(p.ink)
+                    .text_color(p.text_primary)
                     .child(item.file_name.clone()),
             )
             .child(
                 div()
                     .w(px(62.0))
                     .text_right()
-                    .text_size(px(11.5))
+                    .text_size(px(TEXT_CAPTION))
+                    .font_family(MONO_FONT_FAMILY)
                     .font_features(tabular_nums())
-                    .text_color(p.ink2)
+                    .text_color(p.text_secondary)
                     .child(format_duration_ms(item.duration_ms)),
             )
             .child(
                 div()
                     .w(px(68.0))
                     .text_right()
-                    .text_size(px(11.5))
+                    .text_size(px(TEXT_CAPTION))
+                    .font_family(MONO_FONT_FAMILY)
                     .font_features(tabular_nums())
-                    .text_color(p.ink3)
+                    .text_color(p.text_muted)
                     .child(format_bytes(item.size_bytes)),
             )
             .child(
                 icon_button(
                     ElementId::Name(format!("rec-del-{idx}").into()),
                     TRASH,
-                    p.ink3,
+                    p.text_muted,
                     p,
                 )
                 .size(px(26.0))
-                .hover(|s| s.bg(alpha(p.red, 0.14)))
+                .hover(|s| s.bg(alpha(p.danger, 0.14)))
                 .on_click(cx.listener(move |view, _, _, cx| {
                     view.delete_recording(&name_del, cx);
                 })),

@@ -9,17 +9,15 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 
-use gpui::{
-    div, img, linear_color_stop, linear_gradient, prelude::*, px, Div, FontWeight, RenderImage,
-};
+use gpui::{div, img, prelude::*, px, Div, FontWeight, RenderImage};
 use image::{Frame, RgbaImage};
 use parking_lot::RwLock;
 
 use crate::audio::app_discovery::{display_name, process_stem, resolve_pid, snapshot_processes};
 use crate::domain::models::{AudioSource, ChannelKind, ChannelState};
 use crate::system::app_icons::{extract_exe_icon_bgra, ExtractedIcon};
-use crate::ui::channel_strip::kind_badge;
-use crate::ui::theme::{alpha, Palette};
+use crate::ui::design::theme::{alpha, Palette};
+use crate::ui::pages::channel_card::kind_badge;
 
 type RenderCache = RwLock<HashMap<String, Option<Arc<RenderImage>>>>;
 
@@ -179,17 +177,12 @@ pub fn snapshot_window_titles() -> HashMap<u32, String> {
     HashMap::new()
 }
 
-/// Renders a real 64×64 extracted `.exe` icon inside an elevated glass squircle badge,
+/// Renders a real 64×64 extracted `.exe` icon at 0.80 inside a matte 1px-bordered squircle,
 /// falling back to a crisp monogram badge when no executable icon is available.
 pub fn app_icon_badge(process_name: &str, pid: Option<u32>, size: f32, p: &Palette) -> Div {
-    let radius = (size * 0.28).clamp(6.0, 10.0);
+    let radius = (size * 0.24).clamp(5.0, 11.0);
     if let Some(render_img) = render_image_for_process(process_name, pid) {
-        let inner = (size * 0.78).round().max(14.0);
-        let glass = linear_gradient(
-            180.0,
-            linear_color_stop(p.hover, 0.0),
-            linear_color_stop(p.elevated, 1.0),
-        );
+        let inner = (size * 0.80).round().max(14.0);
         return div()
             .flex_none()
             .size(px(size))
@@ -197,10 +190,9 @@ pub fn app_icon_badge(process_name: &str, pid: Option<u32>, size: f32, p: &Palet
             .items_center()
             .justify_center()
             .rounded(px(radius))
-            .bg(glass)
+            .bg(p.bg_elevated)
             .border_1()
-            .border_color(p.hairline)
-            .shadow_xs()
+            .border_color(p.border_default)
             .child(
                 img(render_img)
                     .size(px(inner))
@@ -221,17 +213,12 @@ pub fn app_icon_badge(process_name: &str, pid: Option<u32>, size: f32, p: &Palet
         .items_center()
         .justify_center()
         .rounded(px(radius))
-        .bg(linear_gradient(
-            180.0,
-            linear_color_stop(alpha(p.blue, 0.22), 0.0),
-            linear_color_stop(alpha(p.blue, 0.12), 1.0),
-        ))
+        .bg(alpha(p.accent, 0.14))
         .border_1()
-        .border_color(alpha(p.blue, 0.34))
-        .shadow_xs()
+        .border_color(alpha(p.accent, 0.30))
         .text_size(px((size * 0.42).round()))
         .font_weight(FontWeight::SEMIBOLD)
-        .text_color(p.blue)
+        .text_color(p.accent)
         .child(initial)
 }
 

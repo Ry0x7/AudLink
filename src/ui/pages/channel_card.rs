@@ -2,48 +2,52 @@
 //! inline rename, live source picker + Isolated/Loopback badges, dual faders & live stereo
 //! meters, Pro controls (dB, Mono, Solo, Link, Focusrite Input Mode), and opt-in Voicemeeter A1–B2.
 
+use gpui::assets::IconName;
 use gpui::{
-    div, linear_color_stop, linear_gradient, prelude::*, px, Context, Div, ElementId, FontWeight,
-    Hsla, IntoElement, MouseButton,
+    div, prelude::*, px, Context, Div, ElementId, FontWeight, Hsla, IntoElement, MouseButton,
 };
 
 use crate::domain::models::{
     AudioSource, BananaBus, ChannelKind, ChannelState, InputChannelMode, OutputBus, SpatialMode,
 };
-use crate::ui::app_logo::channel_avatar;
-use crate::ui::controls::{icon_button, slider, text_input, toggle_pill, TextFieldId};
-use crate::ui::effects_page::is_hardware_input_channel;
-use crate::ui::icons::{
+use crate::ui::components::app_avatar::channel_avatar;
+use crate::ui::components::controls::{icon_button, slider, text_input, toggle_pill, TextFieldId};
+use crate::ui::components::meter_bar::{horizontal_meter, vertical_meter};
+use crate::ui::design::icons::{
     icon, BROADCAST, CHEVRON_DOWN, GAMEPAD, GLOBE, HEADPHONES, LINK, MICROPHONE, MORE, MUSIC,
     SHIELD_CHECK, SLIDERS, SPARKLES, SPEAKER, UNLINK, VOLUME, VOLUME_MUTED,
 };
-use crate::ui::meter_bar::{horizontal_meter, vertical_meter};
-use crate::ui::mixer_view::MixerView;
-use crate::ui::overlays::PopoverKind;
-use crate::ui::theme::{
-    alpha, format_db, format_percent, gain_db_to_ratio, source_display_name, tabular_nums, Palette,
+use crate::ui::design::theme::{alpha, Palette};
+use crate::ui::design::tokens::{
     CARD_WIDTH_PRO_PX, CARD_WIDTH_SIMPLE_PX, RADIUS_CARD, RADIUS_CONTROL, RADIUS_PILL,
 };
+use crate::ui::design::typography::{
+    tabular_nums, MONO_FONT_FAMILY, TEXT_BODY, TEXT_CAPTION, TEXT_CONTROL,
+};
+use crate::ui::model::{format_db, format_percent, gain_db_to_ratio, source_display_name};
+use crate::ui::overlays::popovers::PopoverKind;
+use crate::ui::pages::effects::is_hardware_input_channel;
+use crate::ui::state::MixerView;
 
 /// Icon + palette tint for a channel kind (badge background is the tint at low alpha).
-pub(crate) fn kind_visual(kind: ChannelKind, p: &Palette) -> (&'static [u8], Hsla) {
+pub(crate) fn kind_visual(kind: ChannelKind, p: &Palette) -> (IconName, Hsla) {
     match kind {
-        ChannelKind::Mic => (MICROPHONE, p.blue),
-        ChannelKind::Aux => (SLIDERS, p.blue),
-        ChannelKind::VoiceChat => (HEADPHONES, p.mint),
-        ChannelKind::Browser => (GLOBE, p.mint),
-        ChannelKind::Game => (GAMEPAD, p.amber),
-        ChannelKind::Sfx => (SPARKLES, p.amber),
-        ChannelKind::Music => (MUSIC, p.ink2),
-        ChannelKind::System => (SPEAKER, p.ink2),
-        ChannelKind::Custom => (SLIDERS, p.ink2),
+        ChannelKind::Mic => (MICROPHONE, p.accent),
+        ChannelKind::Aux => (SLIDERS, p.accent),
+        ChannelKind::VoiceChat => (HEADPHONES, p.success),
+        ChannelKind::Browser => (GLOBE, p.success),
+        ChannelKind::Game => (GAMEPAD, p.warn),
+        ChannelKind::Sfx => (SPARKLES, p.warn),
+        ChannelKind::Music => (MUSIC, p.text_secondary),
+        ChannelKind::System => (SPEAKER, p.text_secondary),
+        ChannelKind::Custom => (SLIDERS, p.text_secondary),
     }
 }
 
 pub(crate) fn kind_badge(kind: ChannelKind, size: f32, p: &Palette) -> Div {
     let (data, tint) = kind_visual(kind, p);
-    let radius = (size * 0.28).clamp(6.0, 10.0);
-    let icon_size = (size * 0.62).round().max(12.0);
+    let radius = (size * 0.24).clamp(5.0, 11.0);
+    let icon_size = (size * 0.5).round().max(12.0);
     div()
         .flex_none()
         .size(px(size))
@@ -51,14 +55,9 @@ pub(crate) fn kind_badge(kind: ChannelKind, size: f32, p: &Palette) -> Div {
         .items_center()
         .justify_center()
         .rounded(px(radius))
-        .bg(linear_gradient(
-            180.0,
-            linear_color_stop(alpha(tint, 0.22), 0.0),
-            linear_color_stop(alpha(tint, 0.11), 1.0),
-        ))
+        .bg(alpha(tint, 0.14))
         .border_1()
         .border_color(alpha(tint, 0.30))
-        .shadow_xs()
         .child(icon(data, icon_size, tint))
 }
 
@@ -140,13 +139,13 @@ fn app_isolation_badge(ch: &ChannelState, p: &Palette, show_sink: bool) -> Optio
                 .items_center()
                 .gap(px(4.0))
                 .rounded(px(RADIUS_PILL))
-                .bg(alpha(p.mint, 0.14))
+                .bg(alpha(p.success, 0.14))
                 .border_1()
-                .border_color(alpha(p.mint, 0.35))
+                .border_color(alpha(p.success, 0.35))
                 .text_size(px(10.0))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(p.mint)
-                .child(icon(SHIELD_CHECK, 10.5, p.mint))
+                .text_color(p.success)
+                .child(icon(SHIELD_CHECK, 10.5, p.success))
                 .child(label),
         )
     } else {
@@ -158,12 +157,12 @@ fn app_isolation_badge(ch: &ChannelState, p: &Palette, show_sink: bool) -> Optio
                 .flex()
                 .items_center()
                 .rounded(px(RADIUS_PILL))
-                .bg(p.elevated)
+                .bg(p.bg_elevated)
                 .border_1()
-                .border_color(p.subtle)
+                .border_color(p.bg_subtle)
                 .text_size(px(10.0))
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(p.ink3)
+                .text_color(p.text_muted)
                 .child("Loopback"),
         )
     }
@@ -204,7 +203,7 @@ impl MixerView {
                 .flex_1()
                 .min_w(px(0.0))
                 .truncate()
-                .text_size(px(13.0))
+                .text_size(px(TEXT_BODY))
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(ch.name.clone())
                 .into_any_element()
@@ -217,7 +216,7 @@ impl MixerView {
             .child(channel_avatar(ch, 44.0, &p))
             .child(name_slot)
             .child(Self::popover_opener(
-                icon_button(eid("ch-more", ch), MORE, p.ink2, &p),
+                icon_button(eid("ch-more", ch), MORE, p.text_secondary, &p),
                 PopoverKind::ChannelMenu(id),
                 cx,
             ));
@@ -235,22 +234,22 @@ impl MixerView {
                 .items_center()
                 .gap(px(5.0))
                 .rounded(px(RADIUS_CONTROL))
-                .bg(p.inset)
+                .bg(p.bg_inset)
                 .border_1()
                 .border_color(if is_app_bound {
-                    alpha(p.mint, 0.35)
+                    alpha(p.success, 0.35)
                 } else {
-                    p.subtle
+                    p.bg_subtle
                 })
                 .cursor_pointer()
-                .hover(|s| s.bg(p.hover))
+                .hover(|s| s.bg(p.bg_hover))
                 .when(is_app_bound, |d| {
                     d.child(
                         div()
                             .size(px(6.0))
                             .flex_none()
                             .rounded(px(RADIUS_PILL))
-                            .bg(p.mint),
+                            .bg(p.success),
                     )
                 })
                 .child(
@@ -258,12 +257,16 @@ impl MixerView {
                         .flex_1()
                         .min_w(px(0.0))
                         .truncate()
-                        .text_size(px(11.5))
-                        .text_color(if is_unassigned { p.ink3 } else { p.ink2 })
+                        .text_size(px(TEXT_CAPTION))
+                        .text_color(if is_unassigned {
+                            p.text_muted
+                        } else {
+                            p.text_secondary
+                        })
                         .child(source_label),
                 )
                 .children(iso_badge)
-                .child(icon(CHEVRON_DOWN, 11.0, p.ink3)),
+                .child(icon(CHEVRON_DOWN, 11.0, p.text_muted)),
             PopoverKind::ChannelSource(id),
             cx,
         );
@@ -290,7 +293,11 @@ impl MixerView {
         let vm_buses = vm.then(|| {
             let mut buses = div().flex().justify_between().gap(px(3.0));
             for bus in BananaBus::ALL {
-                let accent = if bus.is_hardware() { p.blue } else { p.mint };
+                let accent = if bus.is_hardware() {
+                    p.accent
+                } else {
+                    p.success
+                };
                 buses = buses.child(
                     toggle_pill(
                         ElementId::Name(format!("ch-bus-{bus:?}-{}", id.0).into()),
@@ -317,7 +324,7 @@ impl MixerView {
                     eid("ch-inmode", ch),
                     input_mode_label(cur_mode),
                     cur_mode == InputChannelMode::MonoLeft,
-                    p.blue,
+                    p.accent,
                     &p,
                 )
                 .w_full()
@@ -332,7 +339,7 @@ impl MixerView {
                 .gap(px(6.0))
                 .pt(px(8.0))
                 .border_t_1()
-                .border_color(p.subtle)
+                .border_color(p.bg_subtle)
                 .children(vm_buses)
                 .children(hw_in_pill)
                 .when(pro, |d| {
@@ -341,14 +348,14 @@ impl MixerView {
                             .flex()
                             .gap(px(6.0))
                             .child(
-                                toggle_pill(eid("ch-mono", ch), "Mono", ch.mono, p.blue, &p)
+                                toggle_pill(eid("ch-mono", ch), "Mono", ch.mono, p.accent, &p)
                                     .flex_1()
                                     .on_click(cx.listener(move |view, _, _, cx| {
                                         view.toggle_channel_mono(id, cx)
                                     })),
                             )
                             .child(
-                                toggle_pill(eid("ch-solo", ch), "Solo", ch.solo, p.amber, &p)
+                                toggle_pill(eid("ch-solo", ch), "Solo", ch.solo, p.warn, &p)
                                     .flex_1()
                                     .on_click(cx.listener(move |view, _, _, cx| {
                                         view.toggle_channel_solo(id, cx)
@@ -373,13 +380,9 @@ impl MixerView {
             .gap(px(10.0))
             .p(px(12.0))
             .rounded(px(RADIUS_CARD))
-            .bg(p.card)
+            .bg(p.bg_surface)
             .border_1()
-            .border_color(if selected {
-                alpha(p.blue, 0.55)
-            } else {
-                p.hairline
-            })
+            .border_color(if selected { p.accent } else { p.border_default })
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |view, _, _, cx| view.select_channel(id, cx)),
@@ -422,9 +425,9 @@ impl MixerView {
         } else {
             div()
                 .truncate()
-                .text_size(px(13.5))
+                .text_size(px(TEXT_BODY))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(p.ink)
+                .text_color(p.text_primary)
                 .child(ch.name.clone())
                 .into_any_element()
         };
@@ -463,19 +466,19 @@ impl MixerView {
                             .items_center()
                             .gap(px(4.0))
                             .rounded(px(5.0))
-                            .bg(p.inset)
+                            .bg(p.bg_inset)
                             .cursor_pointer()
-                            .hover(|s| s.bg(p.hover))
+                            .hover(|s| s.bg(p.bg_hover))
                             .child(
                                 div()
                                     .flex_1()
                                     .min_w(px(0.0))
                                     .truncate()
                                     .text_size(px(10.5))
-                                    .text_color(p.ink2)
+                                    .text_color(p.text_secondary)
                                     .child(source_label),
                             )
-                            .child(icon(CHEVRON_DOWN, 10.0, p.ink3)),
+                            .child(icon(CHEVRON_DOWN, 10.0, p.text_muted)),
                         PopoverKind::ChannelSource(id),
                         cx,
                     )),
@@ -489,7 +492,7 @@ impl MixerView {
                     ch.monitor_muted,
                     ch.route_to_monitor,
                     HEADPHONES,
-                    p.blue,
+                    p.accent,
                     if vm { "A1" } else { "My Mix" },
                     "mon",
                 ),
@@ -498,7 +501,7 @@ impl MixerView {
                     ch.stream_muted,
                     ch.route_to_stream,
                     BROADCAST,
-                    p.mint,
+                    p.success,
                     if vm { "B1" } else { "Stream" },
                     "str",
                 ),
@@ -524,25 +527,33 @@ impl MixerView {
                         .items_center()
                         .gap(px(4.0))
                         .rounded(px(RADIUS_PILL))
-                        .bg(if routed { alpha(accent, 0.14) } else { p.inset })
+                        .bg(if routed {
+                            alpha(accent, 0.14)
+                        } else {
+                            p.bg_inset
+                        })
                         .border_1()
                         .border_color(if routed {
                             alpha(accent, 0.35)
                         } else {
-                            p.subtle
+                            p.bg_subtle
                         })
                         .cursor_pointer()
-                        .hover(|s| s.bg(p.hover))
+                        .hover(|s| s.bg(p.bg_hover))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(move |view, _, _, cx| {
                             view.toggle_channel_bus(id, banana, cx);
                         }))
-                        .child(icon(icon_data, 14.0, if routed { accent } else { p.ink3 }))
+                        .child(icon(
+                            icon_data,
+                            14.0,
+                            if routed { accent } else { p.text_muted },
+                        ))
                         .child(
                             div()
                                 .text_size(px(10.5))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(if routed { p.ink } else { p.ink3 })
+                                .text_color(if routed { p.text_primary } else { p.text_muted })
                                 .child(lbl),
                         ),
                 )
@@ -550,7 +561,11 @@ impl MixerView {
                     ElementId::Name(format!("hch-fdr-{tag}-{}", id.0).into()),
                     false,
                     gain_db_to_ratio(gain),
-                    if muted || !routed { p.ink3 } else { accent },
+                    if muted || !routed {
+                        p.text_muted
+                    } else {
+                        accent
+                    },
                     &p,
                     cx,
                     move |view, input, cx| view.channel_slider_input(id, bus, input, cx),
@@ -561,10 +576,15 @@ impl MixerView {
                         .w(px(48.0))
                         .flex_none()
                         .text_right()
-                        .text_size(px(11.5))
+                        .text_size(px(TEXT_CAPTION))
+                        .font_family(MONO_FONT_FAMILY)
                         .font_features(tabular_nums())
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(if muted || !routed { p.ink3 } else { p.ink })
+                        .text_color(if muted || !routed {
+                            p.text_muted
+                        } else {
+                            p.text_primary
+                        })
                         .cursor_pointer()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(move |view, _, _, cx| {
@@ -576,11 +596,11 @@ impl MixerView {
                     icon_button(
                         ElementId::Name(format!("hch-mute-{tag}-{}", id.0).into()),
                         if muted { VOLUME_MUTED } else { VOLUME },
-                        if muted { p.red } else { p.ink2 },
+                        if muted { p.danger } else { p.text_secondary },
                         &p,
                     )
                     .size(px(24.0))
-                    .when(muted, |d| d.bg(alpha(p.red, 0.14)))
+                    .when(muted, |d| d.bg(alpha(p.danger, 0.14)))
                     .on_click(cx.listener(move |view, _, _, cx| {
                         view.toggle_channel_mute(id, bus, cx);
                     })),
@@ -614,7 +634,11 @@ impl MixerView {
             .when(vm, |d| {
                 let mut pills = div().flex().items_center().gap(px(3.0));
                 for bus in [BananaBus::A2, BananaBus::A3, BananaBus::B2] {
-                    let accent = if bus.is_hardware() { p.blue } else { p.mint };
+                    let accent = if bus.is_hardware() {
+                        p.accent
+                    } else {
+                        p.success
+                    };
                     pills = pills.child(
                         toggle_pill(
                             ElementId::Name(format!("hch-bus-{bus:?}-{}", id.0).into()),
@@ -637,7 +661,7 @@ impl MixerView {
                         eid("hch-inmode", ch),
                         input_mode_label(cur_mode),
                         cur_mode == InputChannelMode::MonoLeft,
-                        p.blue,
+                        p.accent,
                         &p,
                     )
                     .on_click(cx.listener(move |view, _, _, cx| {
@@ -647,12 +671,12 @@ impl MixerView {
             })
             .when(pro, |d| {
                 d.child(
-                    toggle_pill(eid("hch-mono", ch), "Mono", ch.mono, p.blue, &p).on_click(
+                    toggle_pill(eid("hch-mono", ch), "Mono", ch.mono, p.accent, &p).on_click(
                         cx.listener(move |view, _, _, cx| view.toggle_channel_mono(id, cx)),
                     ),
                 )
                 .child(
-                    toggle_pill(eid("hch-solo", ch), "Solo", ch.solo, p.amber, &p).on_click(
+                    toggle_pill(eid("hch-solo", ch), "Solo", ch.solo, p.warn, &p).on_click(
                         cx.listener(move |view, _, _, cx| view.toggle_channel_solo(id, cx)),
                     ),
                 )
@@ -660,7 +684,11 @@ impl MixerView {
                     icon_button(
                         eid("hch-link", ch),
                         if ch.linked_faders { LINK } else { UNLINK },
-                        if ch.linked_faders { p.blue } else { p.ink3 },
+                        if ch.linked_faders {
+                            p.accent
+                        } else {
+                            p.text_muted
+                        },
                         &p,
                     )
                     .size(px(26.0))
@@ -677,34 +705,39 @@ impl MixerView {
                     .gap(px(5.0))
                     .rounded(px(RADIUS_PILL))
                     .bg(if fx_on {
-                        alpha(p.blue, 0.14)
+                        alpha(p.accent, 0.14)
                     } else {
-                        p.elevated
+                        p.bg_elevated
                     })
                     .border_1()
                     .border_color(if fx_on {
-                        alpha(p.blue, 0.4)
+                        alpha(p.accent, 0.4)
                     } else {
-                        p.hairline
+                        p.border_subtle
                     })
-                    .text_size(px(11.5))
+                    .text_size(px(TEXT_CAPTION))
+                    .font_family(MONO_FONT_FAMILY)
                     .font_features(tabular_nums())
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(if fx_on { p.blue } else { p.ink })
+                    .text_color(if fx_on { p.accent } else { p.text_primary })
                     .cursor_pointer()
-                    .hover(|s| s.bg(p.hover))
+                    .hover(|s| s.bg(p.bg_hover))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |view, _, _, cx| {
                         view.open_effects_for_channel(id, cx);
                     }))
-                    .child(icon(SPARKLES, 16.0, if fx_on { p.blue } else { p.ink2 }))
+                    .child(icon(
+                        SPARKLES,
+                        16.0,
+                        if fx_on { p.accent } else { p.text_secondary },
+                    ))
                     .child(fx_label)
                     .when(fx_on, |d| {
-                        d.child(div().size(px(5.5)).rounded(px(RADIUS_PILL)).bg(p.blue))
+                        d.child(div().size(px(5.5)).rounded(px(RADIUS_PILL)).bg(p.accent))
                     }),
             )
             .child(Self::popover_opener(
-                icon_button(eid("hch-more", ch), MORE, p.ink2, &p).size(px(26.0)),
+                icon_button(eid("hch-more", ch), MORE, p.text_secondary, &p).size(px(26.0)),
                 PopoverKind::ChannelMenu(id),
                 cx,
             ));
@@ -716,13 +749,9 @@ impl MixerView {
             .px(px(16.0))
             .py(px(14.0))
             .rounded(px(RADIUS_CARD))
-            .bg(p.card)
+            .bg(p.bg_surface)
             .border_1()
-            .border_color(if selected {
-                alpha(p.blue, 0.55)
-            } else {
-                p.hairline
-            })
+            .border_color(if selected { p.accent } else { p.border_default })
             .flex()
             .items_center()
             .gap(px(14.0))
@@ -760,7 +789,11 @@ impl MixerView {
                     icon_button(
                         eid("ch-link", ch),
                         if ch.linked_faders { LINK } else { UNLINK },
-                        if ch.linked_faders { p.blue } else { p.ink3 },
+                        if ch.linked_faders {
+                            p.accent
+                        } else {
+                            p.text_muted
+                        },
                         p,
                     )
                     .on_click(cx.listener(move |view, _, _, cx| view.toggle_channel_link(id, cx))),
@@ -777,30 +810,35 @@ impl MixerView {
                     .gap(px(6.0))
                     .rounded(px(RADIUS_PILL))
                     .bg(if fx_on {
-                        alpha(p.blue, 0.14)
+                        alpha(p.accent, 0.14)
                     } else {
-                        p.elevated
+                        p.bg_elevated
                     })
                     .border_1()
                     .border_color(if fx_on {
-                        alpha(p.blue, 0.4)
+                        alpha(p.accent, 0.4)
                     } else {
-                        p.hairline
+                        p.border_subtle
                     })
-                    .text_size(px(12.0))
+                    .text_size(px(TEXT_CONTROL))
+                    .font_family(MONO_FONT_FAMILY)
                     .font_features(tabular_nums())
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(if fx_on { p.blue } else { p.ink })
+                    .text_color(if fx_on { p.accent } else { p.text_primary })
                     .cursor_pointer()
-                    .hover(|s| s.bg(p.hover))
+                    .hover(|s| s.bg(p.bg_hover))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |view, _, _, cx| {
                         view.open_effects_for_channel(id, cx);
                     }))
-                    .child(icon(SPARKLES, 16.0, if fx_on { p.blue } else { p.ink2 }))
+                    .child(icon(
+                        SPARKLES,
+                        16.0,
+                        if fx_on { p.accent } else { p.text_secondary },
+                    ))
                     .child(fx_label)
                     .when(fx_on, |d| {
-                        d.child(div().size(px(6.0)).rounded(px(RADIUS_PILL)).bg(p.blue))
+                        d.child(div().size(px(6.0)).rounded(px(RADIUS_PILL)).bg(p.accent))
                     }),
             )
     }
@@ -820,7 +858,7 @@ impl MixerView {
                 ch.monitor_gain_db,
                 ch.monitor_muted,
                 HEADPHONES,
-                p.blue,
+                p.accent,
                 if vm { "A1" } else { "My Mix" },
                 "mon",
             ),
@@ -828,12 +866,12 @@ impl MixerView {
                 ch.stream_gain_db,
                 ch.stream_muted,
                 BROADCAST,
-                p.mint,
+                p.success,
                 if vm { "B1" } else { "Stream" },
                 "str",
             ),
         };
-        let fill = if muted { p.ink3 } else { accent };
+        let fill = if muted { p.text_muted } else { accent };
         let readout = if pro {
             format_db(gain)
         } else {
@@ -846,12 +884,16 @@ impl MixerView {
             .flex_col()
             .items_center()
             .gap(px(6.0))
-            .child(icon(bus_icon, 18.0, if muted { p.ink3 } else { accent }))
+            .child(icon(
+                bus_icon,
+                18.0,
+                if muted { p.text_muted } else { accent },
+            ))
             .child(
                 div()
                     .h(px(14.0))
-                    .text_size(px(11.0))
-                    .text_color(p.ink3)
+                    .text_size(px(TEXT_CAPTION))
+                    .text_color(p.text_muted)
                     .child(caption),
             )
             .child(div().flex_1().min_h(px(0.0)).child(slider(
@@ -867,10 +909,11 @@ impl MixerView {
                 div()
                     .id(ElementId::Name(format!("ch-val-{tag}-{}", id.0).into()))
                     .h(px(16.0))
-                    .text_size(px(12.0))
+                    .text_size(px(TEXT_CONTROL))
+                    .font_family(MONO_FONT_FAMILY)
                     .font_features(tabular_nums())
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(if muted { p.ink3 } else { p.ink })
+                    .text_color(if muted { p.text_muted } else { p.text_primary })
                     .cursor_pointer()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(
@@ -882,10 +925,10 @@ impl MixerView {
                 icon_button(
                     ElementId::Name(format!("ch-mute-{tag}-{}", id.0).into()),
                     if muted { VOLUME_MUTED } else { VOLUME },
-                    if muted { p.red } else { p.ink2 },
+                    if muted { p.danger } else { p.text_secondary },
                     p,
                 )
-                .when(muted, |d| d.bg(alpha(p.red, 0.14)))
+                .when(muted, |d| d.bg(alpha(p.danger, 0.14)))
                 .on_click(cx.listener(move |view, _, _, cx| view.toggle_channel_mute(id, bus, cx))),
             )
     }

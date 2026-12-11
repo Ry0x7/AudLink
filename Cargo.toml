@@ -1,6 +1,6 @@
 [package]
 name = "audlink"
-version = "0.1.3"
+version = "0.1.4"
 edition = "2021"
 authors = ["Chryypt"]
 license = "MIT"
@@ -12,8 +12,11 @@ repository = "https://github.com/Ry0x7/AudLink"
 
 [dependencies]
 axum = { version = "0.8", features = ["ws"] }
-gpui = "0.3.0"
-gpui_platform = "0.3.0"
+# GPUI Kit facade renamed to `gpui`: `use gpui::…` is GPUI core (`gpui-pre =0.3.16`),
+# `gpui::platform` is the native platform, `gpui::assets` is the bundled Lucide icon set.
+gpui = { package = "gpui-kit", version = "0.13.0", default-features = false, features = ["gpui-pre", "assets"] }
+# Pure design-token schema (spacing / radii / elevation / typography); no GPUI dependency.
+gpui-design = { version = "0.6.0", default-features = false }
 # Pixel frames for `gpui::RenderImage` app logos (same version gpui already resolves).
 image = { version = "0.25", default-features = false }
 libloading = "0.8"

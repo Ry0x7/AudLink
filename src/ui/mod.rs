@@ -1,25 +1,13 @@
-//! Native GPUI 0.3 Apple-Pro studio console, System Tray integration, and window lifecycle.
+//! Native GPUI studio console bootstrap: module tree, font/icon assets, Win32 chrome helpers,
+//! System Tray integration, and window lifecycle (`run_app`).
 
-pub mod app_logo;
-pub mod channel_strip;
-pub mod controls;
-pub mod effects_page;
-pub mod fx_sheet;
-pub mod help_overlay;
-pub mod icons;
-pub mod master_section;
-pub mod meter_bar;
-pub mod mini_mode;
-pub mod mixer_view;
-pub mod onboarding;
+pub mod components;
+pub mod design;
+pub mod layout;
+pub mod model;
 pub mod overlays;
-pub mod recorder_page;
-pub mod routing_page;
-pub mod settings_page;
-pub mod sidebar;
-pub mod soundboard_page;
-pub mod spectrum_view;
-pub mod theme;
+pub mod pages;
+pub mod state;
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -39,10 +27,10 @@ use crate::domain::service::MixerService;
 use crate::error::Result;
 use crate::system::hotkeys::GlobalHotkeyManager;
 use crate::system::settings::{HotkeyAction, UserSettings};
-pub use mixer_view::MixerView;
-use theme::{
+use design::tokens::{
     FULL_WINDOW_HEIGHT_PX, FULL_WINDOW_WIDTH_PX, MINI_WINDOW_HEIGHT_PX, MINI_WINDOW_WIDTH_PX,
 };
+pub use state::MixerView;
 
 #[cfg(windows)]
 mod win32_window {
@@ -618,7 +606,8 @@ pub fn run_with_application(
     }
 }
 
-/// Launches the native GPUI desktop application using `gpui_platform::application()`.
+/// Launches the native GPUI desktop application (`gpui::platform::application()`) with the
+/// embedded Lucide icon set registered as its asset source.
 pub fn run_app(
     service: Arc<MixerService>,
     audio: Arc<dyn AudioBackend>,
@@ -629,7 +618,7 @@ pub fn run_app(
     shutdown_tx: Option<oneshot::Sender<()>>,
 ) -> Result<()> {
     run_with_application(
-        gpui_platform::application(),
+        gpui::platform::application().with_assets(design::icons::AppIcons),
         service,
         audio,
         config,

@@ -4,7 +4,7 @@
 
 ## System Overview
 
-AudLink is a 100% standalone, native Windows desktop audio mixer and multi-bus routing engine built in Rust + GPUI 0.3 (`gpui` + `gpui_platform = "0.3.0"`) as a lightweight replacement for Elgato Wave Link, paired with an embedded Tokio + Axum 0.8 local HTTP/WebSocket control API for Stream Deck, hotkeys, and automation.
+AudLink is a 100% standalone, native Windows desktop audio mixer and multi-bus routing engine built in Rust + GPUI 0.3 (via the `gpui-kit` facade, renamed to `gpui` in `Cargo.toml`: GPUI core `gpui-pre 0.3.16`, `gpui::platform` native platform, `gpui::assets` Lucide icons) plus the pure `gpui-design` token schema as a lightweight replacement for Elgato Wave Link, paired with an embedded Tokio + Axum 0.8 local HTTP/WebSocket control API for Stream Deck, hotkeys, and automation.
 
 ### Core Performance & Reliability Principles
 
@@ -17,7 +17,7 @@ AudLink is a 100% standalone, native Windows desktop audio mixer and multi-bus r
 
 ```text
 AudLink/
-├── Cargo.toml                    # Rust + GPUI 0.3, Axum 0.8, wasapi 0.28, windows 0.62, nnnoiseless, tray-icon, libloading
+├── Cargo.toml                    # Rust + GPUI 0.3 (gpui-kit + gpui-design), Axum 0.8, wasapi 0.28, windows 0.62, nnnoiseless, tray-icon, libloading
 ├── docs/
 │   └── ARCHITECTURE.md           # Canonical architecture, contracts, and invariants (this file)
 ├── drivers/audlink-vad/          # Optional root-enumerated WDK WaveRT 9-endpoint virtual audio driver (ROOT\AUDLINK_VAD)
@@ -80,26 +80,38 @@ AudLink/
 │   │   ├── routes.rs             # REST handlers for all /health and /api/v1/* endpoints
 │   │   └── ws.rs                 # Event-driven WebSocket state/meter push & command dispatch (/api/v1/ws)
 │   └── ui/
-│       ├── mod.rs                # GPUI 0.3 bootstrap (gpui_platform::application), System Tray & Win32 Maximize/Minimize/hide lifecycle
-│       ├── theme.rs              # Apple Dark/Light palettes, NavPage (6 pages), UiPrefs, fader taper, shortcuts
-│       ├── icons.rs              # 24x24 Lucide/Phosphor-grade embedded duotone line SVGs
-│       ├── controls.rs           # Reusable Apple-Pro buttons, pills, segmented controls, switches, sliders
-│       ├── app_logo.rs           # Cached gpui::RenderImage renderer for extracted 32x32 BGRA .exe app icons
-│       ├── sidebar.rs            # Collapsible Sequoia sidebar (196px / 56px rail) across 6 studio pages
-│       ├── mixer_view.rs         # Root MixerView: 52px frameless titlebar, Vertical/Horizontal layout, page router, event/meter bridge
-│       ├── mini_mode.rs          # 1-click compact 400x560 Mini Mode mixer
-│       ├── channel_strip.rs      # Channel strips with real app logos, source picker, Isolated/Loopback badges, dual faders & meters
-│       ├── master_section.rs     # Single-row Master Dock (Hearing: My Mix|Stream|Both, Out: IEM|Speakers|Both, mini FFT, opt-in Voicemeeter)
-│       ├── fx_sheet.rs           # Floating Sound FX sheet (5 Voice Presets, Easy FX / Advanced DSP, 2D Intellipan)
-│       ├── effects_page.rs       # Dedicated Effects & Plugins page: interactive 8-band EQ + live FFT backdrop, RNNoise, De-Esser, VST/CLAP rack
-│       ├── soundboard_page.rs    # Soundboard pad grid & live bus trigger controls
-│       ├── recorder_page.rs      # WAV Tape Recorder deck, live bus meters & recording library with preview/delete
-│       ├── routing_page.rs       # Dynamic Custom Mixes (up to 8), multi-output device assignment & virtual driver status
-│       ├── settings_page.rs      # Audio engine config, Audiophile/Voicemeeter toggles, VST paths, tray/startup & UserSettings
-│       ├── onboarding.rs         # 3-step Setup Wizard (Dual-Output Headset/IEM + Speakers, Audiophile Mode, XLR Ch 1, Workspace Mode)
-│       ├── overlays.rs           # Anchored dropdown popovers, searchable app/device pickers & Sonner toasts
-│       ├── meter_bar.rs          # Stereo peak/RMS vertical/horizontal meter bars & compressor GR meter
-│       └── spectrum_view.rs      # Event-driven 32-band logarithmic FFT spectrum visualizer (Master Dock & EQ backdrop)
+│       ├── mod.rs                # GPUI bootstrap (gpui::platform::application + Lucide AppIcons), System Tray & Win32 window lifecycle
+│       ├── model.rs              # Pure view-model helpers: NavPage (6 pages), UiPrefs, fader/meter taper, formatters, shortcuts
+│       ├── state.rs              # MixerView state & controller: event/meter bridge (zero idle polling), actions, persistence, keyboard
+│       ├── design/               # Design system
+│       │   ├── theme.rs          # 60-30-10 color roles for 16 themes + 9 accents, WCAG-checked ink_on, elevation shadows
+│       │   ├── tokens.rs         # Spacing grid, radii, control heights, window sizes derived from a gpui-design DesignSystem
+│       │   ├── typography.rs     # UI / numeric-readout font families and the 5-step type scale
+│       │   └── icons.rs          # Embedded Lucide stroke icons from the gpui-kit asset bundle (only listed glyphs ship)
+│       ├── components/           # Reusable RenderOnce controls
+│       │   ├── controls.rs       # Pill sliders, switches, segmented controls, buttons, menu rows
+│       │   ├── app_avatar.rs     # Cached gpui::RenderImage .exe app logos + fallback studio badges
+│       │   ├── meter_bar.rs      # Anti-aliased canvas stereo peak/RMS meters & compressor GR bar
+│       │   └── spectrum_view.rs  # Event-driven 32-band logarithmic FFT spectrum (Master Dock & EQ backdrop)
+│       ├── layout/               # Root studio shell
+│       │   ├── mod.rs            # Titlebar + sidebar + active page, overlays, toasts, Mini Mode routing
+│       │   ├── titlebar.rs       # 50px header: brand mark, Simple | Pro switch, actions, native window controls
+│       │   ├── sidebar.rs        # Collapsible sidebar (224px / 68px rail) across 6 pages + profile selector
+│       │   └── master_dock.rs    # Single-row Master Dock (Hearing / Out switches, Stream fader, mini FFT)
+│       ├── pages/                # The six sidebar pages
+│       │   ├── mixer.rs          # Channel deck (Vertical / Horizontal), mixer header & empty state
+│       │   ├── channel_card.rs   # Channel strips/cards: app logos, source picker, dual faders & meters, Pro controls
+│       │   ├── effects.rs        # 8-band EQ (live response curve + FFT backdrop), voice & dynamics chain, VST/CLAP rack
+│       │   ├── soundboard.rs     # Soundboard pad grid & live bus trigger controls
+│       │   ├── recorder.rs       # WAV Tape Recorder deck, live bus meters & recording library
+│       │   ├── routing.rs        # Custom Mixes (up to 8), Channel x Mix matrix, virtual driver status
+│       │   └── settings.rs       # Engine config, themes & accents, VST paths, tray/startup (UserSettings)
+│       └── overlays/             # Modal and floating layers
+│           ├── help_guide.rs     # ? / F1 Guide: feature cards + keyboard map
+│           ├── onboarding.rs     # 3-step Setup Wizard (Dual-Output, Audiophile Mode, XLR Ch 1, Workspace Mode)
+│           ├── fx_sheet.rs       # Floating Sound FX sheet (Voice Presets, Easy FX / Advanced DSP, 2D Intellipan)
+│           ├── popovers.rs       # Anchored dropdowns, searchable app/device pickers & Sonner-style toasts
+│           └── mini_mode.rs      # 1-click compact 400x560 Mini Mode
 └── tests/
     ├── api_integration.rs        # End-to-end Axum HTTP, JSON persistence, apps/mixes & live WebSocket tests
     ├── adversarial_invariants.rs # DSP extreme abuse/determinism, endpoint parity, multi-thread & storage resilience tests

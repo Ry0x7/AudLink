@@ -1,0 +1,6 @@
+//! Reusable `RenderOnce`-style matte hardware controls, app avatars, meters, spectrum.
+
+pub mod app_avatar;
+pub mod controls;
+pub mod meter_bar;
+pub mod spectrum_view;

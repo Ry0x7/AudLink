@@ -5,7 +5,7 @@
   <p>A 100% standalone native replacement for Elgato Wave Link &amp; Voicemeeter — single ~15 MB executable, ~65 MB RAM, zero idle CPU spin, no account or hardware lock-in.</p>
 
   <p>
-    <a href="https://github.com/Ry0x7/AudLink/releases/latest"><img src="https://img.shields.io/badge/release-v0.1.3-0A84FF?style=flat-square" alt="Release v0.1.3" /></a>
+    <a href="https://github.com/Ry0x7/AudLink/releases/latest"><img src="https://img.shields.io/badge/release-v0.1.4-0A84FF?style=flat-square" alt="Release v0.1.4" /></a>
     <img src="https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-1E2430?style=flat-square&logo=windows&logoColor=white" alt="Windows 10/11 x64" />
     <img src="https://img.shields.io/badge/stack-Rust%20%2B%20GPUI%200.3-DEA584?style=flat-square&logo=rust&logoColor=black" alt="Rust + GPUI 0.3" />
     <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-30D158?style=flat-square" alt="MIT License" /></a>
@@ -50,11 +50,11 @@
 
 ### Option 1: Setup Installer (Recommended, No Admin Needed)
 
-[**Download AudLink v0.1.3 Installer (.exe)**](https://github.com/Ry0x7/AudLink/releases/download/v0.1.3/AudLink-Setup-0.1.3-x64.exe) and run it. It installs per-user to `%LOCALAPPDATA%\Programs\AudLink` (no UAC prompt), adds Start Menu / optional Desktop shortcuts and an **Apps & Features** entry, and closes a running AudLink cleanly when upgrading.
+[**Download AudLink v0.1.4 Installer (.exe)**](https://github.com/Ry0x7/AudLink/releases/download/v0.1.4/AudLink-Setup-0.1.4-x64.exe) and run it. It installs per-user to `%LOCALAPPDATA%\Programs\AudLink` (no UAC prompt), adds Start Menu / optional Desktop shortcuts and an **Apps & Features** entry, and closes a running AudLink cleanly when upgrading.
 
 ### Option 2: Portable Release
 
-Download [`AudLink-0.1.3-win64-portable.zip`](https://github.com/Ry0x7/AudLink/releases/download/v0.1.3/AudLink-0.1.3-win64-portable.zip) (or standalone [`audlink.exe`](https://github.com/Ry0x7/AudLink/releases/download/v0.1.3/audlink.exe)) from [**GitHub Releases**](https://github.com/Ry0x7/AudLink/releases/latest), extract it, and run:
+Download [`AudLink-0.1.4-win64-portable.zip`](https://github.com/Ry0x7/AudLink/releases/download/v0.1.4/AudLink-0.1.4-win64-portable.zip) (or standalone [`audlink.exe`](https://github.com/Ry0x7/AudLink/releases/download/v0.1.4/audlink.exe)) from [**GitHub Releases**](https://github.com/Ry0x7/AudLink/releases/latest), extract it, and run:
 
 ```powershell
 # 1-line per-user install (%LOCALAPPDATA%\Programs\AudLink, Start Menu, optional Desktop + Startup):
@@ -64,7 +64,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\install-audlink.ps1 -Deskt
 Or download and install directly in PowerShell:
 
 ```powershell
-$zip = "$env:TEMP\AudLink-portable.zip"; Invoke-WebRequest "https://github.com/Ry0x7/AudLink/releases/download/v0.1.3/AudLink-0.1.3-win64-portable.zip" -OutFile $zip; Expand-Archive $zip "$env:TEMP\AudLink" -Force; & "$env:TEMP\AudLink\install-audlink.ps1" -DesktopShortcut -Startup
+$zip = "$env:TEMP\AudLink-portable.zip"; Invoke-WebRequest "https://github.com/Ry0x7/AudLink/releases/download/v0.1.4/AudLink-0.1.4-win64-portable.zip" -OutFile $zip; Expand-Archive $zip "$env:TEMP\AudLink" -Force; & "$env:TEMP\AudLink\install-audlink.ps1" -DesktopShortcut -Startup
 ```
 
 Uninstall anytime via **Settings → Apps → AudLink** or `.\uninstall-audlink.ps1` (preserves `%LOCALAPPDATA%\AudLink` unless `-RemoveUserData` is passed).
@@ -160,7 +160,12 @@ src/
 ├── system/   Event-driven System Tray, Win32 Global Hotkeys, 64x64 .exe icon extractor, Startup & atomic settings.json
 ├── storage/  InMemoryProfileRepository & atomic JsonFileProfileRepository
 ├── api/      Embedded Tokio + Axum 0.8 REST & WebSocket server
-└── ui/       Event-driven GPUI 0.3 studio console (16 themes + accents, `?`/F1 Guide, 6 pages, Mini Mode, zero idle spin)
+└── ui/       Event-driven GPUI 0.3 studio console (gpui-kit + gpui-design; 16 themes + accents, `?`/F1 Guide, zero idle spin)
+    ├── design/      Color roles & WCAG ink, gpui-design spacing/radii tokens, typography, Lucide icons
+    ├── components/  Controls, app avatars, stereo meters, FFT spectrum
+    ├── layout/      Titlebar, sidebar, Master Dock, root shell
+    ├── pages/       Mixer, Soundboard, Recorder, Effects & Plugins, Routing, Settings
+    └── overlays/    F1 Guide, Setup Wizard, FX sheet, popovers & toasts, Mini Mode
 ```
 
 See [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) for full invariants, module details, and contracts.

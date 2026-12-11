@@ -5,6 +5,7 @@
 use std::rc::Rc;
 use std::time::Duration;
 
+use gpui::assets::IconName;
 use gpui::{
     div, ease_out_quint, prelude::*, px, Animation, AnimationExt, Context, Div, ElementId,
     FontWeight, IntoElement, MouseButton,
@@ -16,17 +17,17 @@ use crate::domain::models::{
     VoicePreset,
 };
 use crate::system::settings::UserSettings;
-use crate::ui::controls::{button, primary_button, segmented, switch, ViewAction};
-use crate::ui::icons::{
+use crate::ui::components::controls::{button, primary_button, segmented, switch, ViewAction};
+use crate::ui::design::icons::{
     brand_mark, icon, AUDIOPHILE_WAVE, CHECK, HEADPHONES, IEM_EARPHONE, MICROPHONE, SLIDERS,
     SPEAKERS_DUAL, WAVE,
 };
-use crate::ui::mixer_view::{clamp_scroll_y, MixerView};
-use crate::ui::overlays::ToastKind;
-use crate::ui::theme::{
-    alpha, device_display_name, modal_shadows, opaque, specular_top_rim, Palette, UiMode,
-    RADIUS_CARD, RADIUS_CONTROL, RADIUS_PILL,
-};
+use crate::ui::design::theme::{alpha, modal_shadows, opaque, specular_top_rim, Palette};
+use crate::ui::design::tokens::{RADIUS_CARD, RADIUS_CONTROL, RADIUS_PILL};
+use crate::ui::design::typography::{TEXT_CAPTION, TEXT_CONTROL, TEXT_PAGE_TITLE};
+use crate::ui::model::{device_display_name, UiMode};
+use crate::ui::overlays::popovers::ToastKind;
+use crate::ui::state::{clamp_scroll_y, MixerView};
 
 /// True when an endpoint is a virtual loopback / software cable rather than physical DAC/headphones/speakers.
 pub(crate) fn is_virtual_endpoint(dev: &AudioDeviceInfo) -> bool {
@@ -239,7 +240,7 @@ impl MixerView {
                     .h(px(6.0))
                     .w(px(if current { 20.0 } else { 6.0 }))
                     .rounded(px(RADIUS_PILL))
-                    .bg(if current { p.blue } else { p.hover }),
+                    .bg(if current { p.accent } else { p.bg_hover }),
             )
         });
 
@@ -264,8 +265,8 @@ impl MixerView {
                             .items_center()
                             .justify_center()
                             .rounded(px(10.0))
-                            .bg(alpha(p.blue, 0.16))
-                            .child(icon(step_icon, 20.0, p.blue))
+                            .bg(alpha(p.accent, 0.16))
+                            .child(icon(step_icon, 20.0, p.accent))
                     })
                     .child(
                         div()
@@ -274,11 +275,16 @@ impl MixerView {
                             .gap(px(2.0))
                             .child(
                                 div()
-                                    .text_size(px(17.0))
+                                    .text_size(px(TEXT_PAGE_TITLE))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child(title),
                             )
-                            .child(div().text_size(px(12.0)).text_color(p.ink2).child(subtitle)),
+                            .child(
+                                div()
+                                    .text_size(px(TEXT_CONTROL))
+                                    .text_color(p.text_secondary)
+                                    .child(subtitle),
+                            ),
                     ),
             )
             .child(dots);
@@ -297,17 +303,17 @@ impl MixerView {
             .justify_between()
             .pt(px(12.0))
             .border_t_1()
-            .border_color(p.hairline)
+            .border_color(p.border_subtle)
             .child(
                 div()
                     .id("wiz-skip")
                     .px(px(6.0))
                     .py(px(4.0))
                     .rounded(px(6.0))
-                    .text_size(px(12.5))
-                    .text_color(p.ink2)
+                    .text_size(px(TEXT_CONTROL))
+                    .text_color(p.text_secondary)
                     .cursor_pointer()
-                    .hover(|s| s.text_color(p.ink))
+                    .hover(|s| s.text_color(p.text_primary))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(|v, _, _, cx| v.skip_onboarding(cx)))
                     .child("Skip setup"),
@@ -372,9 +378,9 @@ impl MixerView {
                                 .max_h(px(640.0))
                                 .overflow_hidden()
                                 .rounded(px(14.0))
-                                .bg(opaque(p.card))
+                                .bg(opaque(p.bg_surface))
                                 .border_1()
-                                .border_color(p.hairline)
+                                .border_color(p.border_subtle)
                                 .shadow(modal_shadows(dark))
                                 .flex()
                                 .flex_col()
@@ -442,9 +448,9 @@ impl MixerView {
             .gap(px(10.0))
             .child(
                 div()
-                    .text_size(px(12.0))
+                    .text_size(px(TEXT_CONTROL))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(p.ink2)
+                    .text_color(p.text_secondary)
                     .child("Output Setup"),
             )
             .child(segmented(
@@ -467,7 +473,7 @@ impl MixerView {
                 "Pick Speakers below",
             );
             let slot_pill = |id: &'static str,
-                             glyph: &'static [u8],
+                             glyph: IconName,
                              label: &'static str,
                              chosen: String,
                              active: bool| {
@@ -478,15 +484,23 @@ impl MixerView {
                     .px(px(10.0))
                     .py(px(7.0))
                     .rounded(px(RADIUS_CONTROL))
-                    .bg(if active { alpha(p.blue, 0.14) } else { p.inset })
+                    .bg(if active {
+                        alpha(p.accent, 0.14)
+                    } else {
+                        p.bg_inset
+                    })
                     .border_1()
-                    .border_color(if active { p.blue } else { p.hairline })
+                    .border_color(if active { p.accent } else { p.border_subtle })
                     .flex()
                     .items_center()
                     .gap(px(8.0))
                     .cursor_pointer()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(icon(glyph, 15.0, if active { p.blue } else { p.ink2 }))
+                    .child(icon(
+                        glyph,
+                        15.0,
+                        if active { p.accent } else { p.text_secondary },
+                    ))
                     .child(
                         div()
                             .flex_1()
@@ -497,15 +511,15 @@ impl MixerView {
                                 div()
                                     .text_size(px(10.5))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(if active { p.blue } else { p.ink3 })
+                                    .text_color(if active { p.accent } else { p.text_muted })
                                     .child(label),
                             )
                             .child(
                                 div()
                                     .truncate()
-                                    .text_size(px(12.0))
+                                    .text_size(px(TEXT_CONTROL))
                                     .font_weight(FontWeight::MEDIUM)
-                                    .text_color(p.ink)
+                                    .text_color(p.text_primary)
                                     .child(chosen),
                             ),
                     )
@@ -661,15 +675,15 @@ impl MixerView {
             .p(px(12.0))
             .rounded(px(RADIUS_CARD))
             .bg(if wiz.audiophile_mode {
-                alpha(p.mint, 0.10)
+                alpha(p.success, 0.10)
             } else {
-                p.elevated
+                p.bg_elevated
             })
             .border_1()
             .border_color(if wiz.audiophile_mode {
-                alpha(p.mint, 0.45)
+                alpha(p.success, 0.45)
             } else {
-                p.hairline
+                p.border_subtle
             })
             .flex()
             .items_center()
@@ -682,8 +696,8 @@ impl MixerView {
                     .items_center()
                     .justify_center()
                     .rounded(px(RADIUS_CONTROL))
-                    .bg(alpha(p.mint, 0.16))
-                    .child(icon(AUDIOPHILE_WAVE, 16.0, p.mint)),
+                    .bg(alpha(p.success, 0.16))
+                    .child(icon(AUDIOPHILE_WAVE, 16.0, p.success)),
             )
             .child(
                 div()
@@ -694,22 +708,22 @@ impl MixerView {
                     .gap(px(2.0))
                     .child(
                         div()
-                            .text_size(px(12.5))
+                            .text_size(px(TEXT_CONTROL))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.ink)
+                            .text_color(p.text_primary)
                             .child("Audiophile Mode"),
                     )
                     .child(
                         div()
-                            .text_size(px(11.0))
-                            .text_color(p.ink2)
+                            .text_size(px(TEXT_CAPTION))
+                            .text_color(p.text_secondary)
                             .child("Bit-transparent 0 dB listening: bypasses coloration on music/listening channels, prefers 48/96 kHz low-jitter playback & optional Exclusive WASAPI"),
                     ),
             )
             .child(switch(
                 "wiz-audiophile-sw",
                 wiz.audiophile_mode,
-                p.mint,
+                p.success,
                 p,
                 cx,
                 |v, cx| {
@@ -829,15 +843,15 @@ impl MixerView {
             .p(px(12.0))
             .rounded(px(RADIUS_CARD))
             .bg(if wiz.mic_xlr_ch1_only {
-                alpha(p.blue, 0.10)
+                alpha(p.accent, 0.10)
             } else {
-                p.elevated
+                p.bg_elevated
             })
             .border_1()
             .border_color(if wiz.mic_xlr_ch1_only {
-                alpha(p.blue, 0.45)
+                alpha(p.accent, 0.45)
             } else {
-                p.hairline
+                p.border_subtle
             })
             .flex()
             .items_center()
@@ -851,22 +865,22 @@ impl MixerView {
                     .gap(px(2.0))
                     .child(
                         div()
-                            .text_size(px(12.5))
+                            .text_size(px(TEXT_CONTROL))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.ink)
+                            .text_color(p.text_primary)
                             .child("Ch 1 (XLR Only) — Remove Ch 2 Hi-Z Static"),
                     )
                     .child(
                         div()
-                            .text_size(px(11.0))
-                            .text_color(p.ink2)
+                            .text_size(px(TEXT_CAPTION))
+                            .text_color(p.text_secondary)
                             .child("Recommended for Focusrite Scarlett & 2-ch USB interfaces: centers your XLR mic and mutes unplugged Ch 2 instrument noise."),
                     ),
             )
             .child(switch(
                 "wiz-xlr-ch1-sw",
                 wiz.mic_xlr_ch1_only,
-                p.blue,
+                p.accent,
                 p,
                 cx,
                 |v, cx| {
@@ -885,7 +899,7 @@ impl MixerView {
                     .discord_capture_hint()
                     .unwrap_or_else(|| provider.label().to_owned());
                 (
-                    p.mint,
+                    p.success,
                     format!(
                         "Discord MicFX ready ({}) — route Stream Mix in Routing & pick \"{hint}\" in Discord.",
                         provider.label()
@@ -893,7 +907,7 @@ impl MixerView {
                 )
             }
             None => (
-                p.ink3,
+                p.text_muted,
                 "Zero-Driver mode active · Optional: get free WHQL VB-Cable in Routing for Discord MicFX."
                     .to_owned(),
             ),
@@ -903,12 +917,12 @@ impl MixerView {
             .px(px(10.0))
             .py(px(7.0))
             .rounded(px(RADIUS_CONTROL))
-            .bg(p.inset)
+            .bg(p.bg_inset)
             .border_1()
             .border_color(if has_virtual_sink {
-                alpha(p.mint, 0.35)
+                alpha(p.success, 0.35)
             } else {
-                p.subtle
+                p.bg_subtle
             })
             .flex()
             .items_center()
@@ -924,8 +938,8 @@ impl MixerView {
                 div()
                     .flex_1()
                     .min_w(px(0.0))
-                    .text_size(px(11.0))
-                    .text_color(p.ink2)
+                    .text_size(px(TEXT_CAPTION))
+                    .text_color(p.text_secondary)
                     .child(sink_text),
             );
 
@@ -984,15 +998,15 @@ impl MixerView {
             .p(px(12.0))
             .rounded(px(RADIUS_CARD))
             .bg(if wiz.voicemeeter_mode {
-                alpha(p.amber, 0.12)
+                alpha(p.warn, 0.12)
             } else {
-                p.elevated
+                p.bg_elevated
             })
             .border_1()
             .border_color(if wiz.voicemeeter_mode {
-                alpha(p.amber, 0.45)
+                alpha(p.warn, 0.45)
             } else {
-                p.hairline
+                p.border_subtle
             })
             .flex()
             .items_center()
@@ -1014,15 +1028,15 @@ impl MixerView {
                     .justify_center()
                     .rounded(px(5.0))
                     .bg(if wiz.voicemeeter_mode {
-                        p.amber
+                        p.warn
                     } else {
-                        p.inset
+                        p.bg_inset
                     })
                     .border_1()
                     .border_color(if wiz.voicemeeter_mode {
-                        p.amber
+                        p.warn
                     } else {
-                        p.hairline
+                        p.border_subtle
                     })
                     .when(wiz.voicemeeter_mode, |d| d.child(icon(CHECK, 12.0, p.white))),
             )
@@ -1035,15 +1049,15 @@ impl MixerView {
                     .gap(px(2.0))
                     .child(
                         div()
-                            .text_size(px(12.5))
+                            .text_size(px(TEXT_CONTROL))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.ink)
+                            .text_color(p.text_primary)
                             .child("Voicemeeter A1–B2 Bus Routing (Opt-In)"),
                     )
                     .child(
                         div()
-                            .text_size(px(11.0))
-                            .text_color(p.ink2)
+                            .text_size(px(TEXT_CAPTION))
+                            .text_color(p.text_secondary)
                             .child("Optional power-user matrix: shows A1–A3 / B1–B2 bus switches on channels and independent A2/A3/B2 outputs."),
                     ),
             );
@@ -1064,13 +1078,13 @@ fn section_label(text: &'static str, p: &Palette) -> Div {
         .px(px(4.0))
         .text_size(px(10.5))
         .font_weight(FontWeight::SEMIBOLD)
-        .text_color(p.ink3)
+        .text_color(p.text_muted)
         .child(text)
 }
 
 fn device_option_row(
     id: impl Into<ElementId>,
-    leading: &'static [u8],
+    leading: IconName,
     name: impl Into<gpui::SharedString>,
     meta: Option<&'static str>,
     selected: bool,
@@ -1084,25 +1098,29 @@ fn device_option_row(
         .py(px(9.0))
         .rounded(px(RADIUS_CONTROL))
         .bg(if selected {
-            alpha(p.blue, 0.12)
+            alpha(p.accent, 0.12)
         } else {
-            p.elevated
+            p.bg_elevated
         })
         .border_1()
-        .border_color(if selected { p.blue } else { p.hairline })
+        .border_color(if selected { p.accent } else { p.border_subtle })
         .flex()
         .items_center()
         .gap(px(10.0))
         .cursor_pointer()
         .hover(|s| {
             s.bg(if selected {
-                alpha(p.blue, 0.16)
+                alpha(p.accent, 0.16)
             } else {
-                p.hover
+                p.bg_hover
             })
         })
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .child(icon(leading, 15.0, if selected { p.blue } else { p.ink2 }))
+        .child(icon(
+            leading,
+            15.0,
+            if selected { p.accent } else { p.text_secondary },
+        ))
         .child(
             div()
                 .flex_1()
@@ -1112,16 +1130,16 @@ fn device_option_row(
                 .child(
                     div()
                         .truncate()
-                        .text_size(px(12.5))
+                        .text_size(px(TEXT_CONTROL))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(p.ink)
+                        .text_color(p.text_primary)
                         .child(name.into()),
                 )
                 .when_some(meta, |d, m| {
-                    d.child(div().text_size(px(10.5)).text_color(p.ink3).child(m))
+                    d.child(div().text_size(px(10.5)).text_color(p.text_muted).child(m))
                 }),
         )
-        .when(selected, |d| d.child(icon(CHECK, 15.0, p.blue)))
+        .when(selected, |d| d.child(icon(CHECK, 15.0, p.accent)))
 }
 
 fn choice_card(
@@ -1138,21 +1156,21 @@ fn choice_card(
         .p(px(14.0))
         .rounded(px(RADIUS_CARD))
         .bg(if selected {
-            alpha(p.blue, 0.12)
+            alpha(p.accent, 0.12)
         } else {
-            p.elevated
+            p.bg_elevated
         })
         .border_1()
-        .border_color(if selected { p.blue } else { p.hairline })
+        .border_color(if selected { p.accent } else { p.border_subtle })
         .flex()
         .flex_col()
         .gap(px(5.0))
         .cursor_pointer()
         .hover(|s| {
             s.bg(if selected {
-                alpha(p.blue, 0.16)
+                alpha(p.accent, 0.16)
             } else {
-                p.hover
+                p.bg_hover
             })
         })
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -1163,14 +1181,19 @@ fn choice_card(
                 .justify_between()
                 .child(
                     div()
-                        .text_size(px(13.0))
+                        .text_size(px(TEXT_CONTROL))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(p.ink)
+                        .text_color(p.text_primary)
                         .child(title),
                 )
-                .when(selected, |d| d.child(icon(CHECK, 14.0, p.blue))),
+                .when(selected, |d| d.child(icon(CHECK, 14.0, p.accent))),
         )
-        .child(div().text_size(px(11.5)).text_color(p.ink2).child(desc))
+        .child(
+            div()
+                .text_size(px(TEXT_CAPTION))
+                .text_color(p.text_secondary)
+                .child(desc),
+        )
 }
 
 #[cfg(test)]

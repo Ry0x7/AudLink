@@ -10,17 +10,20 @@ use gpui::{
 };
 
 use crate::domain::models::{SoundPad, MAX_GAIN_DB, MIN_GAIN_DB};
-use crate::ui::controls::{
+use crate::ui::components::controls::{
     button, icon_button, primary_button, slider, text_input, toggle_pill, SliderInput, TextFieldId,
 };
-use crate::ui::icons::{
+use crate::ui::design::icons::{
     icon, BROADCAST, HEADPHONES, PAD_GRID, PLAY, PLUS, REFRESH, STOP_SQUARE, TRASH,
 };
-use crate::ui::mixer_view::MixerView;
-use crate::ui::theme::{
-    alpha, format_db, format_percent, gain_db_to_ratio, parse_hex_color, ratio_to_gain_db,
-    tabular_nums, Palette, RADIUS_CARD, RADIUS_CONTROL, RADIUS_PILL,
+use crate::ui::design::theme::{alpha, parse_hex_color, Palette};
+use crate::ui::design::tokens::{RADIUS_CARD, RADIUS_CONTROL, RADIUS_PILL};
+use crate::ui::design::typography::{
+    tabular_nums, MONO_FONT_FAMILY, TEXT_BODY, TEXT_CAPTION, TEXT_CONTROL, TEXT_PAGE_TITLE,
+    TEXT_SECTION,
 };
+use crate::ui::model::{format_db, format_percent, gain_db_to_ratio, ratio_to_gain_db};
+use crate::ui::state::MixerView;
 
 /// Apple-Pro accent swatches offered when adding a custom WAV pad.
 const PAD_SWATCHES: [&str; 6] = [
@@ -59,14 +62,14 @@ impl MixerView {
                     .gap(px(10.0))
                     .child(
                         div()
-                            .size(px(36.0))
+                            .size(px(38.0))
                             .flex_none()
                             .flex()
                             .items_center()
                             .justify_center()
-                            .rounded(px(9.0))
-                            .bg(alpha(p.blue, 0.14))
-                            .child(icon(PAD_GRID, 18.0, p.blue)),
+                            .rounded(px(RADIUS_CARD))
+                            .bg(p.accent_subtle)
+                            .child(icon(PAD_GRID, 20.0, p.accent)),
                     )
                     .child(
                         div()
@@ -75,14 +78,14 @@ impl MixerView {
                             .gap(px(2.0))
                             .child(
                                 div()
-                                    .text_size(px(17.0))
+                                    .text_size(px(TEXT_PAGE_TITLE))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child("Soundboard"),
                             )
                             .child(
                                 div()
-                                    .text_size(px(12.0))
-                                    .text_color(p.ink2)
+                                    .text_size(px(TEXT_CONTROL))
+                                    .text_color(p.text_secondary)
                                     .child("One-click audio pads routed to My Mix or Stream"),
                             ),
                     ),
@@ -123,9 +126,9 @@ impl MixerView {
                             .items_center()
                             .gap(px(6.0))
                             .rounded(px(RADIUS_CONTROL))
-                            .bg(p.red)
+                            .bg(p.danger)
                             .text_color(p.white)
-                            .text_size(px(12.5))
+                            .text_size(px(TEXT_CONTROL))
                             .font_weight(FontWeight::SEMIBOLD)
                             .cursor_pointer()
                             .hover(|s| s.opacity(0.9))
@@ -149,14 +152,14 @@ impl MixerView {
                 .py(px(48.0))
                 .child(
                     div()
-                        .text_size(px(15.0))
+                        .text_size(px(TEXT_SECTION))
                         .font_weight(FontWeight::SEMIBOLD)
                         .child("No sound pads configured"),
                 )
                 .child(
                     div()
-                        .text_size(px(12.5))
-                        .text_color(p.ink2)
+                        .text_size(px(TEXT_CONTROL))
+                        .text_color(p.text_secondary)
                         .child("Add a WAV file pad or restore the 6 built-in studio sounds."),
                 )
                 .child(
@@ -202,7 +205,7 @@ impl MixerView {
     fn render_add_pad_form(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
         let mut swatches = div().flex().items_center().gap(px(6.0));
         for (idx, hex) in PAD_SWATCHES.iter().enumerate() {
-            let color = parse_hex_color(hex, p.blue);
+            let color = parse_hex_color(hex, p.accent);
             let active = self.pad_color_draft.eq_ignore_ascii_case(hex);
             let chosen = (*hex).to_owned();
             swatches = swatches.child(
@@ -225,15 +228,15 @@ impl MixerView {
         div()
             .p(px(14.0))
             .rounded(px(RADIUS_CARD))
-            .bg(p.card)
+            .bg(p.bg_surface)
             .border_1()
-            .border_color(alpha(p.blue, 0.4))
+            .border_color(alpha(p.accent, 0.4))
             .flex()
             .flex_col()
             .gap(px(10.0))
             .child(
                 div()
-                    .text_size(px(13.0))
+                    .text_size(px(TEXT_CONTROL))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child("New WAV Sound Pad"),
             )
@@ -274,7 +277,12 @@ impl MixerView {
                             .flex()
                             .items_center()
                             .gap(px(8.0))
-                            .child(div().text_size(px(11.5)).text_color(p.ink2).child("Accent"))
+                            .child(
+                                div()
+                                    .text_size(px(TEXT_CAPTION))
+                                    .text_color(p.text_secondary)
+                                    .child("Accent"),
+                            )
                             .child(swatches),
                     )
                     .child(
@@ -305,7 +313,7 @@ impl MixerView {
         p: &Palette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let accent = parse_hex_color(&pad.color_accent, p.blue);
+        let accent = parse_hex_color(&pad.color_accent, p.accent);
         let pad_id = pad.id.clone();
         let flashing = self.flashing_pad_id.as_deref() == Some(pad.id.as_str());
         let vol_readout = if pro {
@@ -342,7 +350,7 @@ impl MixerView {
             .flex_1()
             .min_w(px(0.0))
             .rounded(px(RADIUS_CARD))
-            .bg(p.card)
+            .bg(p.bg_surface)
             .border_1()
             .border_color(alpha(accent, 0.35))
             .overflow_hidden()
@@ -388,11 +396,11 @@ impl MixerView {
                                         .flex()
                                         .items_center()
                                         .rounded(px(RADIUS_PILL))
-                                        .bg(p.elevated)
+                                        .bg(p.bg_elevated)
                                         .border_1()
-                                        .border_color(p.hairline)
+                                        .border_color(p.border_subtle)
                                         .text_size(px(10.5))
-                                        .text_color(p.ink2)
+                                        .text_color(p.text_secondary)
                                         .child(hk),
                                 )
                             }),
@@ -405,16 +413,16 @@ impl MixerView {
                             .child(
                                 div()
                                     .truncate()
-                                    .text_size(px(14.0))
+                                    .text_size(px(TEXT_BODY))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(p.ink)
+                                    .text_color(p.text_primary)
                                     .child(pad.name.clone()),
                             )
                             .child(
                                 div()
                                     .truncate()
-                                    .text_size(px(11.0))
-                                    .text_color(p.ink3)
+                                    .text_size(px(TEXT_CAPTION))
+                                    .text_color(p.text_muted)
                                     .child(pad_source_label(pad)),
                             ),
                     ),
@@ -424,7 +432,7 @@ impl MixerView {
                     .px(px(12.0))
                     .py(px(10.0))
                     .border_t_1()
-                    .border_color(p.subtle)
+                    .border_color(p.bg_subtle)
                     .flex()
                     .flex_col()
                     .gap(px(8.0))
@@ -456,9 +464,10 @@ impl MixerView {
                                 div()
                                     .w(px(50.0))
                                     .text_right()
-                                    .text_size(px(11.0))
+                                    .text_size(px(TEXT_CAPTION))
+                                    .font_family(MONO_FONT_FAMILY)
                                     .font_features(tabular_nums())
-                                    .text_color(p.ink2)
+                                    .text_color(p.text_secondary)
                                     .child(vol_readout),
                             ),
                     )
@@ -478,7 +487,7 @@ impl MixerView {
                                             ElementId::Name(format!("pad-mon-{}", pad.id).into()),
                                             "My Mix",
                                             pad.route_to_monitor,
-                                            p.blue,
+                                            p.accent,
                                             p,
                                         )
                                         .gap(px(4.0))
@@ -488,7 +497,7 @@ impl MixerView {
                                             if pad.route_to_monitor {
                                                 p.white
                                             } else {
-                                                p.ink3
+                                                p.text_muted
                                             },
                                         ))
                                         .on_click(
@@ -502,14 +511,18 @@ impl MixerView {
                                             ElementId::Name(format!("pad-str-{}", pad.id).into()),
                                             "Stream",
                                             pad.route_to_stream,
-                                            p.mint,
+                                            p.success,
                                             p,
                                         )
                                         .gap(px(4.0))
                                         .child(icon(
                                             BROADCAST,
                                             11.0,
-                                            if pad.route_to_stream { p.white } else { p.ink3 },
+                                            if pad.route_to_stream {
+                                                p.white
+                                            } else {
+                                                p.text_muted
+                                            },
                                         ))
                                         .on_click(
                                             cx.listener(move |view, _, _, cx| {
@@ -522,11 +535,11 @@ impl MixerView {
                                 icon_button(
                                     ElementId::Name(format!("pad-del-{}", pad.id).into()),
                                     TRASH,
-                                    p.ink3,
+                                    p.text_muted,
                                     p,
                                 )
                                 .size(px(24.0))
-                                .hover(|s| s.bg(alpha(p.red, 0.14)))
+                                .hover(|s| s.bg(alpha(p.danger, 0.14)))
                                 .on_click(cx.listener(
                                     move |view, _, _, cx| {
                                         view.delete_sound_pad(&id_del, cx);

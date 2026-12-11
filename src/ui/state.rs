@@ -1,6 +1,6 @@
-//! Root studio console (`MixerView`): state + actions, event-driven service bridge (zero idle
-//! polling), unified Apple-Pro frameless titlebar, collapsible Sequoia sidebar, 6 studio pages,
-//! Mini Mode switching, background plugin/app discovery, and `UserSettings` persistence.
+//! `MixerView` state and controller methods: event-driven service bridge (zero idle
+//! polling), actions, persistence, popovers, toasts, text fields, and keyboard handling.
+//! Layout and page rendering live in `ui::layout` / `ui::pages`.
 
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -11,10 +11,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    div, ease_out_quint, point, prelude::*, px, size, Animation, AnimationExt, Context, Div,
-    ElementId, FocusHandle, FontWeight, Hsla, IntoElement, KeyDownEvent, MouseButton,
-    MouseDownEvent, Pixels, Point, Render, ScrollEvent, ScrollHandle, SharedString, Task, Window,
-    WindowControlArea,
+    point, prelude::*, px, size, Context, Div, FocusHandle, KeyDownEvent, MouseButton,
+    MouseDownEvent, Pixels, Point, ScrollHandle, SharedString, Task, Window,
 };
 use tokio::sync::broadcast::error::RecvError;
 use tracing::warn;
@@ -42,26 +40,25 @@ use crate::system::settings::{
 };
 use crate::system::startup::set_startup_enabled;
 use crate::system::updater::ReleaseInfo;
-use crate::ui::app_logo::{
+use crate::ui::components::app_avatar::{
     clear_negative_process_cache, render_image_for_process, snapshot_window_titles,
 };
-use crate::ui::controls::{button, icon_button, segmented, SliderInput, TextFieldId, ViewAction};
-use crate::ui::effects_page::PluginFormatFilter;
-use crate::ui::fx_sheet::FxTab;
-use crate::ui::help_overlay::HelpTab;
-use crate::ui::icons::{
-    brand_mark, icon, ARROW_DOWN, AUDIOPHILE_WAVE, CHEVRON_LEFT, CHEVRON_RIGHT, EYE, HELP_CIRCLE,
-    LAYOUT_HORIZONTAL, LAYOUT_VERTICAL, MINI_WINDOW, MOON, PLUS, SUN, WIN_CLOSE, WIN_MAX, WIN_MIN,
-    WIN_RESTORE,
+use crate::ui::components::controls::{SliderInput, TextFieldId};
+use crate::ui::design::theme::{Appearance, Palette};
+use crate::ui::design::tokens::{
+    FULL_WINDOW_HEIGHT_PX, FULL_WINDOW_WIDTH_PX, MINI_WINDOW_HEIGHT_PX, MINI_WINDOW_WIDTH_PX,
 };
-use crate::ui::onboarding::OnboardingState;
-use crate::ui::overlays::{AddChannelTab, PopoverKind, SourcePickerTab, Toast, ToastKind};
-use crate::ui::theme::{
-    alpha, channel_kind_label, map_keystroke_to_action, prefs_path, ratio_to_gain_db, unique_name,
-    Appearance, NavPage, Palette, ShortcutAction, UiMode, UiPrefs, FULL_WINDOW_HEIGHT_PX,
-    FULL_WINDOW_WIDTH_PX, MINI_WINDOW_HEIGHT_PX, MINI_WINDOW_WIDTH_PX, RADIUS_CONTROL, RADIUS_PILL,
-    TITLEBAR_HEIGHT_PX,
+use crate::ui::model::{
+    channel_kind_label, map_keystroke_to_action, prefs_path, ratio_to_gain_db, unique_name,
+    NavPage, ShortcutAction, UiMode, UiPrefs,
 };
+use crate::ui::overlays::fx_sheet::FxTab;
+use crate::ui::overlays::help_guide::HelpTab;
+use crate::ui::overlays::onboarding::OnboardingState;
+use crate::ui::overlays::popovers::{
+    AddChannelTab, PopoverKind, SourcePickerTab, Toast, ToastKind,
+};
+use crate::ui::pages::effects::PluginFormatFilter;
 use crate::ui::{next_audition_mode, next_dual_output_mode};
 
 /// Clamps a scroll offset along one axis to `[-max_offset, 0.0]`.
@@ -216,7 +213,7 @@ pub struct MixerView {
 
     pub(crate) update_status: UpdateStatus,
     next_toast_id: u64,
-    focus_handle: FocusHandle,
+    pub(crate) focus_handle: FocusHandle,
     _event_task: Task<()>,
     _rec_task: Option<Task<()>>,
 }
@@ -2210,7 +2207,7 @@ impl MixerView {
         }
     }
 
-    fn handle_key_down(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+    pub(crate) fn handle_key_down(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
         // 1. Live global hotkey recorder captures the next non-modifier keystroke (Esc cancels).
         if let Some(action) = self.recording_hotkey {
             let key = event.keystroke.key.as_str();
@@ -2350,462 +2347,6 @@ impl MixerView {
             }),
         )
     }
-
-    fn render_titlebar(&self, window: &Window, cx: &mut Context<Self>) -> Div {
-        let p = self.palette();
-        let pro = self.is_pro();
-        let running = self.engine_status.running;
-        let hidden = self.hidden_count();
-
-        let brand = div()
-            .flex()
-            .items_center()
-            .gap(px(10.0))
-            .pl(px(16.0))
-            .pr(px(8.0))
-            .h_full()
-            .window_control_area(WindowControlArea::Drag)
-            .child(brand_mark(30.0, &p))
-            .child(
-                div()
-                    .text_size(px(15.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("AudLink"),
-            )
-            .child(div().size(px(8.0)).rounded(px(RADIUS_PILL)).bg(if running {
-                p.mint
-            } else {
-                p.ink3
-            }));
-
-        let simple_action: ViewAction = Rc::new(|v, cx| v.set_ui_mode(UiMode::Simple, cx));
-        let pro_action: ViewAction = Rc::new(|v, cx| v.set_ui_mode(UiMode::Pro, cx));
-        let mode = segmented(
-            "mode",
-            vec![
-                ("Simple".into(), !pro, simple_action),
-                ("Pro".into(), pro, pro_action),
-            ],
-            &p,
-            cx,
-        );
-
-        let theme_icon = if self.is_dark() { SUN } else { MOON };
-
-        let actions = div()
-            .flex()
-            .items_center()
-            .gap(px(6.0))
-            .pr(px(8.0))
-            .child(
-                icon_button("tb-help", HELP_CIRCLE, p.ink2, &p)
-                    .size(px(32.0))
-                    .on_click(cx.listener(|view, _, _, cx| view.toggle_help(cx))),
-            )
-            .when(self.active_page == NavPage::Mixer, |d| {
-                d.child(Self::popover_opener(
-                    button("tb-add", Some(PLUS), "Add Channel", &p).h(px(32.0)),
-                    PopoverKind::Add,
-                    cx,
-                ))
-                .when(hidden > 0, |d| {
-                    d.child(Self::popover_opener(
-                        button("tb-hidden", Some(EYE), format!("Hidden ({hidden})"), &p)
-                            .h(px(32.0)),
-                        PopoverKind::Hidden,
-                        cx,
-                    ))
-                })
-            })
-            .when_some(
-                match &self.update_status {
-                    UpdateStatus::Available(rel) => Some(rel.version.clone()),
-                    _ => None,
-                },
-                |d, version| {
-                    d.child(
-                        div()
-                            .id("tb-update")
-                            .h(px(28.0))
-                            .px(px(10.0))
-                            .flex()
-                            .items_center()
-                            .gap(px(5.0))
-                            .rounded(px(RADIUS_PILL))
-                            .bg(alpha(p.blue, 0.16))
-                            .text_color(p.blue)
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .cursor_pointer()
-                            .hover(|s| s.bg(alpha(p.blue, 0.26)))
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(
-                                cx.listener(|view, _, _, cx| view.navigate(NavPage::Settings, cx)),
-                            )
-                            .child(icon(ARROW_DOWN, 14.0, p.blue))
-                            .child(format!("Update v{version}")),
-                    )
-                },
-            )
-            .child(
-                icon_button("tb-mini", MINI_WINDOW, p.ink2, &p)
-                    .size(px(32.0))
-                    .on_click(cx.listener(|view, _, window, cx| view.toggle_mini_mode(window, cx))),
-            )
-            .child(
-                icon_button("tb-theme", theme_icon, p.ink2, &p)
-                    .size(px(32.0))
-                    .on_click(cx.listener(|view, _, _, cx| view.toggle_appearance(cx))),
-            );
-
-        let win_btn = |id: &'static str, data: &'static [u8], hover: Hsla| {
-            div()
-                .id(id)
-                .w(px(44.0))
-                .h_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .hover(move |s| s.bg(hover))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(icon(data, 16.0, p.ink2))
-        };
-        let max_icon = if crate::ui::is_window_maximized(window) {
-            WIN_RESTORE
-        } else {
-            WIN_MAX
-        };
-        let window_controls = div()
-            .flex()
-            .h_full()
-            .child(
-                win_btn("win-min", WIN_MIN, p.hover)
-                    .on_click(cx.listener(|view, _, window, cx| view.handle_minimize(window, cx))),
-            )
-            .child(win_btn("win-max", max_icon, p.hover).on_click(cx.listener(
-                |_, _, window, cx| {
-                    crate::ui::toggle_maximize_window(window);
-                    cx.notify();
-                },
-            )))
-            .child(
-                win_btn("win-close", WIN_CLOSE, p.red)
-                    .on_click(cx.listener(|view, _, window, cx| view.handle_close(window, cx))),
-            );
-
-        let drag_spacer = || {
-            div()
-                .flex_1()
-                .h_full()
-                .window_control_area(WindowControlArea::Drag)
-        };
-
-        div()
-            .h(px(TITLEBAR_HEIGHT_PX))
-            .flex_none()
-            .w_full()
-            .flex()
-            .flex_row()
-            .items_center()
-            .bg(p.titlebar)
-            .border_b_1()
-            .border_color(p.hairline)
-            .child(brand)
-            .child(drag_spacer())
-            .child(mode)
-            .child(drag_spacer())
-            .child(actions)
-            .child(window_controls)
-    }
-
-    fn render_empty_deck(&self, cx: &mut Context<Self>) -> Div {
-        let p = self.palette();
-        let hidden = self.hidden_count();
-        div()
-            .flex_1()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap(px(12.0))
-            .child(
-                div()
-                    .text_size(px(17.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("No channels shown"),
-            )
-            .child(
-                div()
-                    .text_size(px(13.0))
-                    .text_color(p.ink2)
-                    .child("Add a running app, audio device, or restore the studio layout."),
-            )
-            .child(
-                div()
-                    .flex()
-                    .gap(px(8.0))
-                    .child(
-                        button("empty-reset", None, "Restore Defaults", &p)
-                            .on_click(cx.listener(|view, _, _, cx| view.reset_studio(cx))),
-                    )
-                    .when(hidden > 0, |d| {
-                        d.child(
-                            button("empty-show", Some(EYE), "Show Hidden", &p)
-                                .on_click(cx.listener(|view, _, _, cx| view.show_all_hidden(cx))),
-                        )
-                    })
-                    .child(Self::popover_opener(
-                        button("empty-add", Some(PLUS), "Add Channel", &p),
-                        PopoverKind::Add,
-                        cx,
-                    )),
-            )
-    }
-
-    fn render_mixer_page(&self, cx: &mut Context<Self>) -> Div {
-        let p = self.palette();
-        let horizontal = self.settings.horizontal_mixer;
-        let visible: Vec<ChannelState> = self
-            .state
-            .channels
-            .iter()
-            .filter(|c| !c.hidden)
-            .cloned()
-            .collect();
-
-        // Compact mixer header bar: channel count + active mode badges + Vertical | Horizontal toggle
-        let layout_btn =
-            |id: &'static str, glyph: &'static [u8], label: &'static str, active: bool| {
-                div()
-                    .id(id)
-                    .h(px(24.0))
-                    .px(px(9.0))
-                    .flex()
-                    .items_center()
-                    .gap(px(5.0))
-                    .rounded(px(RADIUS_CONTROL - 1.0))
-                    .text_size(px(11.5))
-                    .font_weight(if active {
-                        FontWeight::SEMIBOLD
-                    } else {
-                        FontWeight::MEDIUM
-                    })
-                    .text_color(if active { p.ink } else { p.ink2 })
-                    .when(active, |d| d.bg(p.elevated).shadow_sm())
-                    .when(!active, |d| d.hover(|s| s.text_color(p.ink)))
-                    .cursor_pointer()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(icon(glyph, 13.0, if active { p.blue } else { p.ink3 }))
-                    .child(label)
-            };
-
-        let layout_toggle = div()
-            .flex()
-            .items_center()
-            .p(px(2.0))
-            .gap(px(2.0))
-            .rounded(px(RADIUS_CONTROL + 1.0))
-            .bg(p.inset)
-            .border_1()
-            .border_color(p.subtle)
-            .child(
-                layout_btn("mix-layout-v", LAYOUT_VERTICAL, "Vertical", !horizontal)
-                    .on_click(cx.listener(|view, _, _, cx| view.set_horizontal_mixer(false, cx))),
-            )
-            .child(
-                layout_btn("mix-layout-h", LAYOUT_HORIZONTAL, "Horizontal", horizontal)
-                    .on_click(cx.listener(|view, _, _, cx| view.set_horizontal_mixer(true, cx))),
-            );
-
-        let show_deck_scroll_btns = !horizontal && visible.len() > 4;
-        let scroll_btns = show_deck_scroll_btns.then(|| {
-            let offset_x = f32::from(self.channel_deck_scroll.offset().x);
-            let max_x = f32::from(self.channel_deck_scroll.max_offset().x).max(0.0);
-            let at_start = offset_x >= -1.0;
-            let at_end = max_x > 0.5 && offset_x <= -max_x + 1.0;
-
-            div()
-                .flex()
-                .items_center()
-                .gap(px(4.0))
-                .child(
-                    icon_button(
-                        "deck-scroll-left",
-                        CHEVRON_LEFT,
-                        if at_start { p.ink3 } else { p.ink2 },
-                        &p,
-                    )
-                    .size(px(26.0))
-                    .bg(p.inset)
-                    .border_1()
-                    .border_color(p.subtle)
-                    .when(at_start, |d| d.opacity(0.55))
-                    .on_click(cx.listener(|view, _, _, cx| {
-                        shift_scroll_x(&view.channel_deck_scroll, 220.0);
-                        cx.notify();
-                    })),
-                )
-                .child(
-                    icon_button(
-                        "deck-scroll-right",
-                        CHEVRON_RIGHT,
-                        if at_end { p.ink3 } else { p.ink2 },
-                        &p,
-                    )
-                    .size(px(26.0))
-                    .bg(p.inset)
-                    .border_1()
-                    .border_color(p.subtle)
-                    .when(at_end, |d| d.opacity(0.55))
-                    .on_click(cx.listener(|view, _, _, cx| {
-                        shift_scroll_x(&view.channel_deck_scroll, -220.0);
-                        cx.notify();
-                    })),
-                )
-        });
-
-        let header_controls = div()
-            .flex()
-            .items_center()
-            .gap(px(8.0))
-            .children(scroll_btns)
-            .child(layout_toggle);
-
-        let mixer_header = div()
-            .flex_none()
-            .w_full()
-            .px(px(16.0))
-            .pt(px(10.0))
-            .pb(px(2.0))
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(10.0))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .text_size(px(12.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(p.ink2)
-                            .child(format!("{} Channels", visible.len())),
-                    )
-                    .when(self.settings.audiophile_mode, |d| {
-                        d.child(
-                            div()
-                                .h(px(20.0))
-                                .px(px(8.0))
-                                .flex()
-                                .items_center()
-                                .gap(px(4.0))
-                                .rounded(px(RADIUS_PILL))
-                                .bg(alpha(p.mint, 0.14))
-                                .border_1()
-                                .border_color(alpha(p.mint, 0.35))
-                                .text_size(px(10.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(p.mint)
-                                .child(icon(AUDIOPHILE_WAVE, 11.0, p.mint))
-                                .child("Audiophile"),
-                        )
-                    })
-                    .when(self.settings.voicemeeter_mode, |d| {
-                        d.child(
-                            div()
-                                .h(px(20.0))
-                                .px(px(8.0))
-                                .flex()
-                                .items_center()
-                                .rounded(px(RADIUS_PILL))
-                                .bg(alpha(p.amber, 0.14))
-                                .border_1()
-                                .border_color(alpha(p.amber, 0.35))
-                                .text_size(px(10.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(p.amber)
-                                .child("Voicemeeter A1–B2"),
-                        )
-                    }),
-            )
-            .child(header_controls);
-
-        let deck = if visible.is_empty() {
-            self.render_empty_deck(cx).into_any_element()
-        } else if horizontal {
-            let mut list = div()
-                .w_full()
-                .max_w(px(1120.0))
-                .mx_auto()
-                .flex()
-                .flex_col()
-                .gap(px(8.0));
-            for ch in &visible {
-                list = list.child(self.render_horizontal_channel_card(ch, cx));
-            }
-            div()
-                .id("channel-deck-h")
-                .flex_1()
-                .min_h(px(0.0))
-                .w_full()
-                .overflow_y_scroll()
-                .px(px(16.0))
-                .py(px(12.0))
-                .child(list)
-                .into_any_element()
-        } else {
-            let mut inner = div()
-                .flex_none()
-                .h_full()
-                .flex()
-                .flex_row()
-                .items_stretch()
-                .justify_start()
-                .gap(px(12.0))
-                .px(px(16.0));
-            for ch in &visible {
-                inner = inner.child(self.render_channel_card(ch, cx));
-            }
-            let deck_scroll = self.channel_deck_scroll.clone();
-            div()
-                .id("channel-deck")
-                .flex_1()
-                .min_h(px(0.0))
-                .w_full()
-                .flex()
-                .flex_row()
-                .items_stretch()
-                .py(px(12.0))
-                .overflow_x_scroll()
-                .track_scroll(&self.channel_deck_scroll)
-                .on_scroll(cx.listener(move |_, _ev: &ScrollEvent, _, cx| {
-                    // GPUI's built-in scroll listener translates both horizontal trackpad `delta.x`
-                    // and vertical mousewheel `delta.y` into `offset.x` on an `overflow_x_scroll`
-                    // container; clamp cleanly to `[-max_offset.x, 0.0]` and stop propagation.
-                    let max_x = f32::from(deck_scroll.max_offset().x).max(0.0);
-                    if max_x > 0.5 {
-                        shift_scroll_x(&deck_scroll, 0.0);
-                        cx.stop_propagation();
-                        cx.notify();
-                    }
-                }))
-                .child(inner)
-                .into_any_element()
-        };
-
-        div()
-            .flex_1()
-            .min_h(px(0.0))
-            .w_full()
-            .flex()
-            .flex_col()
-            .child(mixer_header)
-            .child(deck)
-            .child(self.render_dock(cx))
-    }
 }
 
 fn open_path_in_shell(dir: &Path, label: &str, view: &mut MixerView, cx: &mut Context<MixerView>) {
@@ -2822,103 +2363,6 @@ fn open_path_in_shell(dir: &Path, label: &str, view: &mut MixerView, cx: &mut Co
             ToastKind::Error,
             cx,
         );
-    }
-}
-
-impl Render for MixerView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = self.palette();
-        let toasts = self.render_toasts(cx);
-
-        if self.mini_mode {
-            return div()
-                .id("audlink-mini-root")
-                .track_focus(&self.focus_handle)
-                .on_key_down(cx.listener(|view, event: &KeyDownEvent, _, cx| {
-                    view.handle_key_down(event, cx);
-                }))
-                .relative()
-                .size_full()
-                .bg(p.canvas)
-                .text_color(p.ink)
-                .text_size(px(13.0))
-                .child(self.render_mini_mode(window, cx))
-                .when_some(toasts, |d, el| d.child(gpui::deferred(el).with_priority(4)));
-        }
-
-        let page_inner = match self.active_page {
-            NavPage::Mixer => self.render_mixer_page(cx).into_any_element(),
-            NavPage::Soundboard => self.render_soundboard_page(cx).into_any_element(),
-            NavPage::Recorder => self.render_recorder_page(cx).into_any_element(),
-            NavPage::Effects => self.render_effects_page(cx).into_any_element(),
-            NavPage::Routing => self.render_routing_page(cx).into_any_element(),
-            NavPage::Settings => self.render_settings_page(cx).into_any_element(),
-        };
-        let page_content = div()
-            .flex_1()
-            .min_h(px(0.0))
-            .w_full()
-            .flex()
-            .flex_col()
-            .child(page_inner)
-            .with_animation(
-                ElementId::Name(format!("page-enter-{}", self.page_nonce).into()),
-                Animation::new(Duration::from_millis(180)).with_easing(ease_out_quint()),
-                |el, delta| el.opacity(0.35 + 0.65 * delta),
-            );
-
-        let popover = self.render_popover_layer(window, cx);
-        let fx_sheet = self.render_fx_sheet(cx);
-        let onboarding = self.render_onboarding(cx);
-        let help = self.render_help_overlay(cx);
-
-        div()
-            .id("audlink-root")
-            .track_focus(&self.focus_handle)
-            .on_key_down(cx.listener(|view, event: &KeyDownEvent, _, cx| {
-                view.handle_key_down(event, cx);
-            }))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|view, _, _, cx| view.blur_text_field(cx)),
-            )
-            .relative()
-            .size_full()
-            .flex()
-            .flex_col()
-            .bg(p.canvas)
-            .text_color(p.ink)
-            .text_size(px(13.0))
-            .child(self.render_titlebar(window, cx))
-            .child(
-                div()
-                    .flex_1()
-                    .min_h(px(0.0))
-                    .w_full()
-                    .flex()
-                    .flex_row()
-                    .child(self.render_sidebar(cx))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .h_full()
-                            .flex()
-                            .flex_col()
-                            .child(page_content),
-                    ),
-            )
-            .when_some(popover, |d, el| {
-                d.child(gpui::deferred(el).with_priority(1))
-            })
-            .when_some(fx_sheet, |d, el| {
-                d.child(gpui::deferred(el).with_priority(3))
-            })
-            .when_some(onboarding, |d, el| {
-                d.child(gpui::deferred(el).with_priority(3))
-            })
-            .when_some(help, |d, el| d.child(gpui::deferred(el).with_priority(3)))
-            .when_some(toasts, |d, el| d.child(gpui::deferred(el).with_priority(4)))
     }
 }
 

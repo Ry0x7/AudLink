@@ -9,7 +9,7 @@ use gpui::{
 };
 
 use crate::domain::models::{SpectrumData, SPECTRUM_BANDS, SPECTRUM_FLOOR_DB};
-use crate::ui::theme::{alpha, Palette};
+use crate::ui::design::theme::{alpha, Palette};
 
 /// Maps a spectrum band magnitude in `[SPECTRUM_FLOOR_DB (-72), 0.0]` dBFS to `[0.0, 1.0]`.
 #[inline]
@@ -54,7 +54,7 @@ pub fn paint_spectrum_bands(
     if !eq_backdrop {
         window.paint_quad(fill(
             bounds(point(px(ox), px(oy + h - 1.0)), size(px(w), px(1.0))),
-            p.subtle,
+            p.bg_subtle,
         ));
     }
 
@@ -72,9 +72,9 @@ pub fn paint_spectrum_bands(
         let x = ox + i as f32 * (bar_w + gap);
 
         let bar_tint = if data.bands_db[i] >= -3.0 {
-            p.red
+            p.danger
         } else if data.bands_db[i] >= -10.0 {
-            p.amber
+            p.warn
         } else {
             accent
         };
@@ -105,9 +105,9 @@ pub fn paint_spectrum_bands(
 
         if peak > 0.015 {
             let peak_tint = if data.peaks_db[i] >= -3.0 {
-                p.red
+                p.danger
             } else if data.peaks_db[i] >= -10.0 {
-                p.amber
+                p.warn
             } else {
                 accent
             };
