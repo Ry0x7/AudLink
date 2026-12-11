@@ -40,6 +40,7 @@ use crate::system::settings::{
     UserSettings, HOTKEY_MOD_ALT, HOTKEY_MOD_CTRL, HOTKEY_MOD_SHIFT, HOTKEY_MOD_WIN,
 };
 use crate::system::startup::set_startup_enabled;
+use crate::system::updater::ReleaseInfo;
 use crate::ui::app_logo::{
     clear_negative_process_cache, render_image_for_process, snapshot_window_titles,
 };
@@ -47,16 +48,17 @@ use crate::ui::controls::{button, icon_button, segmented, SliderInput, TextField
 use crate::ui::effects_page::PluginFormatFilter;
 use crate::ui::fx_sheet::FxTab;
 use crate::ui::icons::{
-    brand_mark, icon, AUDIOPHILE_WAVE, CHEVRON_LEFT, CHEVRON_RIGHT, EYE, LAYOUT_HORIZONTAL,
-    LAYOUT_VERTICAL, MINI_WINDOW, MOON, PLUS, SUN, WIN_CLOSE, WIN_MAX, WIN_MIN, WIN_RESTORE,
+    brand_mark, icon, ARROW_DOWN, AUDIOPHILE_WAVE, CHEVRON_LEFT, CHEVRON_RIGHT, EYE,
+    LAYOUT_HORIZONTAL, LAYOUT_VERTICAL, MINI_WINDOW, MOON, PLUS, SUN, WIN_CLOSE, WIN_MAX, WIN_MIN,
+    WIN_RESTORE,
 };
 use crate::ui::onboarding::OnboardingState;
 use crate::ui::overlays::{AddChannelTab, PopoverKind, SourcePickerTab, Toast, ToastKind};
 use crate::ui::theme::{
-    alpha, channel_kind_label, map_keystroke_to_action, onboarded_marker_path, prefs_path,
-    ratio_to_gain_db, unique_name, Appearance, NavPage, Palette, ShortcutAction, UiMode, UiPrefs,
-    FULL_WINDOW_HEIGHT_PX, FULL_WINDOW_WIDTH_PX, MINI_WINDOW_HEIGHT_PX, MINI_WINDOW_WIDTH_PX,
-    RADIUS_CONTROL, RADIUS_PILL, TITLEBAR_HEIGHT_PX,
+    alpha, channel_kind_label, map_keystroke_to_action, prefs_path, ratio_to_gain_db, unique_name,
+    Appearance, NavPage, Palette, ShortcutAction, UiMode, UiPrefs, FULL_WINDOW_HEIGHT_PX,
+    FULL_WINDOW_WIDTH_PX, MINI_WINDOW_HEIGHT_PX, MINI_WINDOW_WIDTH_PX, RADIUS_CONTROL, RADIUS_PILL,
+    TITLEBAR_HEIGHT_PX,
 };
 use crate::ui::{next_audition_mode, next_dual_output_mode};
 
@@ -107,6 +109,18 @@ pub(crate) fn gpui_modifiers_to_hotkey_mask(mods: &gpui::Modifiers) -> u32 {
 }
 
 /// Main GPUI studio console entity.
+/// Settings → App Updates state machine (one check per click / launch).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) enum UpdateStatus {
+    #[default]
+    Idle,
+    Checking,
+    UpToDate,
+    Available(ReleaseInfo),
+    Installing,
+    Failed(String),
+}
+
 pub struct MixerView {
     pub(crate) service: Arc<MixerService>,
     pub(crate) audio: Arc<dyn AudioBackend>,
@@ -193,6 +207,7 @@ pub struct MixerView {
     pub(crate) plugin_search: String,
     pub(crate) rename_draft: String,
 
+    pub(crate) update_status: UpdateStatus,
     next_toast_id: u64,
     focus_handle: FocusHandle,
     _event_task: Task<()>,
@@ -239,7 +254,7 @@ impl MixerView {
         };
         close_to_tray_flag.set(settings.close_to_tray);
 
-        let show_onboarding = !settings.onboarding_completed && !onboarded_marker_path().exists();
+        let show_onboarding = !settings.onboarding_completed;
         let onboarding = show_onboarding
             .then(|| OnboardingState::new(&devices, &state, prefs.ui_mode, &settings));
 
@@ -369,6 +384,7 @@ impl MixerView {
             source_search: String::new(),
             plugin_search: String::new(),
             rename_draft: String::new(),
+            update_status: UpdateStatus::Idle,
             next_toast_id: 0,
             focus_handle: cx.focus_handle(),
             _event_task: event_task,
@@ -379,6 +395,9 @@ impl MixerView {
         }
         if view.recorder.is_recording {
             view.sync_recorder_timer(cx);
+        }
+        if view.settings.auto_update {
+            view.check_for_updates(cx);
         }
         view
     }
@@ -568,7 +587,6 @@ impl MixerView {
         match event {
             MixerEvent::StateUpdated { state, .. } => {
                 self.state = *state;
-                self.profiles = self.service.list_profiles().unwrap_or_default();
                 self.engine_status = self.service.engine_status();
             }
             MixerEvent::ChannelCreated { revision, channel } => {
@@ -2355,6 +2373,36 @@ impl MixerView {
                     ))
                 })
             })
+            .when_some(
+                match &self.update_status {
+                    UpdateStatus::Available(rel) => Some(rel.version.clone()),
+                    _ => None,
+                },
+                |d, version| {
+                    d.child(
+                        div()
+                            .id("tb-update")
+                            .h(px(24.0))
+                            .px(px(10.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .rounded(px(RADIUS_PILL))
+                            .bg(alpha(p.blue, 0.16))
+                            .text_color(p.blue)
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(alpha(p.blue, 0.26)))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(
+                                cx.listener(|view, _, _, cx| view.navigate(NavPage::Settings, cx)),
+                            )
+                            .child(icon(ARROW_DOWN, 12.0, p.blue))
+                            .child(format!("Update v{version}")),
+                    )
+                },
+            )
             .child(
                 icon_button("tb-mini", MINI_WINDOW, p.ink2, &p)
                     .on_click(cx.listener(|view, _, window, cx| view.toggle_mini_mode(window, cx))),

@@ -5,7 +5,7 @@
   <p>A 100% standalone native replacement for Elgato Wave Link &amp; Voicemeeter — single ~15 MB executable, ~65 MB RAM, zero idle CPU spin, no account or hardware lock-in.</p>
 
   <p>
-    <a href="https://github.com/Ry0x7/AudLink/releases/latest"><img src="https://img.shields.io/badge/release-v0.1.1-0A84FF?style=flat-square" alt="Release v0.1.1" /></a>
+    <a href="https://github.com/Ry0x7/AudLink/releases/latest"><img src="https://img.shields.io/badge/release-v0.1.2-0A84FF?style=flat-square" alt="Release v0.1.2" /></a>
     <img src="https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-1E2430?style=flat-square&logo=windows&logoColor=white" alt="Windows 10/11 x64" />
     <img src="https://img.shields.io/badge/stack-Rust%20%2B%20GPUI%200.3-DEA584?style=flat-square&logo=rust&logoColor=black" alt="Rust + GPUI 0.3" />
     <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-30D158?style=flat-square" alt="MIT License" /></a>
@@ -38,6 +38,7 @@
 - **Native VST3 / VST2 / CLAP Hosting**: Scan and run stereo plugins in-process with dedicated STA Win32 `HWND` plugin editor windows and output sanitization (`±4.0` NaN/Inf/subnormal clamp) — tested live with `Elgato VST3`, `MuseFX`, `MONOCORE`, and `Cockos ReaPlugs`.
 - **Apple-Pro GPUI 0.3 Studio Console**: 6 curated studio themes (`Obsidian Pro`, `Studio Light`, `Midnight Slate`, `Warm Carbon`, `Emerald Console`, `Rosewood Studio`), anti-aliased sub-pixel ballistic `gpui::canvas` stereo meters, collapsible sidebar across 6 pages (`Mixer`, `Soundboard`, `Recorder`, `Effects & Plugins`, `Routing`, `Settings`), Vertical/Horizontal Mixer layouts, 1-click `Mini Mode` (`400×560`), 64×64 HD `.exe` app logos, Dual-Output & Audiophile Setup Wizard, Soundboard, lock-free 16-bit WAV Tape Recorder, zero-polling Win32 Global Hotkeys (`RegisterHotKey` + Keybind Recorder), System Tray, `--minimized` launch, Windows Startup (`HKCU\...\Run`), and zero idle CPU spin.
 - **Embedded Local Control API**: Tokio + Axum 0.8 REST & WebSocket server (`127.0.0.1:1824`) for Stream Deck, hotkeys, and desktop automation.
+- **Remembers Everything, Launches Clean**: channels, gains, mutes, EQ/Spatial/RNNoise, VST slots, Custom Mixes, Soundboard pads and output devices persist to `%LOCALAPPDATA%\AudLink\state.json` (event-driven debounced autosave + shutdown flush, zero polling); profiles live in `%LOCALAPPDATA%\AudLink\profiles\` (`Studio`, `Gaming`, `Podcast` seeded once). The GUI starts with no console window, and opt-in **Settings → App Updates** checks GitHub once at launch, verifies the download's SHA-256, then updates and restarts.
 
 ### Virtual Audio Sinks (Optional — Free via VB-Cable or Existing Wave Link Driver)
 
@@ -49,11 +50,11 @@
 
 ### Option 1: Setup Installer (Recommended, No Admin Needed)
 
-[**Download AudLink v0.1.1 Installer (.exe)**](https://github.com/Ry0x7/AudLink/releases/download/v0.1.1/AudLink-Setup-0.1.1-x64.exe) and run it. It installs per-user to `%LOCALAPPDATA%\Programs\AudLink` (no UAC prompt), adds Start Menu / optional Desktop shortcuts and an **Apps & Features** entry, and closes a running AudLink cleanly when upgrading.
+[**Download AudLink v0.1.2 Installer (.exe)**](https://github.com/Ry0x7/AudLink/releases/download/v0.1.2/AudLink-Setup-0.1.2-x64.exe) and run it. It installs per-user to `%LOCALAPPDATA%\Programs\AudLink` (no UAC prompt), adds Start Menu / optional Desktop shortcuts and an **Apps & Features** entry, and closes a running AudLink cleanly when upgrading.
 
 ### Option 2: Portable Release
 
-Download [`AudLink-0.1.1-win64-portable.zip`](https://github.com/Ry0x7/AudLink/releases/download/v0.1.1/AudLink-0.1.1-win64-portable.zip) (or standalone [`audlink.exe`](https://github.com/Ry0x7/AudLink/releases/download/v0.1.1/audlink.exe)) from [**GitHub Releases**](https://github.com/Ry0x7/AudLink/releases/latest), extract it, and run:
+Download [`AudLink-0.1.2-win64-portable.zip`](https://github.com/Ry0x7/AudLink/releases/download/v0.1.2/AudLink-0.1.2-win64-portable.zip) (or standalone [`audlink.exe`](https://github.com/Ry0x7/AudLink/releases/download/v0.1.2/audlink.exe)) from [**GitHub Releases**](https://github.com/Ry0x7/AudLink/releases/latest), extract it, and run:
 
 ```powershell
 # 1-line per-user install (%LOCALAPPDATA%\Programs\AudLink, Start Menu, optional Desktop + Startup):
@@ -63,7 +64,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\install-audlink.ps1 -Deskt
 Or download and install directly in PowerShell:
 
 ```powershell
-$zip = "$env:TEMP\AudLink-portable.zip"; Invoke-WebRequest "https://github.com/Ry0x7/AudLink/releases/download/v0.1.1/AudLink-0.1.1-win64-portable.zip" -OutFile $zip; Expand-Archive $zip "$env:TEMP\AudLink" -Force; & "$env:TEMP\AudLink\install-audlink.ps1" -DesktopShortcut -Startup
+$zip = "$env:TEMP\AudLink-portable.zip"; Invoke-WebRequest "https://github.com/Ry0x7/AudLink/releases/download/v0.1.2/AudLink-0.1.2-win64-portable.zip" -OutFile $zip; Expand-Archive $zip "$env:TEMP\AudLink" -Force; & "$env:TEMP\AudLink\install-audlink.ps1" -DesktopShortcut -Startup
 ```
 
 Uninstall anytime via **Settings → Apps → AudLink** or `.\uninstall-audlink.ps1` (preserves `%LOCALAPPDATA%\AudLink` unless `-RemoveUserData` is passed).
@@ -122,7 +123,8 @@ All settings have safe local-first defaults and require zero secrets:
 | :--- | :--- | :--- |
 | `AUDLINK_BIND_ADDR` | `127.0.0.1:1824` | Local HTTP/WebSocket control API socket address |
 | `AUDLINK_AUDIO_BACKEND` | `auto` | Audio backend selector: `auto`, `wasapi`, or `mock` |
-| `AUDLINK_PROFILES_DIR` | *(unset: in-memory)* | Directory for atomic JSON profile files (`<name>.json`) |
+| `AUDLINK_PROFILES_DIR` | `%LOCALAPPDATA%\AudLink\profiles` | Directory for atomic JSON profile files (`<name>.json`) |
+| `AUDLINK_STATE_PATH` | `%LOCALAPPDATA%\AudLink\state.json` | Persisted mixer state restored on launch |
 | `AUDLINK_HEADLESS` | `false` | Run without GPUI desktop window (`true`/`1`/`yes`/`on`, or `--headless`) |
 | `AUDLINK_SAMPLE_RATE` | `48000` | Sample rate in Hz (`44100`, `48000`, `88200`, `96000`, `192000`) |
 | `AUDLINK_BUFFER_FRAMES` | `256` | Audio buffer size in frames (`32..=4096`) |

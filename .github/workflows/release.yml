@@ -44,8 +44,8 @@ jobs:
           if ($info.ProductName -ne 'AudLink') { throw "ProductName is '$($info.ProductName)', expected 'AudLink'" }
           if (-not "$($info.FileVersion)".StartsWith($ver)) { throw "FileVersion '$($info.FileVersion)' does not start with $ver" }
           Write-Host "audlink.exe ProductName=$($info.ProductName) FileVersion=$($info.FileVersion)"
-          python installer\verify-pe-icon.py target\release\audlink.exe
-          if ($LASTEXITCODE -ne 0) { throw 'audlink.exe is missing RT_ICON / RT_GROUP_ICON resources' }
+          python installer\verify-pe-icon.py --expect-gui target\release\audlink.exe
+          if ($LASTEXITCODE -ne 0) { throw 'audlink.exe is missing icon resources or is not a WINDOWS_GUI subsystem binary' }
 
       - name: Build Windows Installer (Inno Setup)
         shell: pwsh

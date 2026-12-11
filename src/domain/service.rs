@@ -599,6 +599,13 @@ impl MixerService {
             }
         }
         *self.sound_pads.write() = pads;
+        // Not a mixer mutation (no revision bump), but subscribers such as the
+        // autosave thread must learn that persisted state changed.
+        let state = self.state_snapshot();
+        self.emit(MixerEvent::StateUpdated {
+            revision: state.revision,
+            state: Box::new(state),
+        });
         Ok(())
     }
 

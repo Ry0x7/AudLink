@@ -1,5 +1,7 @@
 //! Unified AudLink binary entrypoint: GPUI desktop studio mixer + System Tray +
 //! embedded Tokio/Axum HTTP/WebSocket control API + `--headless` / `--minimized`.
+// GUI subsystem: no console window on launch. `--headless` reattaches to the parent console.
+#![cfg_attr(windows, windows_subsystem = "windows")]
 
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -16,8 +18,14 @@ use audlink::domain::models::{AudioEngineConfig, MixerState};
 use audlink::domain::ports::ProfileRepository;
 use audlink::domain::service::MixerService;
 use audlink::domain::validation::validate_engine_config;
-use audlink::storage::InMemoryProfileRepository;
+use audlink::storage::{
+    create_profile_repository, seed_default_profiles, InMemoryProfileRepository,
+};
 use audlink::system::settings::{default_settings_path, load_settings, UserSettings};
+use audlink::system::state_store::{
+    default_profiles_dir, default_state_path, flush_mixer_state, load_mixer_state, restore_service,
+    spawn_autosave,
+};
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct CliFlags {
@@ -89,6 +97,15 @@ fn run() -> audlink::Result<()> {
     if cli.headless {
         config.headless = true;
     }
+    #[cfg(windows)]
+    if config.headless {
+        // SAFETY: argument-only Win32 call; failing (no parent console) is harmless.
+        let _ = unsafe {
+            windows::Win32::System::Console::AttachConsole(
+                windows::Win32::System::Console::ATTACH_PARENT_PROCESS,
+            )
+        };
+    }
 
     init_tracing(&config.log_filter);
 
@@ -102,10 +119,22 @@ fn run() -> audlink::Result<()> {
     let start_minimized = cli.minimized || settings.start_minimized;
 
     let audio = create_audio_backend(&config.audio_backend);
-    let profiles: Arc<dyn ProfileRepository> = if config.profiles_dir.is_some() {
-        config.profile_repository()?
-    } else {
-        Arc::new(InMemoryProfileRepository::with_default_profiles())
+    let profiles_dir = config
+        .profiles_dir
+        .clone()
+        .unwrap_or_else(default_profiles_dir);
+    let profiles: Arc<dyn ProfileRepository> = match create_profile_repository(Some(&profiles_dir))
+    {
+        Ok(repo) => {
+            if let Err(err) = seed_default_profiles(repo.as_ref()) {
+                warn!("could not seed default profiles: {err}");
+            }
+            repo
+        }
+        Err(err) => {
+            warn!("profiles will not persist this session: {err}");
+            Arc::new(InMemoryProfileRepository::with_default_profiles())
+        }
     };
 
     let engine_cfg = resolve_engine_config(
@@ -115,21 +144,52 @@ fn run() -> audlink::Result<()> {
         env_is_set("AUDLINK_BUFFER_FRAMES"),
     );
 
-    let mut initial_state = MixerState::default_studio();
-    initial_state.engine = engine_cfg;
-    initial_state.master.dual_output_mirror_audition = !settings.voicemeeter_mode;
-    initial_state.master.dual_output_mode = settings.dual_output_mode;
-    if let Some(dev_id) = settings
-        .secondary_speakers_device_id
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-    {
-        initial_state.master.a2.output_device_id = Some(dev_id.to_owned());
-    }
+    // Engine options and the Voicemeeter mirror flag are owned by `settings.json`.
+    let sync_settings = |mut state: MixerState| {
+        state.engine = engine_cfg;
+        state.master.dual_output_mirror_audition = !settings.voicemeeter_mode;
+        state
+    };
+    let fresh_state = || {
+        let mut state = MixerState::default_studio();
+        state.master.dual_output_mode = settings.dual_output_mode;
+        if let Some(dev_id) = settings
+            .secondary_speakers_device_id
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            state.master.a2.output_device_id = Some(dev_id.to_owned());
+        }
+        sync_settings(state)
+    };
 
-    let service = Arc::new(MixerService::new(initial_state, audio.clone(), profiles)?);
+    let state_path = default_state_path();
+    let saved = load_mixer_state(&state_path).unwrap_or_else(|err| {
+        warn!("could not load saved mixer state, using defaults: {err}");
+        None
+    });
+    let service = match saved {
+        Some(saved) => {
+            let service =
+                restore_service(sync_settings(saved.mixer), audio.clone(), profiles.clone())
+                    .or_else(|err| {
+                        warn!("discarding saved mixer state: {err}");
+                        MixerService::new(fresh_state(), audio.clone(), profiles.clone())
+                    })?;
+            if let Err(err) = service.set_sound_pads(saved.sound_pads) {
+                warn!("could not restore soundboard pads: {err}");
+            }
+            info!(path = %state_path.display(), "restored saved mixer state");
+            service
+        }
+        None => MixerService::new(fresh_state(), audio.clone(), profiles)?,
+    };
+    let service = Arc::new(service);
     if !settings.vst_scan_paths.is_empty() {
         service.set_plugin_scan_dirs(settings.vst_scan_paths.clone());
+    }
+    if let Err(err) = spawn_autosave(service.clone(), state_path.clone()) {
+        warn!("mixer state autosave unavailable: {err}");
     }
 
     let startup_error = match audio.start(&engine_cfg, &service.state_snapshot()) {
@@ -187,6 +247,7 @@ fn run() -> audlink::Result<()> {
             "audlink running in headless mode (press Ctrl+C to stop)"
         );
         wait_for_ctrl_c();
+        flush_mixer_state(&service, &state_path);
         let _ = shutdown_tx.send(());
         Ok(())
     } else {

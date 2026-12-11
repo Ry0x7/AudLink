@@ -1,11 +1,11 @@
 ; AudLinkSetup.iss -- Inno Setup 6 script for AudLink
 ; Produces dist\AudLink-Setup-<ver>-x64.exe (build via build-installer.ps1, or
-; ISCC "/DMyAppVersion=0.1.1" installer\AudLinkSetup.iss).
+; ISCC "/DMyAppVersion=0.1.2" installer\AudLinkSetup.iss).
 ; Installs per-user (%LOCALAPPDATA%\Programs\AudLink, no UAC) by default; the dialog
 ; lets the user choose an all-users install instead.
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.1.1"
+  #define MyAppVersion "0.1.2"
 #endif
 #define MyAppName "AudLink"
 #define MyAppExeName "audlink.exe"
@@ -27,6 +27,7 @@ PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
 CloseApplications=yes
 CloseApplicationsFilter={#MyAppExeName}
+RestartApplications=yes
 OutputDir=dist
 OutputBaseFilename=AudLink-Setup-{#MyAppVersion}-x64
 Compression=lzma2
@@ -72,6 +73,8 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,AudLink}"; \
   Flags: nowait postinstall skipifsilent
+; In-app updates run Setup with /SILENT: relaunch AudLink once files are replaced.
+Filename: "{app}\{#MyAppExeName}"; Flags: nowait runasoriginaluser; Check: WizardSilent
 #if HasDriver
 Filename: "{sys}\pnputil.exe"; \
   Parameters: "/add-driver ""{app}\driver\AudLinkVAD.inf"" /install"; \

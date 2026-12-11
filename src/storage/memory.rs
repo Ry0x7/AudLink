@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 
 use parking_lot::RwLock;
 
-use crate::domain::models::{MixerState, Profile, ProfileSummary};
+use crate::domain::models::{Profile, ProfileSummary};
 use crate::domain::ports::ProfileRepository;
 use crate::domain::validation::validate_profile_name;
 use crate::error::Result;
@@ -29,23 +29,12 @@ impl InMemoryProfileRepository {
         }
     }
 
-    /// Creates a repository pre-seeded with the default studio layout under
-    /// two well-known names (`Default Studio`, `Podcast`) so local dev and
-    /// tests work out of the box with zero filesystem setup. Seed timestamps
-    /// are `0` to keep the fixture fully deterministic.
+    /// Creates a repository pre-seeded with the built-in presets
+    /// ([`super::DEFAULT_PROFILE_NAMES`]) so local dev and tests work out of
+    /// the box with zero filesystem setup. Seed timestamps are `0`.
     pub fn with_default_profiles() -> Self {
         let repo = Self::new();
-        let snapshot = MixerState::default_studio().to_snapshot();
-        for name in ["Default Studio", "Podcast"] {
-            repo.profiles.write().insert(
-                name.to_owned(),
-                Profile {
-                    name: name.to_owned(),
-                    updated_at_ms: 0,
-                    snapshot: snapshot.clone(),
-                },
-            );
-        }
+        super::seed_default_profiles(&repo).expect("in-memory seeding cannot fail");
         repo
     }
 
@@ -91,6 +80,7 @@ impl ProfileRepository for InMemoryProfileRepository {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::models::MixerState;
 
     fn profile(name: &str) -> Profile {
         Profile {
@@ -146,6 +136,6 @@ mod tests {
             .into_iter()
             .map(|p| p.name)
             .collect();
-        assert_eq!(names, ["Default Studio", "Podcast"]);
+        assert_eq!(names, ["Gaming", "Podcast", "Studio"]);
     }
 }

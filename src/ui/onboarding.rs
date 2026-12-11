@@ -2,8 +2,6 @@
 //! Audiophile Mode, physical-first device sorting, Focusrite Ch 1 (XLR) toggle,
 //! Workspace Mode (Simple/Pro + opt-in Voicemeeter), and frosted scroll-lock.
 
-use std::fs;
-use std::path::Path;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -11,7 +9,6 @@ use gpui::{
     div, ease_out_quint, prelude::*, px, Animation, AnimationExt, Context, Div, ElementId,
     FontWeight, IntoElement, MouseButton,
 };
-use tracing::warn;
 
 use crate::audio::app_routing::{classify_virtual_sink, detect_virtual_sink_summary};
 use crate::domain::models::{
@@ -27,8 +24,8 @@ use crate::ui::icons::{
 use crate::ui::mixer_view::{clamp_scroll_y, MixerView};
 use crate::ui::overlays::ToastKind;
 use crate::ui::theme::{
-    alpha, device_display_name, modal_shadows, onboarded_marker_path, opaque, specular_top_rim,
-    Palette, UiMode, RADIUS_CARD, RADIUS_CONTROL, RADIUS_PILL,
+    alpha, device_display_name, modal_shadows, opaque, specular_top_rim, Palette, UiMode,
+    RADIUS_CARD, RADIUS_CONTROL, RADIUS_PILL,
 };
 
 /// True when an endpoint is a virtual loopback / software cable rather than physical DAC/headphones/speakers.
@@ -147,19 +144,6 @@ impl OnboardingState {
     }
 }
 
-/// Best-effort marker write so the wizard doesn't reopen automatically after completion or skip.
-pub(crate) fn write_onboarded_marker(path: &Path) {
-    if let Some(parent) = path.parent() {
-        if let Err(err) = fs::create_dir_all(parent) {
-            warn!("could not create onboarding data dir: {err}");
-            return;
-        }
-    }
-    if let Err(err) = fs::write(path, "1\n") {
-        warn!("could not write onboarding marker: {err}");
-    }
-}
-
 impl MixerView {
     pub(crate) fn open_onboarding(&mut self, cx: &mut Context<Self>) {
         self.popover = None;
@@ -176,7 +160,6 @@ impl MixerView {
     }
 
     pub(crate) fn skip_onboarding(&mut self, cx: &mut Context<Self>) {
-        write_onboarded_marker(&onboarded_marker_path());
         self.settings.onboarding_completed = true;
         self.save_user_settings();
         self.onboarding = None;
@@ -187,7 +170,6 @@ impl MixerView {
         let Some(wiz) = self.onboarding.take() else {
             return;
         };
-        write_onboarded_marker(&onboarded_marker_path());
         self.settings.onboarding_completed = true;
         self.set_bus_device(BananaBus::A1, wiz.output_device_id.clone(), cx);
 
@@ -1288,11 +1270,5 @@ mod tests {
             virt.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(),
             vec!["virt-1", "virt-vb", "virt-vm", "virt-sonar"]
         );
-
-        let dir = tempfile::tempdir().expect("tempdir");
-        let marker = dir.path().join(".audlink-data").join("onboarded");
-        assert!(!marker.exists());
-        write_onboarded_marker(&marker);
-        assert!(marker.exists());
     }
 }

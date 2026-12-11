@@ -76,7 +76,7 @@ if ($PSCmdlet.ShouldProcess($UninstallKey, 'Register Apps & Features entry')) {
   $psExe = (Get-Command powershell.exe -ErrorAction SilentlyContinue).Source
   if (-not $psExe) { $psExe = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" }
   New-ItemProperty -Path $UninstallKey -Name DisplayName -Value 'AudLink' -PropertyType String -Force | Out-Null
-  New-ItemProperty -Path $UninstallKey -Name DisplayVersion -Value '0.1.1' -PropertyType String -Force | Out-Null
+  New-ItemProperty -Path $UninstallKey -Name DisplayVersion -Value '0.1.2' -PropertyType String -Force | Out-Null
   New-ItemProperty -Path $UninstallKey -Name Publisher -Value 'Chryypt' -PropertyType String -Force | Out-Null
   New-ItemProperty -Path $UninstallKey -Name InstallLocation -Value $InstallDir -PropertyType String -Force | Out-Null
   New-ItemProperty -Path $UninstallKey -Name DisplayIcon -Value "$DestExe,0" -PropertyType String -Force | Out-Null

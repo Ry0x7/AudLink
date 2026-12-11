@@ -354,9 +354,6 @@ pub const METER_MAX_DB: f32 = 0.0;
 // Persisted UI preferences
 // ---------------------------------------------------------------------------
 
-/// Local data directory shared with the recorder (`.audlink-data/recordings`).
-pub const DATA_DIR: &str = ".audlink-data";
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Appearance {
@@ -423,11 +420,7 @@ impl UiPrefs {
 }
 
 pub fn prefs_path() -> PathBuf {
-    Path::new(DATA_DIR).join("ui-prefs.json")
-}
-
-pub fn onboarded_marker_path() -> PathBuf {
-    Path::new(DATA_DIR).join("onboarded")
+    crate::system::settings::app_data_dir().join("ui-prefs.json")
 }
 
 // ---------------------------------------------------------------------------

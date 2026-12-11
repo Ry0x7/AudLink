@@ -143,6 +143,8 @@ pub struct UserSettings {
     pub sample_rate: u32,
     pub buffer_frames: u32,
     pub exclusive_mode: bool,
+    /// Opt-in: check GitHub Releases once at launch (never polls).
+    pub auto_update: bool,
 }
 
 impl UserSettings {
@@ -186,17 +188,23 @@ impl Default for UserSettings {
             sample_rate: 48_000,
             buffer_frames: 256,
             exclusive_mode: false,
+            auto_update: false,
         }
     }
 }
 
-/// `%LOCALAPPDATA%\AudLink\settings.json`, falling back to a relative
-/// `.audlink-data/settings.json` when the variable is unset or empty.
-pub fn default_settings_path() -> PathBuf {
+/// `%LOCALAPPDATA%\AudLink`, falling back to a relative `.audlink-data`
+/// when the variable is unset or empty.
+pub fn app_data_dir() -> PathBuf {
     match std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
-        Some(base) => PathBuf::from(base).join("AudLink").join("settings.json"),
-        None => PathBuf::from(".audlink-data").join("settings.json"),
+        Some(base) => PathBuf::from(base).join("AudLink"),
+        None => PathBuf::from(".audlink-data"),
     }
+}
+
+/// `<app_data_dir>/settings.json`.
+pub fn default_settings_path() -> PathBuf {
+    app_data_dir().join("settings.json")
 }
 
 /// Loads settings; a missing file yields defaults, a corrupt file is an error.
@@ -215,13 +223,18 @@ pub fn load_settings(path: &Path) -> Result<UserSettings> {
 
 /// Atomically persists settings (write to a sibling temp file, then rename).
 pub fn save_settings(path: &Path, settings: &UserSettings) -> Result<()> {
+    write_json_atomic(path, settings)
+}
+
+/// Pretty-prints `value` to `<path>.json.tmp`, then renames it over `path`.
+pub(crate) fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     let storage = |what: &str, e: &dyn std::fmt::Display| {
         AudLinkError::Storage(format!("{what} {}: {e}", path.display()))
     };
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent).map_err(|e| storage("cannot create dir for", &e))?;
     }
-    let json = serde_json::to_vec_pretty(settings).map_err(|e| storage("cannot encode", &e))?;
+    let json = serde_json::to_vec_pretty(value).map_err(|e| storage("cannot encode", &e))?;
     let tmp = path.with_extension("json.tmp");
     fs::write(&tmp, json).map_err(|e| storage("cannot write", &e))?;
     fs::rename(&tmp, path).map_err(|e| {
@@ -244,6 +257,7 @@ mod tests {
         assert!(!legacy.horizontal_mixer);
         assert!(!legacy.minimize_to_tray);
         assert!(legacy.close_to_tray);
+        assert!(!legacy.auto_update, "auto-update must stay opt-in");
         assert_eq!(legacy.effective_theme(), ThemeId::ObsidianPro);
         assert_eq!(legacy.keybinds, default_keybinds());
 

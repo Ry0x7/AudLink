@@ -11,15 +11,19 @@ use crate::domain::models::AudioDirection;
 use crate::plugins::default_scan_dirs;
 use crate::system::hotkeys::format_hotkey_label;
 use crate::system::settings::{HotkeyAction, ThemeId};
+use crate::system::state_store::{default_state_path, flush_mixer_state};
+use crate::system::updater::{
+    check_for_update, current_install_mode, download_and_apply_update, UpdateCheckOutcome,
+};
 use crate::ui::controls::{
     button, icon_button, primary_button, segmented, switch, text_input, toggle_pill, TextFieldId,
     ViewAction,
 };
 use crate::ui::icons::{
-    icon, CHECK, CHEVRON_DOWN, FOLDER, GEAR, PLUS, REFRESH, SPARKLES, SPEAKERS_DUAL, TRASH,
+    icon, CHECK, CHEVRON_DOWN, FOLDER, GEAR, LINK, PLUS, REFRESH, SPARKLES, SPEAKERS_DUAL, TRASH,
 };
-use crate::ui::mixer_view::MixerView;
-use crate::ui::overlays::PopoverKind;
+use crate::ui::mixer_view::{MixerView, UpdateStatus};
+use crate::ui::overlays::{PopoverKind, ToastKind};
 use crate::ui::theme::{
     alpha, device_display_name, tabular_nums, Palette, UiMode, RADIUS_CARD, RADIUS_CONTROL,
     RADIUS_PILL,
@@ -49,7 +53,7 @@ fn settings_group(title: &'static str, p: &Palette) -> Div {
 }
 
 fn setting_row(
-    title: &'static str,
+    title: impl Into<gpui::SharedString>,
     subtitle: impl Into<gpui::SharedString>,
     control: impl IntoElement,
     p: &Palette,
@@ -72,7 +76,7 @@ fn setting_row(
                         .text_size(px(12.5))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(p.ink)
-                        .child(title),
+                        .child(title.into()),
                 )
                 .child(
                     div()
@@ -969,5 +973,160 @@ impl MixerView {
             .child(vst_card)
             .child(recordings_card)
             .child(appearance_card)
+            .child(self.render_updates_card(&p, cx))
+    }
+
+    fn render_updates_card(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
+        let checking = self.update_status == UpdateStatus::Checking;
+        let status: Option<(String, String)> = match &self.update_status {
+            UpdateStatus::Idle | UpdateStatus::Available(_) => None,
+            UpdateStatus::Checking => Some((
+                "Checking GitHub…".into(),
+                "One request to the latest release".into(),
+            )),
+            UpdateStatus::UpToDate => Some((
+                "You're up to date".into(),
+                "No newer release on GitHub".into(),
+            )),
+            UpdateStatus::Installing => Some((
+                "Downloading update…".into(),
+                "Verifying SHA-256, then AudLink restarts".into(),
+            )),
+            UpdateStatus::Failed(err) => Some(("Update failed".into(), err.clone())),
+        };
+        let available = match &self.update_status {
+            UpdateStatus::Available(rel) => Some(rel.clone()),
+            _ => None,
+        };
+
+        settings_group("App Updates", p)
+            .child(setting_row(
+                format!(
+                    "AudLink v{} · {}",
+                    env!("CARGO_PKG_VERSION"),
+                    current_install_mode().label()
+                ),
+                "Releases from github.com/Ry0x7/AudLink, verified by SHA-256 before install",
+                button(
+                    "set-check-update",
+                    Some(REFRESH),
+                    if checking {
+                        "Checking…"
+                    } else {
+                        "Check for Updates"
+                    },
+                    p,
+                )
+                .on_click(cx.listener(|view, _, _, cx| view.check_for_updates(cx))),
+                p,
+            ))
+            .child(setting_row(
+                "Check for updates automatically on launch",
+                "One check at startup; AudLink never polls in the background",
+                switch(
+                    "set-auto-update",
+                    self.settings.auto_update,
+                    p.blue,
+                    p,
+                    cx,
+                    |view, cx| {
+                        view.settings.auto_update = !view.settings.auto_update;
+                        view.save_user_settings();
+                        cx.notify();
+                    },
+                ),
+                p,
+            ))
+            .when_some(status, |d, (title, subtitle)| {
+                d.child(div().h(px(1.0)).w_full().bg(p.subtle))
+                    .child(setting_row(title, subtitle, div(), p))
+            })
+            .when_some(available, |d, rel| {
+                let notes = if rel.notes_summary.is_empty() {
+                    format!("{} is ready to install", rel.tag)
+                } else {
+                    rel.notes_summary
+                        .lines()
+                        .next()
+                        .unwrap_or_default()
+                        .to_owned()
+                };
+                let url = rel.html_url.clone();
+                d.child(div().h(px(1.0)).w_full().bg(p.subtle))
+                    .child(setting_row(
+                        format!("v{} available", rel.version),
+                        notes,
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                button("set-release-notes", Some(LINK), "Release Notes", p)
+                                    .on_click(move |_, _, cx| cx.open_url(&url)),
+                            )
+                            .child(
+                                primary_button("set-install-update", "Update & Restart", p)
+                                    .on_click(
+                                        cx.listener(|view, _, _, cx| view.install_update(cx)),
+                                    ),
+                            ),
+                        p,
+                    ))
+            })
+    }
+
+    /// One background release check; the result lands in `update_status`.
+    pub(crate) fn check_for_updates(&mut self, cx: &mut Context<Self>) {
+        if matches!(
+            self.update_status,
+            UpdateStatus::Checking | UpdateStatus::Installing
+        ) {
+            return;
+        }
+        self.update_status = UpdateStatus::Checking;
+        cx.notify();
+        let bg = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            let outcome = bg
+                .spawn(async move { check_for_update(env!("CARGO_PKG_VERSION")) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.update_status = match outcome {
+                    Ok(UpdateCheckOutcome::UpdateAvailable(rel)) => UpdateStatus::Available(rel),
+                    Ok(UpdateCheckOutcome::UpToDate { .. }) => UpdateStatus::UpToDate,
+                    Err(err) => UpdateStatus::Failed(err.to_string()),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Persists everything, downloads + verifies off the UI thread, launches
+    /// the installer / swap script, then quits so it can replace the exe.
+    pub(crate) fn install_update(&mut self, cx: &mut Context<Self>) {
+        let UpdateStatus::Available(rel) = &self.update_status else {
+            return;
+        };
+        let rel = rel.clone();
+        self.save_user_settings();
+        flush_mixer_state(&self.service, &default_state_path());
+        self.update_status = UpdateStatus::Installing;
+        cx.notify();
+        let bg = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            let result = bg
+                .spawn(async move { download_and_apply_update(&rel) })
+                .await;
+            let _ = this.update(cx, |view, cx| match result {
+                Ok(_) => cx.quit(),
+                Err(err) => {
+                    view.update_status = UpdateStatus::Failed(err.to_string());
+                    view.push_toast(format!("Update failed: {err}"), ToastKind::Error, cx);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 }

@@ -410,8 +410,14 @@ pub fn run_with_application(
         let tray_on_quit = tray_handle_slot.clone();
         let hotkeys_on_quit = hotkey_manager.clone();
         let quitting_on_quit = quitting.clone();
+        let service_on_quit = service.clone();
         cx.on_app_quit(move |_cx| {
             quitting_on_quit.set(true);
+            // Runs on normal quit and on Windows session end (GPUI exits right after).
+            crate::system::state_store::flush_mixer_state(
+                &service_on_quit,
+                &crate::system::state_store::default_state_path(),
+            );
             if let Some(hk) = &hotkeys_on_quit {
                 hk.update_bindings(&[]);
             }
