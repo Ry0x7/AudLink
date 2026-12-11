@@ -5,11 +5,11 @@
 //! from `fill="currentColor" fill-opacity=".22"` under full-strength vector strokes.
 
 use gpui::{
-    bounds, canvas, div, point, prelude::*, px, quad, rgb, rgba, size, svg, BorderStyle, Corners,
-    Div, Edges, Hsla, Svg,
+    bounds, canvas, div, linear_color_stop, linear_gradient, point, prelude::*, px, quad, size,
+    svg, BorderStyle, Corners, Div, Edges, Hsla, Svg,
 };
 
-use crate::ui::theme::Palette;
+use crate::ui::theme::{alpha, Palette};
 
 macro_rules! line_icon {
     ($(#[$meta:meta])* $name:ident, $body:literal) => {
@@ -211,6 +211,10 @@ line_icon!(CHEVRON_LEFT, r#"<path d="M15 6l-6 6 6 6"/>"#);
 line_icon!(CHEVRON_RIGHT, r#"<path d="M9 6l6 6-6 6"/>"#);
 line_icon!(CHECK, r#"<path d="M4.5 12.5l5 5L19.5 7"/>"#);
 line_icon!(
+    HELP_CIRCLE,
+    r#"<circle cx="12" cy="12" r="9" fill="currentColor" fill-opacity=".22"/><path d="M9.6 9.3a2.5 2.5 0 0 1 4.85.85c0 1.65-2.45 2.25-2.45 3.85M12 17h.01"/>"#
+);
+line_icon!(
     SUN,
     r#"<circle cx="12" cy="12" r="4" fill="currentColor" fill-opacity=".22"/><path d="M12 2v2.5M12 19.5V22M4.93 4.93l1.77 1.77M17.3 17.3l1.77 1.77M2 12h2.5M19.5 12H22M4.93 19.07l1.77-1.77M17.3 6.7l1.77-1.77"/>"#
 );
@@ -243,18 +247,28 @@ pub fn icon(data: &'static [u8], size: f32, color: Hsla) -> Svg {
 }
 
 /// Approved "Horizon Cut" dual-color AudLink brand badge: 7 flat-bottomed precision bars
-/// sliced along a subtle horizon line (6 crisp white bars + signature `p.blue` peak bar) inside
-/// a dark studio squircle.
+/// sliced along a subtle horizon line (6 `p.ink` bars + signature `p.blue` peak bar) inside
+/// a theme-synced squircle (deep gradient on dark themes, soft card gradient on light ones).
 pub fn brand_mark(size_px: f32, p: &Palette) -> Div {
     let radius = (size_px * 0.27).clamp(5.0, 11.0);
     let accent = p.blue;
+    let (ink, horizon) = (p.ink, alpha(p.ink, 0.30));
+    let (top, bottom, border) = if p.is_dark {
+        (p.elevated, p.inset, p.hairline)
+    } else {
+        (p.card, p.elevated, alpha(p.blue, 0.45))
+    };
     div()
         .flex_none()
         .size(px(size_px))
         .rounded(px(radius))
-        .bg(rgb(0x141720))
+        .bg(linear_gradient(
+            180.0,
+            linear_color_stop(top, 0.0),
+            linear_color_stop(bottom, 1.0),
+        ))
         .border_1()
-        .border_color(rgba(0xFFFFFF24))
+        .border_color(border)
         .overflow_hidden()
         .child(
             canvas(
@@ -283,7 +297,7 @@ pub fn brand_mark(size_px: f32, p: &Palette) -> Div {
                             size(px(w - pad_x * 1.3), px((h * 0.04).clamp(1.0, 1.5))),
                         ),
                         Corners::all(px(0.5)),
-                        rgba(0xFFFFFF38),
+                        horizon,
                         Edges::default(),
                         Hsla::transparent_black(),
                         BorderStyle::Solid,
@@ -294,11 +308,7 @@ pub fn brand_mark(size_px: f32, p: &Palette) -> Div {
                         let bh = (max_bar_h * frac).max(2.0);
                         let x = ox + pad_x + idx as f32 * (bar_w + gap);
                         let y = horizon_y - bh;
-                        let fill_color: Hsla = if idx == PEAK_IDX {
-                            accent
-                        } else {
-                            rgb(0xF5F6F8).into()
-                        };
+                        let fill_color = if idx == PEAK_IDX { accent } else { ink };
                         window.paint_quad(quad(
                             bounds(point(px(x), px(y)), size(px(bar_w), px(bh))),
                             Corners {
@@ -326,6 +336,7 @@ mod tests {
     #[test]
     fn icons_are_well_formed_line_svgs() {
         let all = [
+            HELP_CIRCLE,
             WAVE,
             HEADPHONES,
             IEM_EARPHONE,

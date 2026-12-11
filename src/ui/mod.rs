@@ -5,6 +5,7 @@ pub mod channel_strip;
 pub mod controls;
 pub mod effects_page;
 pub mod fx_sheet;
+pub mod help_overlay;
 pub mod icons;
 pub mod master_section;
 pub mod meter_bar;

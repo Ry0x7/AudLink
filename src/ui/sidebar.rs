@@ -177,7 +177,7 @@ impl MixerView {
             .id(ElementId::Name(format!("nav-{page:?}").into()))
             .relative()
             .w_full()
-            .h(px(34.0))
+            .h(px(36.0))
             .px(px(if collapsed { 0.0 } else { 10.0 }))
             .flex()
             .items_center()

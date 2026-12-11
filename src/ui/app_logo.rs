@@ -184,7 +184,7 @@ pub fn snapshot_window_titles() -> HashMap<u32, String> {
 pub fn app_icon_badge(process_name: &str, pid: Option<u32>, size: f32, p: &Palette) -> Div {
     let radius = (size * 0.28).clamp(6.0, 10.0);
     if let Some(render_img) = render_image_for_process(process_name, pid) {
-        let inner = (size * 0.67).round().max(14.0);
+        let inner = (size * 0.78).round().max(14.0);
         let glass = linear_gradient(
             180.0,
             linear_color_stop(p.hover, 0.0),
@@ -204,7 +204,7 @@ pub fn app_icon_badge(process_name: &str, pid: Option<u32>, size: f32, p: &Palet
             .child(
                 img(render_img)
                     .size(px(inner))
-                    .rounded(px((radius - 3.0).clamp(3.0, 6.0))),
+                    .rounded(px((radius - 2.0).clamp(3.0, 8.0))),
             );
     }
 

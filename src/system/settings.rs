@@ -14,7 +14,7 @@ pub const HOTKEY_MOD_CTRL: u32 = 2;
 pub const HOTKEY_MOD_SHIFT: u32 = 4;
 pub const HOTKEY_MOD_WIN: u32 = 8;
 
-/// Studio visual theme presets.
+/// Studio visual theme presets (legacy variants keep their serde names for old `settings.json`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ThemeId {
@@ -25,10 +25,65 @@ pub enum ThemeId {
     WarmCarbon,
     EmeraldConsole,
     RosewoodStudio,
+    CatppuccinMocha,
+    CatppuccinMacchiato,
+    CatppuccinFrappe,
+    CatppuccinLatte,
+    TokyoNight,
+    Nord,
+    Dracula,
+    GruvboxDark,
+    RosePine,
+    EverforestDark,
 }
 
+/// Settings gallery display groups.
+pub const THEME_GROUPS: [(&str, &[ThemeId]); 3] = [
+    (
+        "Catppuccin",
+        &[
+            ThemeId::CatppuccinMocha,
+            ThemeId::CatppuccinMacchiato,
+            ThemeId::CatppuccinFrappe,
+            ThemeId::CatppuccinLatte,
+        ],
+    ),
+    (
+        "Iconic Palettes",
+        &[
+            ThemeId::TokyoNight,
+            ThemeId::Nord,
+            ThemeId::Dracula,
+            ThemeId::GruvboxDark,
+            ThemeId::RosePine,
+            ThemeId::EverforestDark,
+        ],
+    ),
+    (
+        "Studio Classics",
+        &[
+            ThemeId::ObsidianPro,
+            ThemeId::StudioLight,
+            ThemeId::MidnightSlate,
+            ThemeId::WarmCarbon,
+            ThemeId::EmeraldConsole,
+            ThemeId::RosewoodStudio,
+        ],
+    ),
+];
+
 impl ThemeId {
-    pub const ALL: [ThemeId; 6] = [
+    pub const ALL: [ThemeId; 16] = [
+        Self::CatppuccinMocha,
+        Self::CatppuccinMacchiato,
+        Self::CatppuccinFrappe,
+        Self::CatppuccinLatte,
+        Self::TokyoNight,
+        Self::Nord,
+        Self::Dracula,
+        Self::GruvboxDark,
+        Self::RosePine,
+        Self::EverforestDark,
         Self::ObsidianPro,
         Self::StudioLight,
         Self::MidnightSlate,
@@ -38,7 +93,19 @@ impl ThemeId {
     ];
 
     pub const fn is_dark(self) -> bool {
-        !matches!(self, Self::StudioLight)
+        !matches!(self, Self::StudioLight | Self::CatppuccinLatte)
+    }
+
+    /// Header dark/light flip. Studio Classics pair with Studio Light, every other dark
+    /// theme with Latte; going dark restores `last_dark`, else Obsidian Pro / Mocha.
+    pub fn appearance_flip(self, last_dark: Option<ThemeId>) -> ThemeId {
+        match (self.is_dark(), last_dark) {
+            (true, _) if THEME_GROUPS[2].1.contains(&self) => Self::StudioLight,
+            (true, _) => Self::CatppuccinLatte,
+            (false, Some(dark)) if dark.is_dark() => dark,
+            (false, _) if matches!(self, Self::StudioLight) => Self::ObsidianPro,
+            (false, _) => Self::CatppuccinMocha,
+        }
     }
 
     pub const fn display_name(self) -> &'static str {
@@ -49,7 +116,78 @@ impl ThemeId {
             Self::WarmCarbon => "Warm Carbon",
             Self::EmeraldConsole => "Emerald Console",
             Self::RosewoodStudio => "Rosewood Studio",
+            Self::CatppuccinMocha => "Mocha",
+            Self::CatppuccinMacchiato => "Macchiato",
+            Self::CatppuccinFrappe => "Frappé",
+            Self::CatppuccinLatte => "Latte",
+            Self::TokyoNight => "Tokyo Night",
+            Self::Nord => "Nord",
+            Self::Dracula => "Dracula",
+            Self::GruvboxDark => "Gruvbox Dark",
+            Self::RosePine => "Rosé Pine",
+            Self::EverforestDark => "Everforest Dark",
         }
+    }
+}
+
+/// Optional accent override applied on top of any theme.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccentColor {
+    #[default]
+    ThemeDefault,
+    ElectricBlue,
+    Mauve,
+    SakuraPink,
+    Mint,
+    Cyan,
+    Peach,
+    Amber,
+    Crimson,
+}
+
+impl AccentColor {
+    pub const ALL: [AccentColor; 9] = [
+        Self::ThemeDefault,
+        Self::ElectricBlue,
+        Self::Mauve,
+        Self::SakuraPink,
+        Self::Mint,
+        Self::Cyan,
+        Self::Peach,
+        Self::Amber,
+        Self::Crimson,
+    ];
+
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::ThemeDefault => "Theme Default",
+            Self::ElectricBlue => "Electric Blue",
+            Self::Mauve => "Mauve",
+            Self::SakuraPink => "Sakura Pink",
+            Self::Mint => "Mint",
+            Self::Cyan => "Cyan",
+            Self::Peach => "Peach",
+            Self::Amber => "Amber",
+            Self::Crimson => "Crimson",
+        }
+    }
+
+    /// `0xRRGGBB` override, or `None` for the theme's own accent. Light themes get darker,
+    /// more saturated variants so white text on solid accents stays legible.
+    pub const fn resolve_hex(self, is_dark: bool) -> Option<u32> {
+        let (dark, light) = match self {
+            Self::ThemeDefault => return None,
+            Self::ElectricBlue => (0x0A84FF, 0x0058C7),
+            Self::Mauve => (0xCBA6F7, 0x7C3AED),
+            Self::SakuraPink => (0xF5A3C7, 0xC2185B),
+            Self::Mint => (0x5EE6A8, 0x047857),
+            Self::Cyan => (0x67E8F9, 0x0E7490),
+            Self::Peach => (0xFAB387, 0xC2410C),
+            Self::Amber => (0xFBBF24, 0xB45309),
+            Self::Crimson => (0xFF5A6E, 0xB91C1C),
+        };
+        Some(if is_dark { dark } else { light })
     }
 }
 
@@ -129,6 +267,7 @@ pub struct UserSettings {
     pub start_minimized: bool,
     pub dark_theme: bool,
     pub theme_id: Option<ThemeId>,
+    pub accent_color: AccentColor,
     pub keybinds: Vec<KeybindEntry>,
     pub pro_mode: bool,
     pub mini_mode: bool,
@@ -174,6 +313,7 @@ impl Default for UserSettings {
             start_minimized: false,
             dark_theme: true,
             theme_id: None,
+            accent_color: AccentColor::ThemeDefault,
             keybinds: default_keybinds(),
             pro_mode: false,
             mini_mode: false,
@@ -289,7 +429,7 @@ mod tests {
             serde_json::from_str(r#"{"dark_theme": true}"#).expect("legacy dark");
         assert_eq!(legacy_dark.effective_theme(), ThemeId::ObsidianPro);
 
-        // Explicit `theme_id` wins over legacy `dark_theme` and roundtrips across all 6 variants.
+        // Explicit `theme_id` wins over legacy `dark_theme` and roundtrips across all 16 variants.
         for theme in ThemeId::ALL {
             let mut s = UserSettings::default();
             s.set_theme(theme);
@@ -311,5 +451,89 @@ mod tests {
         let json = serde_json::to_string(&s).expect("serialize keybinds");
         let decoded: UserSettings = serde_json::from_str(&json).expect("deserialize keybinds");
         assert_eq!(decoded.keybinds, s.keybinds);
+    }
+
+    #[test]
+    fn header_flip_pairs_dark_and_light_and_restores_last_dark_theme() {
+        assert_eq!(
+            ThemeId::Nord.appearance_flip(None),
+            ThemeId::CatppuccinLatte
+        );
+        assert_eq!(
+            ThemeId::WarmCarbon.appearance_flip(None),
+            ThemeId::StudioLight
+        );
+        assert_eq!(
+            ThemeId::CatppuccinLatte.appearance_flip(None),
+            ThemeId::CatppuccinMocha
+        );
+        assert_eq!(
+            ThemeId::StudioLight.appearance_flip(None),
+            ThemeId::ObsidianPro
+        );
+        assert_eq!(
+            ThemeId::CatppuccinLatte.appearance_flip(Some(ThemeId::Dracula)),
+            ThemeId::Dracula
+        );
+        // A light "last dark" is ignored; every flip lands on the opposite appearance.
+        for theme in ThemeId::ALL {
+            let flipped = theme.appearance_flip(Some(ThemeId::StudioLight));
+            assert_ne!(flipped.is_dark(), theme.is_dark(), "{theme:?}");
+        }
+    }
+
+    #[test]
+    fn sixteen_themes_split_into_two_light_and_fourteen_dark_across_three_groups() {
+        let light: Vec<ThemeId> = ThemeId::ALL.into_iter().filter(|t| !t.is_dark()).collect();
+        assert_eq!(light, vec![ThemeId::CatppuccinLatte, ThemeId::StudioLight]);
+        assert_eq!(ThemeId::ALL.iter().filter(|t| t.is_dark()).count(), 14);
+
+        // Every theme appears in exactly one gallery group.
+        let grouped: Vec<ThemeId> = THEME_GROUPS
+            .iter()
+            .flat_map(|(_, themes)| themes.iter().copied())
+            .collect();
+        assert_eq!(grouped.len(), ThemeId::ALL.len());
+        for theme in ThemeId::ALL {
+            assert_eq!(grouped.iter().filter(|t| **t == theme).count(), 1);
+        }
+
+        // Legacy snake_case names stay stable for existing settings.json files.
+        let legacy: UserSettings =
+            serde_json::from_str(r#"{"theme_id": "rosewood_studio"}"#).expect("legacy theme");
+        assert_eq!(legacy.effective_theme(), ThemeId::RosewoodStudio);
+        let mocha: UserSettings =
+            serde_json::from_str(r#"{"theme_id": "catppuccin_mocha"}"#).expect("mocha");
+        assert_eq!(mocha.effective_theme(), ThemeId::CatppuccinMocha);
+    }
+
+    #[test]
+    fn accent_colors_resolve_distinct_dark_and_light_hexes_and_roundtrip() {
+        assert_eq!(AccentColor::ThemeDefault.resolve_hex(true), None);
+        assert_eq!(AccentColor::ThemeDefault.resolve_hex(false), None);
+        for accent in &AccentColor::ALL[1..] {
+            let dark = accent.resolve_hex(true).expect("dark hex");
+            let light = accent.resolve_hex(false).expect("light hex");
+            assert_ne!(dark, light, "{accent:?} must differ on light themes");
+            // Light variants are darker (lower summed RGB) for legibility on pale canvases.
+            let lum = |c: u32| ((c >> 16) & 0xFF) + ((c >> 8) & 0xFF) + (c & 0xFF);
+            assert!(
+                lum(light) < lum(dark),
+                "{accent:?} light variant must be darker"
+            );
+        }
+
+        let legacy: UserSettings = serde_json::from_str("{}").expect("legacy");
+        assert_eq!(legacy.accent_color, AccentColor::ThemeDefault);
+        for accent in AccentColor::ALL {
+            let s = UserSettings {
+                accent_color: accent,
+                ..UserSettings::default()
+            };
+            let json = serde_json::to_string(&s).expect("serialize accent");
+            let decoded: UserSettings = serde_json::from_str(&json).expect("deserialize accent");
+            assert_eq!(decoded.accent_color, accent);
+            assert!(!accent.display_name().is_empty());
+        }
     }
 }

@@ -13,7 +13,7 @@ use gpui::{
 use crate::domain::models::{ChannelId, MixId};
 use crate::ui::icons::{icon, CHECK};
 use crate::ui::mixer_view::MixerView;
-use crate::ui::theme::{alpha, Palette, RADIUS_CARD, RADIUS_CONTROL, RADIUS_PILL};
+use crate::ui::theme::{alpha, ink_on, Palette, RADIUS_CARD, RADIUS_CONTROL, RADIUS_PILL};
 
 /// Identifies which single-line text input inside `MixerView` currently owns keyboard typing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -298,7 +298,7 @@ pub fn icon_button(
         .child(icon(data, 16.0, tint))
 }
 
-/// Capsule toggle pill (bus routes, Mono/Solo). Active = solid accent with white text.
+/// Capsule toggle pill (bus routes, Mono/Solo). Active = solid accent with contrast-safe ink.
 pub fn toggle_pill(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
@@ -320,7 +320,7 @@ pub fn toggle_pill(
         .cursor_pointer()
         .map(|d| {
             if active {
-                d.bg(accent).text_color(p.white)
+                d.bg(accent).text_color(ink_on(accent))
             } else {
                 d.bg(p.inset)
                     .text_color(p.ink2)
@@ -358,7 +358,7 @@ pub fn button(
         .cursor_pointer()
         .hover(|s| s.bg(p.hover))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .when_some(leading, |d, data| d.child(icon(data, 14.0, p.ink2)))
+        .when_some(leading, |d, data| d.child(icon(data, 16.0, p.ink2)))
         .child(label.into())
 }
 
@@ -379,7 +379,7 @@ pub fn primary_button(
         .gap(px(6.0))
         .rounded(px(RADIUS_CONTROL))
         .bg(p.blue)
-        .text_color(p.white)
+        .text_color(ink_on(p.blue))
         .text_size(px(12.5))
         .font_weight(FontWeight::SEMIBOLD)
         .cursor_pointer()

@@ -181,7 +181,7 @@ impl MixerView {
                     .flex()
                     .items_center()
                     .gap(px(7.0))
-                    .child(icon(my_mix_icon, 14.0, p.blue))
+                    .child(icon(my_mix_icon, 16.0, p.blue))
                     .child(
                         div()
                             .flex_none()
@@ -307,7 +307,7 @@ impl MixerView {
                     .flex()
                     .items_center()
                     .gap(px(7.0))
-                    .child(icon(BROADCAST, 14.0, p.mint))
+                    .child(icon(BROADCAST, 16.0, p.mint))
                     .child(
                         div()
                             .flex_none()
@@ -379,7 +379,7 @@ impl MixerView {
                 if rec {
                     d.bg(p.red)
                         .text_color(p.white)
-                        .child(icon(STOP_SQUARE, 12.0, p.white))
+                        .child(icon(STOP_SQUARE, 14.0, p.white))
                         .child(format_duration_ms(self.recorder.elapsed_ms))
                 } else {
                     d.bg(p.elevated)
@@ -387,7 +387,7 @@ impl MixerView {
                         .border_color(p.hairline)
                         .text_color(p.ink)
                         .hover(|s| s.bg(p.hover))
-                        .child(icon(RECORD_DOT, 12.0, p.red))
+                        .child(icon(RECORD_DOT, 14.0, p.red))
                         .child("Rec")
                 }
             })
@@ -413,7 +413,7 @@ impl MixerView {
                     .text_color(p.ink)
                     .cursor_pointer()
                     .hover(|s| s.bg(p.hover))
-                    .child(icon(SLIDERS, 13.0, p.blue))
+                    .child(icon(SLIDERS, 16.0, p.blue))
                     .child("A2–B2"),
                 PopoverKind::VoicemeeterOutputs,
                 cx,
@@ -431,8 +431,9 @@ impl MixerView {
         div()
             .flex_none()
             .w_full()
-            .h(px(70.0))
-            .px(px(14.0))
+            .min_h(px(70.0))
+            .px(px(16.0))
+            .py(px(12.0))
             .flex()
             .flex_row()
             .items_center()

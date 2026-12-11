@@ -255,7 +255,7 @@ impl MixerView {
                     .items_center()
                     .gap(px(12.0))
                     .child(if wiz.step == 0 {
-                        brand_mark(40.0, &p)
+                        brand_mark(48.0, &p)
                     } else {
                         div()
                             .size(px(40.0))

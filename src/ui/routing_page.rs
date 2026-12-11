@@ -47,7 +47,7 @@ impl MixerView {
                     .gap(px(10.0))
                     .child(
                         div()
-                            .size(px(34.0))
+                            .size(px(36.0))
                             .flex_none()
                             .flex()
                             .items_center()

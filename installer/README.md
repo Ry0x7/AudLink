@@ -5,8 +5,8 @@ itself (only the optional kernel driver does).
 
 ## Setup installer (recommended)
 
-Download **`AudLink-Setup-0.1.2-x64.exe`** from the
-[v0.1.2 release](https://github.com/Ry0x7/AudLink/releases/tag/v0.1.2) and run it.
+Download **`AudLink-Setup-0.1.3-x64.exe`** from the
+[v0.1.3 release](https://github.com/Ry0x7/AudLink/releases/tag/v0.1.3) and run it.
 It installs per-user to `%LOCALAPPDATA%\Programs\AudLink` with no UAC prompt (the
 first page lets you pick an all-users install instead), creates Start Menu and
 optional Desktop shortcuts with the AudLink logo, registers an
@@ -43,7 +43,7 @@ Produces `dist\AudLink-<version>-win64-portable.zip` (version read from `Cargo.t
 + this README; a signed driver package under `drivers\audlink-vad\bin\` is
 bundled into `driver\` when present). If Inno Setup 6 (`ISCC.exe`) is
 installed, it also compiles `AudLinkSetup.iss` into
-`dist\AudLink-Setup-0.1.2-x64.exe` (`ISCC "/DMyAppVersion=<version>"`).
+`dist\AudLink-Setup-0.1.3-x64.exe` (`ISCC "/DMyAppVersion=<version>"`).
 
 `AudLinkSetup.iss` offers: per-user/all-users install to `{autopf}\AudLink`,
 Start Menu shortcut, optional Desktop shortcut, optional
@@ -60,4 +60,4 @@ recordings/profiles.
 | --- | --- |
 | `install-audlink.ps1` / `uninstall-audlink.ps1` | instant per-user installer/uninstaller |
 | `build-installer.ps1` | cargo build + portable zip + optional Inno compile |
-| `AudLinkSetup.iss` | Inno Setup 6 script for `AudLink-Setup-0.1.2-x64.exe` |
+| `AudLinkSetup.iss` | Inno Setup 6 script for `AudLink-Setup-0.1.3-x64.exe` |

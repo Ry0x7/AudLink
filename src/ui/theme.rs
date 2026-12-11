@@ -13,7 +13,7 @@ use crate::audio::app_discovery::display_name;
 use crate::domain::models::{
     AudioDeviceInfo, AudioSource, ChannelKind, VoicePreset, MAX_GAIN_DB, MIN_GAIN_DB,
 };
-use crate::system::settings::ThemeId;
+use crate::system::settings::{AccentColor, ThemeId};
 
 // ---------------------------------------------------------------------------
 // Appearance tokens
@@ -59,23 +59,24 @@ pub const DARK_TOKENS: Tokens = Tokens {
     red: 0xFF453A,
 };
 
+/// Studio Light, retuned soft & glare-free: dimmed canvas, ink-tinted hairlines, deep accents.
 pub const LIGHT_TOKENS: Tokens = Tokens {
-    canvas: 0xF5F5F7,
-    titlebar: 0xFFFFFF,
-    card: 0xFFFFFF,
-    elevated: 0xE8E8ED,
-    hover: 0xDFDFE6,
-    inset: 0xE5E5EA,
-    hairline_rgba: 0x00000017, // rgba(0,0,0,0.09)
-    subtle_rgba: 0x0000000D,
+    canvas: 0xE3E6EC,
+    titlebar: 0xD8DCE4,
+    card: 0xF2F4F8,
+    elevated: 0xD5DAE4,
+    hover: 0xC8CFD9,
+    inset: 0xDDE1E9,
+    hairline_rgba: 0x1A202C2E,
+    subtle_rgba: 0x1A202C18,
     scrim_rgba: 0x0E121B78,
-    ink: 0x1D1D1F,
-    ink2: 0x6E6E73,
-    ink3: 0x86868B,
-    blue: 0x007AFF,
-    mint: 0x34C759,
-    amber: 0xFF9500,
-    red: 0xFF3B30,
+    ink: 0x1A1D26,
+    ink2: 0x444B5A,
+    ink3: 0x636B7C,
+    blue: 0x0066D6,
+    mint: 0x1F8A4C,
+    amber: 0xC27803,
+    red: 0xD92D20,
 };
 
 pub const MIDNIGHT_SLATE_TOKENS: Tokens = Tokens {
@@ -154,7 +155,207 @@ pub const ROSEWOOD_STUDIO_TOKENS: Tokens = Tokens {
     red: 0xFB7185,
 };
 
-/// Returns the static color token set for any of the 6 curated studio themes.
+/// Catppuccin Mocha (official flavor hexes).
+pub const CATPPUCCIN_MOCHA_TOKENS: Tokens = Tokens {
+    canvas: 0x181825,
+    titlebar: 0x11111B,
+    card: 0x1E1E2E,
+    elevated: 0x313244,
+    hover: 0x45475A,
+    inset: 0x181825,
+    hairline_rgba: 0xCDD6F416,
+    subtle_rgba: 0xCDD6F40D,
+    scrim_rgba: 0x11111BCC,
+    ink: 0xCDD6F4,
+    ink2: 0xA6ADC8,
+    ink3: 0x7F849C,
+    blue: 0xCBA6F7,
+    mint: 0xA6E3A1,
+    amber: 0xF9E2AF,
+    red: 0xF38BA8,
+};
+
+/// Catppuccin Macchiato.
+pub const CATPPUCCIN_MACCHIATO_TOKENS: Tokens = Tokens {
+    canvas: 0x1E2030,
+    titlebar: 0x181926,
+    card: 0x24273A,
+    elevated: 0x363A4F,
+    hover: 0x494D64,
+    inset: 0x1E2030,
+    hairline_rgba: 0xCAD3F516,
+    subtle_rgba: 0xCAD3F50D,
+    scrim_rgba: 0x181926CC,
+    ink: 0xCAD3F5,
+    ink2: 0xA5ADCB,
+    ink3: 0x8087A2,
+    blue: 0xC6A0F6,
+    mint: 0xA6DA95,
+    amber: 0xEED49F,
+    red: 0xED8796,
+};
+
+/// Catppuccin Frappé.
+pub const CATPPUCCIN_FRAPPE_TOKENS: Tokens = Tokens {
+    canvas: 0x292C3C,
+    titlebar: 0x232634,
+    card: 0x303446,
+    elevated: 0x414559,
+    hover: 0x51576D,
+    inset: 0x292C3C,
+    hairline_rgba: 0xC6D0F516,
+    subtle_rgba: 0xC6D0F50D,
+    scrim_rgba: 0x232634CC,
+    ink: 0xC6D0F5,
+    ink2: 0xA5ADCE,
+    ink3: 0x838BA7,
+    blue: 0xCA9EE6,
+    mint: 0xA6D189,
+    amber: 0xE5C890,
+    red: 0xE78284,
+};
+
+/// Catppuccin Latte, softened: dimmed canvas so the light theme never glares.
+pub const CATPPUCCIN_LATTE_TOKENS: Tokens = Tokens {
+    canvas: 0xDCE0E8,
+    titlebar: 0xD2D7E2,
+    card: 0xEFF1F5,
+    elevated: 0xCCD0DA,
+    hover: 0xBCC0CC,
+    inset: 0xE6E9EF,
+    hairline_rgba: 0x4C4F692E,
+    subtle_rgba: 0x4C4F691A,
+    scrim_rgba: 0x0E121B78,
+    ink: 0x2B2E42,
+    ink2: 0x4C4F69,
+    ink3: 0x6C6F85,
+    blue: 0x8839EF,
+    mint: 0x40A02B,
+    amber: 0xDF8E1D,
+    red: 0xD20F39,
+};
+
+/// Tokyo Night.
+pub const TOKYO_NIGHT_TOKENS: Tokens = Tokens {
+    canvas: 0x16161E,
+    titlebar: 0x1A1B26,
+    card: 0x1F2335,
+    elevated: 0x292E42,
+    hover: 0x3B4261,
+    inset: 0x13141C,
+    hairline_rgba: 0xC0CAF516,
+    subtle_rgba: 0xC0CAF50D,
+    scrim_rgba: 0x0C0C12CC,
+    ink: 0xC0CAF5,
+    ink2: 0xA9B1D6,
+    ink3: 0x737AA2,
+    blue: 0x7AA2F7,
+    mint: 0x9ECE6A,
+    amber: 0xE0AF68,
+    red: 0xF7768E,
+};
+
+/// Nord.
+pub const NORD_TOKENS: Tokens = Tokens {
+    canvas: 0x242933,
+    titlebar: 0x2E3440,
+    card: 0x3B4252,
+    elevated: 0x434C5E,
+    hover: 0x4C566A,
+    inset: 0x20242D,
+    hairline_rgba: 0xECEFF416,
+    subtle_rgba: 0xECEFF40D,
+    scrim_rgba: 0x1A1E25CC,
+    ink: 0xECEFF4,
+    ink2: 0xAEB7C6,
+    ink3: 0x7B88A1,
+    blue: 0x88C0D0,
+    mint: 0xA3BE8C,
+    amber: 0xEBCB8B,
+    red: 0xBF616A,
+};
+
+/// Dracula.
+pub const DRACULA_TOKENS: Tokens = Tokens {
+    canvas: 0x1E1F29,
+    titlebar: 0x21222C,
+    card: 0x282A36,
+    elevated: 0x343746,
+    hover: 0x44475A,
+    inset: 0x191A21,
+    hairline_rgba: 0xF8F8F216,
+    subtle_rgba: 0xF8F8F20D,
+    scrim_rgba: 0x0E0F14CC,
+    ink: 0xF8F8F2,
+    ink2: 0xC0C2D4,
+    ink3: 0x7D88B5,
+    blue: 0xBD93F9,
+    mint: 0x50FA7B,
+    amber: 0xFFB86C,
+    red: 0xFF5555,
+};
+
+/// Gruvbox Dark.
+pub const GRUVBOX_DARK_TOKENS: Tokens = Tokens {
+    canvas: 0x1D2021,
+    titlebar: 0x282828,
+    card: 0x32302F,
+    elevated: 0x3C3836,
+    hover: 0x504945,
+    inset: 0x181A1B,
+    hairline_rgba: 0xEBDBB216,
+    subtle_rgba: 0xEBDBB20D,
+    scrim_rgba: 0x0D0E0ECC,
+    ink: 0xEBDBB2,
+    ink2: 0xBDAE93,
+    ink3: 0x928374,
+    blue: 0xFE8019,
+    mint: 0xB8BB26,
+    amber: 0xFABD2F,
+    red: 0xFB4934,
+};
+
+/// Rosé Pine.
+pub const ROSE_PINE_TOKENS: Tokens = Tokens {
+    canvas: 0x16141F,
+    titlebar: 0x191724,
+    card: 0x1F1D2E,
+    elevated: 0x26233A,
+    hover: 0x403D52,
+    inset: 0x131119,
+    hairline_rgba: 0xE0DEF416,
+    subtle_rgba: 0xE0DEF40D,
+    scrim_rgba: 0x0B0A10CC,
+    ink: 0xE0DEF4,
+    ink2: 0x908CAA,
+    ink3: 0x6E6A86,
+    blue: 0xEBBCBA,
+    mint: 0x9CCFD8,
+    amber: 0xF6C177,
+    red: 0xEB6F92,
+};
+
+/// Everforest Dark.
+pub const EVERFOREST_DARK_TOKENS: Tokens = Tokens {
+    canvas: 0x232A2E,
+    titlebar: 0x272E33,
+    card: 0x2D353B,
+    elevated: 0x343F44,
+    hover: 0x3D484D,
+    inset: 0x1E2326,
+    hairline_rgba: 0xD3C6AA16,
+    subtle_rgba: 0xD3C6AA0D,
+    scrim_rgba: 0x101416CC,
+    ink: 0xD3C6AA,
+    ink2: 0x9DA9A0,
+    ink3: 0x7A8478,
+    blue: 0xA7C080,
+    mint: 0x83C092,
+    amber: 0xDBBC7F,
+    red: 0xE67E80,
+};
+
+/// Returns the static color token set for any of the 16 curated themes.
 pub const fn tokens_for_theme(theme: ThemeId) -> &'static Tokens {
     match theme {
         ThemeId::ObsidianPro => &DARK_TOKENS,
@@ -163,6 +364,16 @@ pub const fn tokens_for_theme(theme: ThemeId) -> &'static Tokens {
         ThemeId::WarmCarbon => &WARM_CARBON_TOKENS,
         ThemeId::EmeraldConsole => &EMERALD_CONSOLE_TOKENS,
         ThemeId::RosewoodStudio => &ROSEWOOD_STUDIO_TOKENS,
+        ThemeId::CatppuccinMocha => &CATPPUCCIN_MOCHA_TOKENS,
+        ThemeId::CatppuccinMacchiato => &CATPPUCCIN_MACCHIATO_TOKENS,
+        ThemeId::CatppuccinFrappe => &CATPPUCCIN_FRAPPE_TOKENS,
+        ThemeId::CatppuccinLatte => &CATPPUCCIN_LATTE_TOKENS,
+        ThemeId::TokyoNight => &TOKYO_NIGHT_TOKENS,
+        ThemeId::Nord => &NORD_TOKENS,
+        ThemeId::Dracula => &DRACULA_TOKENS,
+        ThemeId::GruvboxDark => &GRUVBOX_DARK_TOKENS,
+        ThemeId::RosePine => &ROSE_PINE_TOKENS,
+        ThemeId::EverforestDark => &EVERFOREST_DARK_TOKENS,
     }
 }
 
@@ -185,13 +396,24 @@ pub struct Palette {
     pub mint: Hsla,
     pub amber: Hsla,
     pub red: Hsla,
-    /// Crisp white used for slider thumbs, switch knobs, and text on solid accents.
+    /// Crisp white used for slider thumbs and switch knobs; text on accents uses [`ink_on`].
     pub white: Hsla,
+    /// `true` for dark canvases; drives modal shadows, rims, and the brand mark.
+    pub is_dark: bool,
 }
 
 impl Palette {
     pub fn for_theme(theme: ThemeId) -> Self {
-        Self::from_tokens(tokens_for_theme(theme))
+        Self::for_theme_and_accent(theme, AccentColor::ThemeDefault)
+    }
+
+    /// Theme surfaces with the user's accent override applied to `blue` (the accent slot).
+    pub fn for_theme_and_accent(theme: ThemeId, accent: AccentColor) -> Self {
+        let mut pal = Self::from_tokens(tokens_for_theme(theme));
+        if let Some(hex) = accent.resolve_hex(theme.is_dark()) {
+            pal.blue = rgb(hex).into();
+        }
+        pal
     }
 
     pub fn from_tokens(t: &Tokens) -> Self {
@@ -213,7 +435,25 @@ impl Palette {
             amber: rgb(t.amber).into(),
             red: rgb(t.red).into(),
             white: rgb(0xFFFFFF).into(),
+            is_dark: hex_brightness(t.canvas) < 128,
         }
+    }
+}
+
+/// YIQ perceived brightness (`0..=255`) of a `0xRRGGBB` color.
+const fn hex_brightness(hex: u32) -> u32 {
+    (((hex >> 16) & 0xFF) * 299 + ((hex >> 8) & 0xFF) * 587 + (hex & 0xFF) * 114) / 1000
+}
+
+/// Legible text/icon color on a solid `bg` fill: near-black on pastel accents
+/// (Catppuccin mauve, Nord frost, Rosé Pine rose), white on deep ones.
+pub fn ink_on(bg: Hsla) -> Hsla {
+    let c = bg.to_rgb();
+    let brightness = c.r * 0.299 + c.g * 0.587 + c.b * 0.114;
+    if brightness >= 150.0 / 255.0 {
+        rgb(0x11111B).into()
+    } else {
+        rgb(0xFFFFFF).into()
     }
 }
 
@@ -287,8 +527,8 @@ pub const RADIUS_PILL: f32 = 999.0;
 pub const TITLEBAR_HEIGHT_PX: f32 = 52.0;
 pub const SIDEBAR_WIDTH_PX: f32 = 196.0;
 pub const SIDEBAR_COLLAPSED_PX: f32 = 56.0;
-pub const CARD_WIDTH_SIMPLE_PX: f32 = 188.0;
-pub const CARD_WIDTH_PRO_PX: f32 = 216.0;
+pub const CARD_WIDTH_SIMPLE_PX: f32 = 224.0;
+pub const CARD_WIDTH_PRO_PX: f32 = 248.0;
 pub const FULL_WINDOW_WIDTH_PX: f32 = 1280.0;
 pub const FULL_WINDOW_HEIGHT_PX: f32 = 780.0;
 pub const MINI_WINDOW_WIDTH_PX: f32 = 400.0;
@@ -682,6 +922,7 @@ pub enum ShortcutAction {
     ToggleSelectedDspBypass,
     AdjustSelectedMonitorGain(f32),
     SelectAdjacentChannel(isize),
+    ToggleHelp,
     Dismiss,
 }
 
@@ -698,6 +939,7 @@ pub fn map_keystroke_to_action(key: &str, shift: bool) -> Option<ShortcutAction>
         "down" => Some(ShortcutAction::AdjustSelectedMonitorGain(-1.5)),
         "left" => Some(ShortcutAction::SelectAdjacentChannel(-1)),
         "right" => Some(ShortcutAction::SelectAdjacentChannel(1)),
+        "f1" => Some(ShortcutAction::ToggleHelp),
         "escape" => Some(ShortcutAction::Dismiss),
         _ => None,
     }
@@ -774,9 +1016,9 @@ mod tests {
         assert_eq!(Appearance::Dark.tokens().canvas, 0x0F1014);
         assert_eq!(Appearance::Dark.tokens().blue, 0x0A84FF);
         assert_eq!(Appearance::Dark.tokens().red, 0xFF453A);
-        assert_eq!(Appearance::Light.tokens().canvas, 0xF5F5F7);
-        assert_eq!(Appearance::Light.tokens().blue, 0x007AFF);
-        assert_eq!(Appearance::Light.tokens().mint, 0x34C759);
+        assert_eq!(Appearance::Light.tokens().canvas, 0xE3E6EC);
+        assert_eq!(Appearance::Light.tokens().blue, 0x0066D6);
+        assert_eq!(Appearance::Light.tokens().mint, 0x1F8A4C);
         assert_eq!(Appearance::Dark.toggled(), Appearance::Light);
 
         let dark = Appearance::Dark.palette();
@@ -784,13 +1026,14 @@ mod tests {
         assert!((dark.hairline.a - 0.08).abs() < 0.005);
         assert!((dark.subtle.a - 0.05).abs() < 0.005);
         assert_eq!(opaque(alpha(dark.card, 0.3)).a, 1.0);
-        assert!((Appearance::Light.palette().hairline.a - 0.09).abs() < 0.005);
+        assert!((Appearance::Light.palette().hairline.a - 0.18).abs() < 0.005);
 
-        // All 6 curated themes have distinct canvases and fully opaque primary surfaces.
+        // All 16 curated themes have distinct canvases, opaque surfaces, and a matching is_dark.
         let canvases: Vec<u32> = ThemeId::ALL
             .into_iter()
             .map(|id| {
                 let pal = Palette::for_theme(id);
+                assert_eq!(pal.is_dark, id.is_dark(), "{id:?}");
                 assert_eq!(pal.canvas.a, 1.0);
                 assert_eq!(pal.card.a, 1.0);
                 tokens_for_theme(id).canvas
@@ -798,6 +1041,42 @@ mod tests {
             .collect();
         let unique: std::collections::HashSet<u32> = canvases.iter().copied().collect();
         assert_eq!(unique.len(), ThemeId::ALL.len());
+    }
+
+    #[test]
+    fn catppuccin_flavors_and_accent_overrides_resolve_exact_hexes() {
+        let mocha = tokens_for_theme(ThemeId::CatppuccinMocha);
+        assert_eq!(
+            (mocha.card, mocha.ink, mocha.blue),
+            (0x1E1E2E, 0xCDD6F4, 0xCBA6F7)
+        );
+        let latte = tokens_for_theme(ThemeId::CatppuccinLatte);
+        assert_eq!(
+            (latte.canvas, latte.card, latte.blue),
+            (0xDCE0E8, 0xEFF1F5, 0x8839EF)
+        );
+
+        // ThemeDefault keeps the theme accent; overrides pick the dark/light variant.
+        assert_eq!(
+            Palette::for_theme_and_accent(ThemeId::Nord, AccentColor::ThemeDefault),
+            Palette::for_theme(ThemeId::Nord)
+        );
+        let mauve_latte =
+            Palette::for_theme_and_accent(ThemeId::CatppuccinLatte, AccentColor::Mauve);
+        assert_eq!(mauve_latte.blue, Hsla::from(rgb(0x7C3AED)));
+        assert_eq!(
+            mauve_latte.canvas,
+            Palette::for_theme(ThemeId::CatppuccinLatte).canvas
+        );
+        let mauve_mocha =
+            Palette::for_theme_and_accent(ThemeId::CatppuccinMocha, AccentColor::Mauve);
+        assert_eq!(mauve_mocha.blue, Hsla::from(rgb(0xCBA6F7)));
+
+        // Pastel accents get dark ink; deep accents keep white.
+        let white: Hsla = rgb(0xFFFFFF).into();
+        assert_ne!(ink_on(mauve_mocha.blue), white);
+        assert_eq!(ink_on(mauve_latte.blue), white);
+        assert_eq!(ink_on(Palette::for_theme(ThemeId::ObsidianPro).blue), white);
     }
 
     #[test]
@@ -836,6 +1115,8 @@ mod tests {
             ),
             ("left", false, ShortcutAction::SelectAdjacentChannel(-1)),
             ("right", false, ShortcutAction::SelectAdjacentChannel(1)),
+            ("f1", false, ShortcutAction::ToggleHelp),
+            ("F1", true, ShortcutAction::ToggleHelp),
             ("escape", false, ShortcutAction::Dismiss),
         ];
         for (key, shift, action) in cases {

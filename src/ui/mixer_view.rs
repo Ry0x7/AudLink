@@ -36,8 +36,9 @@ use crate::domain::service::MixerService;
 use crate::plugins::scan_plugins;
 use crate::system::hotkeys::{format_hotkey_label, gpui_key_to_vk, GlobalHotkeyManager};
 use crate::system::settings::{
-    default_keybinds, default_settings_path, save_settings, HotkeyAction, KeybindEntry, ThemeId,
-    UserSettings, HOTKEY_MOD_ALT, HOTKEY_MOD_CTRL, HOTKEY_MOD_SHIFT, HOTKEY_MOD_WIN,
+    default_keybinds, default_settings_path, save_settings, AccentColor, HotkeyAction,
+    KeybindEntry, ThemeId, UserSettings, HOTKEY_MOD_ALT, HOTKEY_MOD_CTRL, HOTKEY_MOD_SHIFT,
+    HOTKEY_MOD_WIN,
 };
 use crate::system::startup::set_startup_enabled;
 use crate::system::updater::ReleaseInfo;
@@ -47,8 +48,9 @@ use crate::ui::app_logo::{
 use crate::ui::controls::{button, icon_button, segmented, SliderInput, TextFieldId, ViewAction};
 use crate::ui::effects_page::PluginFormatFilter;
 use crate::ui::fx_sheet::FxTab;
+use crate::ui::help_overlay::HelpTab;
 use crate::ui::icons::{
-    brand_mark, icon, ARROW_DOWN, AUDIOPHILE_WAVE, CHEVRON_LEFT, CHEVRON_RIGHT, EYE,
+    brand_mark, icon, ARROW_DOWN, AUDIOPHILE_WAVE, CHEVRON_LEFT, CHEVRON_RIGHT, EYE, HELP_CIRCLE,
     LAYOUT_HORIZONTAL, LAYOUT_VERTICAL, MINI_WINDOW, MOON, PLUS, SUN, WIN_CLOSE, WIN_MAX, WIN_MIN,
     WIN_RESTORE,
 };
@@ -145,6 +147,7 @@ pub struct MixerView {
     pub(crate) wizard_scroll: ScrollHandle,
     pub(crate) fx_sheet_scroll: ScrollHandle,
     pub(crate) plugin_catalog_scroll: ScrollHandle,
+    pub(crate) help_scroll: ScrollHandle,
 
     // Navigation, Mini Mode & finite transition nonces
     pub(crate) active_page: NavPage,
@@ -158,6 +161,10 @@ pub struct MixerView {
     pub(crate) popover: Option<(PopoverKind, Point<Pixels>)>,
     pub(crate) fx_sheet: Option<(ChannelId, FxTab)>,
     pub(crate) onboarding: Option<OnboardingState>,
+    /// `Some(tab)` while the `?` / F1 Guide overlay is open.
+    pub(crate) help: Option<HelpTab>,
+    /// Last dark theme, restored by the header dark/light flip.
+    pub(crate) last_dark_theme: Option<ThemeId>,
     pub(crate) toasts: Vec<Toast>,
     pub(crate) source_picker_tab: SourcePickerTab,
     pub(crate) add_channel_tab: AddChannelTab,
@@ -339,6 +346,7 @@ impl MixerView {
             wizard_scroll: ScrollHandle::new(),
             fx_sheet_scroll: ScrollHandle::new(),
             plugin_catalog_scroll: ScrollHandle::new(),
+            help_scroll: ScrollHandle::new(),
             active_page: NavPage::Mixer,
             sidebar_collapsed: false,
             mini_mode,
@@ -348,6 +356,8 @@ impl MixerView {
             popover: None,
             fx_sheet: None,
             onboarding,
+            help: None,
+            last_dark_theme: None,
             toasts: Vec::new(),
             source_picker_tab: SourcePickerTab::RunningApps,
             add_channel_tab: AddChannelTab::RunningApp,
@@ -407,7 +417,7 @@ impl MixerView {
     }
 
     pub(crate) fn palette(&self) -> Palette {
-        Palette::for_theme(self.settings.effective_theme())
+        Palette::for_theme_and_accent(self.settings.effective_theme(), self.settings.accent_color)
     }
 
     pub(crate) fn is_dark(&self) -> bool {
@@ -1807,7 +1817,11 @@ impl MixerView {
     }
 
     pub(crate) fn set_theme(&mut self, theme: ThemeId, cx: &mut Context<Self>) {
-        if self.settings.effective_theme() != theme || self.settings.theme_id != Some(theme) {
+        let current = self.settings.effective_theme();
+        if current != theme || self.settings.theme_id != Some(theme) {
+            if current.is_dark() {
+                self.last_dark_theme = Some(current);
+            }
             self.settings.set_theme(theme);
             self.prefs.appearance = if theme.is_dark() {
                 Appearance::Dark
@@ -1819,10 +1833,20 @@ impl MixerView {
         }
     }
 
-    pub(crate) fn cycle_theme(&mut self, cx: &mut Context<Self>) {
-        let current = self.settings.effective_theme();
-        let idx = ThemeId::ALL.iter().position(|t| *t == current).unwrap_or(0);
-        let next = ThemeId::ALL[(idx + 1) % ThemeId::ALL.len()];
+    pub(crate) fn set_accent_color(&mut self, accent: AccentColor, cx: &mut Context<Self>) {
+        if self.settings.accent_color != accent {
+            self.settings.accent_color = accent;
+            self.save_user_settings();
+            cx.notify();
+        }
+    }
+
+    /// Header button: flips between the active dark theme and its light counterpart.
+    pub(crate) fn toggle_appearance(&mut self, cx: &mut Context<Self>) {
+        let next = self
+            .settings
+            .effective_theme()
+            .appearance_flip(self.last_dark_theme);
         self.set_theme(next, cx);
         self.push_toast(
             format!("Theme · {}", next.display_name()),
@@ -2213,6 +2237,10 @@ impl MixerView {
                 self.close_popover(cx);
                 return;
             }
+            if self.help.is_some() {
+                self.close_help(cx);
+                return;
+            }
             if self.fx_sheet.take().is_some() {
                 cx.notify();
                 return;
@@ -2236,6 +2264,16 @@ impl MixerView {
             }
             return;
         }
+        if action == ShortcutAction::ToggleHelp {
+            self.toggle_help(cx);
+            return;
+        }
+        if self.help.is_some() {
+            if action == ShortcutAction::Dismiss {
+                self.close_help(cx);
+            }
+            return;
+        }
         if self.fx_sheet.is_some() || self.popover.is_some() {
             if action == ShortcutAction::Dismiss {
                 if self.popover.take().is_none() {
@@ -2255,7 +2293,7 @@ impl MixerView {
                 };
                 self.set_audition_mode(next, cx);
             }
-            ShortcutAction::Dismiss => {}
+            ShortcutAction::Dismiss | ShortcutAction::ToggleHelp => {}
             ShortcutAction::SelectAdjacentChannel(step) => {
                 let visible: Vec<ChannelId> = self
                     .state
@@ -2322,19 +2360,19 @@ impl MixerView {
         let brand = div()
             .flex()
             .items_center()
-            .gap(px(8.0))
-            .pl(px(14.0))
+            .gap(px(10.0))
+            .pl(px(16.0))
             .pr(px(8.0))
             .h_full()
             .window_control_area(WindowControlArea::Drag)
-            .child(brand_mark(24.0, &p))
+            .child(brand_mark(30.0, &p))
             .child(
                 div()
-                    .text_size(px(14.0))
+                    .text_size(px(15.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child("AudLink"),
             )
-            .child(div().size(px(7.0)).rounded(px(RADIUS_PILL)).bg(if running {
+            .child(div().size(px(8.0)).rounded(px(RADIUS_PILL)).bg(if running {
                 p.mint
             } else {
                 p.ink3
@@ -2359,15 +2397,21 @@ impl MixerView {
             .items_center()
             .gap(px(6.0))
             .pr(px(8.0))
+            .child(
+                icon_button("tb-help", HELP_CIRCLE, p.ink2, &p)
+                    .size(px(32.0))
+                    .on_click(cx.listener(|view, _, _, cx| view.toggle_help(cx))),
+            )
             .when(self.active_page == NavPage::Mixer, |d| {
                 d.child(Self::popover_opener(
-                    button("tb-add", Some(PLUS), "Add Channel", &p),
+                    button("tb-add", Some(PLUS), "Add Channel", &p).h(px(32.0)),
                     PopoverKind::Add,
                     cx,
                 ))
                 .when(hidden > 0, |d| {
                     d.child(Self::popover_opener(
-                        button("tb-hidden", Some(EYE), format!("Hidden ({hidden})"), &p),
+                        button("tb-hidden", Some(EYE), format!("Hidden ({hidden})"), &p)
+                            .h(px(32.0)),
                         PopoverKind::Hidden,
                         cx,
                     ))
@@ -2382,7 +2426,7 @@ impl MixerView {
                     d.child(
                         div()
                             .id("tb-update")
-                            .h(px(24.0))
+                            .h(px(28.0))
                             .px(px(10.0))
                             .flex()
                             .items_center()
@@ -2398,18 +2442,20 @@ impl MixerView {
                             .on_click(
                                 cx.listener(|view, _, _, cx| view.navigate(NavPage::Settings, cx)),
                             )
-                            .child(icon(ARROW_DOWN, 12.0, p.blue))
+                            .child(icon(ARROW_DOWN, 14.0, p.blue))
                             .child(format!("Update v{version}")),
                     )
                 },
             )
             .child(
                 icon_button("tb-mini", MINI_WINDOW, p.ink2, &p)
+                    .size(px(32.0))
                     .on_click(cx.listener(|view, _, window, cx| view.toggle_mini_mode(window, cx))),
             )
             .child(
                 icon_button("tb-theme", theme_icon, p.ink2, &p)
-                    .on_click(cx.listener(|view, _, _, cx| view.cycle_theme(cx))),
+                    .size(px(32.0))
+                    .on_click(cx.listener(|view, _, _, cx| view.toggle_appearance(cx))),
             );
 
         let win_btn = |id: &'static str, data: &'static [u8], hover: Hsla| {
@@ -2423,7 +2469,7 @@ impl MixerView {
                 .cursor_pointer()
                 .hover(move |s| s.bg(hover))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(icon(data, 14.0, p.ink2))
+                .child(icon(data, 16.0, p.ink2))
         };
         let max_icon = if crate::ui::is_window_maximized(window) {
             WIN_RESTORE
@@ -2824,6 +2870,7 @@ impl Render for MixerView {
         let popover = self.render_popover_layer(window, cx);
         let fx_sheet = self.render_fx_sheet(cx);
         let onboarding = self.render_onboarding(cx);
+        let help = self.render_help_overlay(cx);
 
         div()
             .id("audlink-root")
@@ -2870,6 +2917,7 @@ impl Render for MixerView {
             .when_some(onboarding, |d, el| {
                 d.child(gpui::deferred(el).with_priority(3))
             })
+            .when_some(help, |d, el| d.child(gpui::deferred(el).with_priority(3)))
             .when_some(toasts, |d, el| d.child(gpui::deferred(el).with_priority(4)))
     }
 }

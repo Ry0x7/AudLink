@@ -10,7 +10,7 @@ use gpui::{
 use crate::domain::models::AudioDirection;
 use crate::plugins::default_scan_dirs;
 use crate::system::hotkeys::format_hotkey_label;
-use crate::system::settings::{HotkeyAction, ThemeId};
+use crate::system::settings::{AccentColor, HotkeyAction, ThemeId, THEME_GROUPS};
 use crate::system::state_store::{default_state_path, flush_mixer_state};
 use crate::system::updater::{
     check_for_update, current_install_mode, download_and_apply_update, UpdateCheckOutcome,
@@ -25,7 +25,7 @@ use crate::ui::icons::{
 use crate::ui::mixer_view::{MixerView, UpdateStatus};
 use crate::ui::overlays::{PopoverKind, ToastKind};
 use crate::ui::theme::{
-    alpha, device_display_name, tabular_nums, Palette, UiMode, RADIUS_CARD, RADIUS_CONTROL,
+    alpha, device_display_name, ink_on, tabular_nums, Palette, UiMode, RADIUS_CARD, RADIUS_CONTROL,
     RADIUS_PILL,
 };
 
@@ -100,7 +100,7 @@ impl MixerView {
             .gap(px(10.0))
             .child(
                 div()
-                    .size(px(34.0))
+                    .size(px(36.0))
                     .flex_none()
                     .flex()
                     .items_center()
@@ -739,15 +739,15 @@ impl MixerView {
             )
             .child(keybinds_list);
 
-        // 6. Appearance (6-Theme Swatch Gallery) & Workspace
+        // 6. Appearance (16-theme grouped swatch gallery + accent pills) & Workspace
         let active_theme = s.effective_theme();
+        let accent = s.accent_color;
         let make_theme_card = |theme: ThemeId, cx: &mut Context<Self>| {
             let selected = active_theme == theme;
-            let preview = Palette::for_theme(theme);
+            let preview = Palette::for_theme_and_accent(theme, accent);
             div()
                 .id(ElementId::Name(format!("set-theme-{theme:?}").into()))
-                .flex_1()
-                .min_w(px(155.0))
+                .w(px(150.0))
                 .p(px(10.0))
                 .rounded(px(RADIUS_CONTROL + 2.0))
                 .bg(if selected {
@@ -771,7 +771,7 @@ impl MixerView {
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(move |view, _, _, cx| view.set_theme(theme, cx)))
                 .child(
-                    // Miniature live palette preview bar with 3 accent dots
+                    // 4-color live preview: canvas, card, accent, mint
                     div()
                         .w_full()
                         .h(px(30.0))
@@ -808,12 +808,6 @@ impl MixerView {
                                         .size(px(9.0))
                                         .rounded(px(RADIUS_PILL))
                                         .bg(preview.mint),
-                                )
-                                .child(
-                                    div()
-                                        .size(px(9.0))
-                                        .rounded(px(RADIUS_PILL))
-                                        .bg(preview.amber),
                                 ),
                         ),
                 )
@@ -825,8 +819,11 @@ impl MixerView {
                         .gap(px(6.0))
                         .child(
                             div()
+                                .min_w(px(0.0))
                                 .flex()
                                 .flex_col()
+                                .items_start()
+                                .gap(px(3.0))
                                 .child(
                                     div()
                                         .truncate()
@@ -837,8 +834,14 @@ impl MixerView {
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(10.0))
-                                        .text_color(p.ink3)
+                                        .px(px(6.0))
+                                        .rounded(px(RADIUS_PILL))
+                                        .bg(preview.canvas)
+                                        .border_1()
+                                        .border_color(preview.hairline)
+                                        .text_size(px(9.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(preview.ink2)
                                         .child(if theme.is_dark() { "Dark" } else { "Light" }),
                                 ),
                         )
@@ -852,17 +855,14 @@ impl MixerView {
                                     .justify_center()
                                     .rounded(px(RADIUS_PILL))
                                     .bg(p.blue)
-                                    .child(icon(CHECK, 11.0, p.white)),
+                                    .child(icon(CHECK, 11.0, ink_on(p.blue))),
                             )
                         }),
                 )
         };
 
-        let theme_gallery = div()
-            .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .child(
+        let theme_gallery = THEME_GROUPS.into_iter().fold(
+            div().flex().flex_col().gap(px(10.0)).child(
                 div()
                     .flex()
                     .flex_col()
@@ -872,30 +872,72 @@ impl MixerView {
                             .text_size(px(12.5))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(p.ink)
-                            .child("Studio Theme"),
+                            .child("Theme"),
                     )
                     .child(div().text_size(px(11.5)).text_color(p.ink3).child(
-                        "6 curated high-contrast studio surfaces — live preview and instant switch",
+                        "16 curated themes, including Catppuccin and soft, glare-free light modes",
                     )),
-            )
-            .child(
-                div()
+            ),
+            |col, (group, themes)| {
+                col.child(
+                    div()
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.ink3)
+                        .child(group.to_uppercase()),
+                )
+                .child(
+                    themes
+                        .iter()
+                        .fold(div().flex().flex_wrap().gap(px(8.0)), |row, &theme| {
+                            row.child(make_theme_card(theme, cx))
+                        }),
+                )
+            },
+        );
+
+        let accent_pills = AccentColor::ALL.into_iter().fold(
+            div().flex().flex_wrap().items_center().gap(px(8.0)),
+            |row, choice| {
+                let selected = accent == choice;
+                let base = div()
+                    .id(ElementId::Name(format!("set-accent-{choice:?}").into()))
+                    .flex_none()
+                    .h(px(26.0))
                     .flex()
-                    .flex_row()
-                    .gap(px(8.0))
-                    .child(make_theme_card(ThemeId::ObsidianPro, cx))
-                    .child(make_theme_card(ThemeId::StudioLight, cx))
-                    .child(make_theme_card(ThemeId::MidnightSlate, cx)),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .gap(px(8.0))
-                    .child(make_theme_card(ThemeId::WarmCarbon, cx))
-                    .child(make_theme_card(ThemeId::EmeraldConsole, cx))
-                    .child(make_theme_card(ThemeId::RosewoodStudio, cx)),
-            );
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(RADIUS_PILL))
+                    .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |view, _, _, cx| view.set_accent_color(choice, cx)));
+                row.child(match choice.resolve_hex(active_theme.is_dark()) {
+                    None => base
+                        .px(px(10.0))
+                        .bg(if selected {
+                            alpha(p.blue, 0.14)
+                        } else {
+                            p.inset
+                        })
+                        .border_1()
+                        .border_color(if selected { p.blue } else { p.hairline })
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(if selected { p.blue } else { p.ink2 })
+                        .hover(|st| st.bg(p.hover))
+                        .child(choice.display_name()),
+                    Some(hex) => {
+                        let swatch: gpui::Hsla = gpui::rgb(hex).into();
+                        base.w(px(26.0))
+                            .bg(swatch)
+                            .border_2()
+                            .border_color(if selected { p.ink } else { p.hairline })
+                            .hover(|st| st.opacity(0.85))
+                            .when(selected, |d| d.child(icon(CHECK, 12.0, ink_on(swatch))))
+                    }
+                })
+            },
+        );
 
         let simple_act: ViewAction = Rc::new(|v, cx| v.set_ui_mode(UiMode::Simple, cx));
         let pro_act: ViewAction = Rc::new(|v, cx| v.set_ui_mode(UiMode::Pro, cx));
@@ -904,6 +946,13 @@ impl MixerView {
 
         let appearance_card = settings_group("Appearance & Workspace", &p)
             .child(theme_gallery)
+            .child(div().h(px(1.0)).w_full().bg(p.subtle))
+            .child(setting_row(
+                "Accent Color",
+                "Recolors buttons, sliders and highlights; Theme Default keeps each theme's own accent",
+                accent_pills,
+                &p,
+            ))
             .child(div().h(px(1.0)).w_full().bg(p.subtle))
             .child(setting_row(
                 "Workspace Mode",

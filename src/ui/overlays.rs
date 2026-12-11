@@ -1299,7 +1299,7 @@ fn app_picker_row(
         .cursor_pointer()
         .hover(|s| s.bg(p.hover))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .child(app_icon_badge(&app.process_name, Some(app.pid), 30.0, p))
+        .child(app_icon_badge(&app.process_name, Some(app.pid), 38.0, p))
         .child(
             div()
                 .flex_1()

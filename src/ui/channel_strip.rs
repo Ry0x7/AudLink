@@ -43,7 +43,7 @@ pub(crate) fn kind_visual(kind: ChannelKind, p: &Palette) -> (&'static [u8], Hsl
 pub(crate) fn kind_badge(kind: ChannelKind, size: f32, p: &Palette) -> Div {
     let (data, tint) = kind_visual(kind, p);
     let radius = (size * 0.28).clamp(6.0, 10.0);
-    let icon_size = (size * 0.56).round().max(12.0);
+    let icon_size = (size * 0.62).round().max(12.0);
     div()
         .flex_none()
         .size(px(size))
@@ -214,7 +214,7 @@ impl MixerView {
             .flex()
             .items_center()
             .gap(px(9.0))
-            .child(channel_avatar(ch, 36.0, &p))
+            .child(channel_avatar(ch, 44.0, &p))
             .child(name_slot)
             .child(Self::popover_opener(
                 icon_button(eid("ch-more", ch), MORE, p.ink2, &p),
@@ -438,7 +438,7 @@ impl MixerView {
             .flex()
             .items_center()
             .gap(px(10.0))
-            .child(channel_avatar(ch, 36.0, &p))
+            .child(channel_avatar(ch, 46.0, &p))
             .child(
                 div()
                     .flex_1()
@@ -537,7 +537,7 @@ impl MixerView {
                         .on_click(cx.listener(move |view, _, _, cx| {
                             view.toggle_channel_bus(id, banana, cx);
                         }))
-                        .child(icon(icon_data, 11.0, if routed { accent } else { p.ink3 }))
+                        .child(icon(icon_data, 14.0, if routed { accent } else { p.ink3 }))
                         .child(
                             div()
                                 .text_size(px(10.5))
@@ -697,7 +697,7 @@ impl MixerView {
                     .on_click(cx.listener(move |view, _, _, cx| {
                         view.open_effects_for_channel(id, cx);
                     }))
-                    .child(icon(SPARKLES, 12.5, if fx_on { p.blue } else { p.ink2 }))
+                    .child(icon(SPARKLES, 16.0, if fx_on { p.blue } else { p.ink2 }))
                     .child(fx_label)
                     .when(fx_on, |d| {
                         d.child(div().size(px(5.5)).rounded(px(RADIUS_PILL)).bg(p.blue))
@@ -713,8 +713,8 @@ impl MixerView {
             .id(eid("hch-card", ch))
             .flex_none()
             .w_full()
-            .px(px(14.0))
-            .py(px(10.0))
+            .px(px(16.0))
+            .py(px(14.0))
             .rounded(px(RADIUS_CARD))
             .bg(p.card)
             .border_1()
@@ -797,7 +797,7 @@ impl MixerView {
                     .on_click(cx.listener(move |view, _, _, cx| {
                         view.open_effects_for_channel(id, cx);
                     }))
-                    .child(icon(SPARKLES, 13.0, if fx_on { p.blue } else { p.ink2 }))
+                    .child(icon(SPARKLES, 16.0, if fx_on { p.blue } else { p.ink2 }))
                     .child(fx_label)
                     .when(fx_on, |d| {
                         d.child(div().size(px(6.0)).rounded(px(RADIUS_PILL)).bg(p.blue))
@@ -846,7 +846,7 @@ impl MixerView {
             .flex_col()
             .items_center()
             .gap(px(6.0))
-            .child(icon(bus_icon, 16.0, if muted { p.ink3 } else { accent }))
+            .child(icon(bus_icon, 18.0, if muted { p.ink3 } else { accent }))
             .child(
                 div()
                     .h(px(14.0))
