@@ -1,11 +1,11 @@
 ; AudLinkSetup.iss -- Inno Setup 6 script for AudLink
 ; Produces dist\AudLink-Setup-<ver>-x64.exe (build via build-installer.ps1, or
-; ISCC "/DMyAppVersion=0.1.4" installer\AudLinkSetup.iss).
+; ISCC "/DMyAppVersion=0.2.0" installer\AudLinkSetup.iss).
 ; Installs per-user (%LOCALAPPDATA%\Programs\AudLink, no UAC) by default; the dialog
 ; lets the user choose an all-users install instead.
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.1.4"
+  #define MyAppVersion "0.2.0"
 #endif
 #define MyAppName "AudLink"
 #define MyAppExeName "audlink.exe"
@@ -75,6 +75,10 @@ Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,AudLink}"; \
   Flags: nowait postinstall skipifsilent
 ; In-app updates run Setup with /SILENT: relaunch AudLink once files are replaced.
 Filename: "{app}\{#MyAppExeName}"; Flags: nowait runasoriginaluser; Check: WizardSilent
+; Optional: link only (VB-Cable is third-party and never bundled).
+Filename: "https://vb-audio.com/Cable/"; \
+  Description: "Download free VB-Cable (optional virtual mic for Discord/OBS)"; \
+  Flags: postinstall nowait shellexec unchecked skipifsilent; Check: not IsVbCableInstalled
 #if HasDriver
 Filename: "{sys}\pnputil.exe"; \
   Parameters: "/add-driver ""{app}\driver\AudLinkVAD.inf"" /install"; \
@@ -88,14 +92,23 @@ Filename: "{sys}\pnputil.exe"; \
 Filename: "{sys}\pnputil.exe"; \
   Parameters: "/delete-driver AudLinkVAD.inf /uninstall /force"; \
   Flags: runhidden waituntilterminated; RunOnceId: "RemoveAudLinkDriver"
+#endif
+
+; User recordings/profiles under %LOCALAPPDATA%\AudLink and %APPDATA%\AudLink are
+; intentionally kept on uninstall; shortcuts/startup/app files are removed by Inno.
 
 [Code]
+function IsVbCableInstalled: Boolean;
+begin
+  Result := RegKeyExists(HKLM, 'SYSTEM\CurrentControlSet\Services\VBAudioVACWDM')
+            or (IsWin64 and RegKeyExists(HKLM64,
+              'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\VB:VBCABLE {87459874-1236-4469-8854-789654123654}'));
+end;
+
+#if HasDriver
 function DriverPackagePresent: Boolean;
 begin
   Result := FileExists(ExpandConstant('{app}\driver\AudLinkVAD.inf'))
             and FileExists(ExpandConstant('{app}\driver\AudLinkVAD.sys'));
 end;
 #endif
-
-; User recordings/profiles under %LOCALAPPDATA%\AudLink and %APPDATA%\AudLink are
-; intentionally kept on uninstall; shortcuts/startup/app files are removed by Inno.

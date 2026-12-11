@@ -8,18 +8,21 @@ use gpui::{
     Stateful,
 };
 
-use crate::audio::app_routing::{detect_virtual_sink_summary, VirtualSinkProvider};
+use crate::audio::app_routing::{
+    detect_virtual_sink_summary, is_virtual_endpoint, VirtualSinkProvider,
+};
 use crate::domain::models::{
-    AudioDeviceInfo, AudioDirection, BananaBus, CustomMixState, MixKind, MAX_CUSTOM_MIXES,
+    AudioDeviceInfo, AudioDirection, BananaBus, CustomMixState, MixColumnId, MixKind,
+    MAX_CUSTOM_MIXES,
 };
 use crate::ui::components::app_avatar::channel_avatar;
 use crate::ui::components::controls::{
-    button, icon_button, primary_button, segmented, slider, switch, text_input, SliderInput,
-    TextFieldId, ViewAction,
+    button, drag_badge_view, icon_button, primary_button, segmented, slider, switch, text_input,
+    DragMixColumn, SliderInput, TextFieldId, ViewAction,
 };
 use crate::ui::design::icons::{
-    icon, CHECK, CHEVRON_DOWN, FOLDER, PENCIL, PLUS, REFRESH, ROUTING, SPEAKER, TRASH, VOLUME,
-    VOLUME_MUTED,
+    icon, CHECK, CHEVRON_DOWN, FOLDER, GRIP_VERTICAL, PENCIL, PLUS, REFRESH, ROUTING, SHIELD_CHECK,
+    SPARKLES, SPEAKER, TRASH, VOLUME, VOLUME_MUTED,
 };
 use crate::ui::design::theme::{alpha, parse_hex_color, Palette};
 use crate::ui::design::tokens::{RADIUS_CARD, RADIUS_CONTROL, RADIUS_PILL};
@@ -30,7 +33,8 @@ use crate::ui::model::{
     device_display_name, format_db, format_percent, gain_db_to_ratio, ratio_to_gain_db,
 };
 use crate::ui::overlays::popovers::PopoverKind;
-use crate::ui::state::MixerView;
+use crate::ui::pages::{page_column, page_scaffold};
+use crate::ui::state::{MixKindFilter, MixerView};
 
 impl MixerView {
     pub(crate) fn render_routing_page(&self, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -85,58 +89,118 @@ impl MixerView {
             );
 
         let vm = self.is_voicemeeter();
+        let top_detected_vm = self.detected_voicemeeter_xmls.first().cloned();
+        let vm_import_actions = div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .when_some(top_detected_vm, |d, path| {
+                let name = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("Voicemeeter.xml")
+                    .to_owned();
+                d.child(
+                    button(
+                        "rt-vm-import-auto",
+                        Some(SPARKLES),
+                        format!("Import {name}"),
+                        &p,
+                    )
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.import_voicemeeter_file(path.clone(), cx);
+                    })),
+                )
+            })
+            .child(
+                button(
+                    "rt-vm-import-browse",
+                    Some(FOLDER),
+                    "Import Voicemeeter (.xml)…",
+                    &p,
+                )
+                .on_click(cx.listener(|view, _, _, cx| view.pick_and_import_voicemeeter_xml(cx))),
+            )
+            .child(
+                button("rt-vst-chain-import", Some(FOLDER), "Import VST Chain…", &p).on_click(
+                    cx.listener(|view, _, _, cx| {
+                        if let Some(id) = view.mic_or_first_channel_id() {
+                            view.pick_and_import_vst_chain(id, cx);
+                        }
+                    }),
+                ),
+            );
+
         let vm_toggle_card = div()
-            .p(px(14.0))
+            .p(px(18.0))
             .rounded(px(RADIUS_CARD))
             .bg(p.bg_surface)
             .border_1()
             .border_color(if vm { alpha(p.warn, 0.45) } else { p.border_subtle })
             .flex()
-            .items_center()
-            .justify_between()
+            .flex_col()
             .gap(px(12.0))
             .child(
                 div()
                     .flex()
-                    .flex_col()
-                    .gap(px(2.0))
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
                     .child(
                         div()
-                            .text_size(px(TEXT_CONTROL))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("Voicemeeter Bus Matrix (A1–A3 / B1–B2)"),
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_size(px(TEXT_CONTROL))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("Voicemeeter Bus Matrix (A1–A3 / B1–B2)"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(TEXT_CAPTION))
+                                    .text_color(p.text_secondary)
+                                    .child("Opt-in: enables A1–A3 / B1–B2 bus switches on channel strips, independent A2/A3/B2 outputs in the Master Dock, and full 5-bus matrix columns."),
+                            ),
                     )
+                    .child(switch(
+                        "rt-vm-mode-sw",
+                        vm,
+                        p.warn,
+                        &p,
+                        cx,
+                        |view, cx| view.set_voicemeeter_mode(!view.settings.voicemeeter_mode, cx),
+                    )),
+            )
+            .child(div().h(px(1.0)).w_full().bg(p.bg_subtle))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w(px(0.0))
                             .text_size(px(TEXT_CAPTION))
-                            .text_color(p.text_secondary)
-                            .child("Opt-in: enables A1–A3 / B1–B2 bus switches on channel strips, independent A2/A3/B2 outputs in the Master Dock, and full 5-bus matrix columns."),
-                    ),
-            )
-            .child(switch(
-                "rt-vm-mode-sw",
-                vm,
-                p.warn,
-                &p,
-                cx,
-                |view, cx| view.set_voicemeeter_mode(!view.settings.voicemeeter_mode, cx),
-            ));
+                            .text_color(p.text_muted)
+                            .child("Migrating from Voicemeeter Banana / Potato? Saves as a new profile & backs up your current mix first."),
+                    )
+                    .child(vm_import_actions),
+            );
 
-        div()
-            .id("routing-page")
-            .flex_1()
-            .min_h(px(0.0))
-            .w_full()
-            .overflow_y_scroll()
-            .p(px(20.0))
-            .flex()
-            .flex_col()
-            .gap(px(16.0))
-            .child(header)
-            .child(vm_toggle_card)
-            .child(self.render_mixes_section(&outputs, pro, &p, cx))
-            .child(self.render_routing_matrix(&p, cx))
-            .child(self.render_vad_status_card(&p, cx))
+        page_scaffold(
+            "routing-page",
+            page_column()
+                .child(header)
+                .child(vm_toggle_card)
+                .child(self.render_mixes_section(&outputs, pro, &p, cx))
+                .child(self.render_routing_matrix(&p, cx))
+                .child(self.render_vad_status_card(&p, cx)),
+        )
     }
 
     fn render_mixes_section(
@@ -195,30 +259,55 @@ impl MixerView {
                     .on_click(cx.listener(|view, _, _, cx| view.create_mix_from_draft(cx))),
             );
 
-        // Built-in mixes: plain English by default; 5 Voicemeeter buses ONLY when opted in
-        let vm = self.is_voicemeeter();
-        let builtin_list: Vec<(BananaBus, &str, &str)> = if vm {
-            vec![
-                (BananaBus::A1, "My Mix (A1)", "Hardware"),
-                (BananaBus::B1, "Stream Mix (B1)", "Virtual"),
-                (BananaBus::A2, "Speakers (A2)", "Hardware"),
-                (BananaBus::A3, "Aux Out (A3)", "Hardware"),
-                (BananaBus::B2, "Voice / Rec (B2)", "Virtual"),
-            ]
-        } else {
-            vec![
-                (BananaBus::A1, "My Mix", "Headset / IEM"),
-                (BananaBus::B1, "Stream Mix", "Broadcast"),
-            ]
+        let filter = self.mix_list_filter;
+        let filter_all: ViewAction = Rc::new(|v, cx| {
+            v.mix_list_filter = MixKindFilter::All;
+            cx.notify();
+        });
+        let filter_hw: ViewAction = Rc::new(|v, cx| {
+            v.mix_list_filter = MixKindFilter::Hardware;
+            cx.notify();
+        });
+        let filter_virt: ViewAction = Rc::new(|v, cx| {
+            v.mix_list_filter = MixKindFilter::Virtual;
+            cx.notify();
+        });
+        let device_is_virtual = |dev_id: Option<&str>| -> bool {
+            let resolved = dev_id
+                .filter(|s| !s.is_empty())
+                .or_else(|| outputs.iter().find(|d| d.is_default).map(|d| d.id.as_str()));
+            resolved.is_some_and(|id| {
+                outputs
+                    .iter()
+                    .find(|d| d.id == id)
+                    .is_some_and(is_virtual_endpoint)
+            })
         };
-        let mut builtin_rows = div().flex().flex_col().gap(px(6.0));
-        for (bus, title, kind_lbl) in builtin_list {
+        let matches_filter = |is_virt: bool| -> bool {
+            match filter {
+                MixKindFilter::All => true,
+                MixKindFilter::Hardware => !is_virt,
+                MixKindFilter::Virtual => is_virt,
+            }
+        };
+
+        let vm = self.is_voicemeeter();
+        let ordered_cols = self.state.ordered_visible_mix_columns();
+        let show_reorder = filter == MixKindFilter::All;
+
+        let render_builtin_row = |bus: BananaBus,
+                                  title: String,
+                                  is_virt: bool,
+                                  drag_col: Option<MixColumnId>,
+                                  cx: &mut Context<Self>| {
             let st = self.state.master.bus(bus);
             let accent = if bus.is_hardware() {
                 p.accent
             } else {
                 p.success
             };
+            let kind_lbl = if is_virt { "Virtual" } else { "Hardware" };
+            let badge_tint = if is_virt { p.warn } else { accent };
             let dev_name =
                 device_display_name(st.output_device_id.as_deref(), outputs, "System default");
             let readout = if pro {
@@ -226,133 +315,305 @@ impl MixerView {
             } else {
                 format_percent(st.gain_db)
             };
-            builtin_rows = builtin_rows.child(
+            let drag_name = title.clone();
+            let drag_palette = *p;
+            let drop_accent = p.accent;
+            let hover_bg = p.bg_hover;
+            div()
+                .id(ElementId::Name(format!("rt-bus-row-{bus:?}").into()))
+                .px(px(12.0))
+                .py(px(8.0))
+                .rounded(px(RADIUS_CONTROL))
+                .bg(p.bg_inset)
+                .flex()
+                .items_center()
+                .gap(px(10.0))
+                .when_some(drag_col, |d, col| {
+                    d.cursor_grab()
+                        .on_drag(
+                            DragMixColumn {
+                                col,
+                                name: drag_name,
+                            },
+                            move |drag, _, _, cx| {
+                                drag_badge_view(drag.name.clone(), &drag_palette, cx)
+                            },
+                        )
+                        .drag_over::<DragMixColumn>(move |style, dragged, _, _| {
+                            if dragged.col != col {
+                                style.border_2().border_color(drop_accent).bg(hover_bg)
+                            } else {
+                                style
+                            }
+                        })
+                        .on_drop(cx.listener(move |view, dragged: &DragMixColumn, _, cx| {
+                            view.reorder_mix_column_to(dragged.col, col, cx);
+                        }))
+                        .child(div().flex_none().opacity(0.5).child(icon(
+                            GRIP_VERTICAL,
+                            13.0,
+                            p.text_muted,
+                        )))
+                })
+                .child(div().size(px(8.0)).rounded(px(RADIUS_PILL)).bg(accent))
+                .child(
+                    div()
+                        .w(px(150.0))
+                        .flex_none()
+                        .truncate()
+                        .text_size(px(TEXT_CONTROL))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .w(px(82.0))
+                        .flex_none()
+                        .h(px(18.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(RADIUS_PILL))
+                        .bg(alpha(badge_tint, 0.14))
+                        .border_1()
+                        .border_color(alpha(badge_tint, 0.30))
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(badge_tint)
+                        .child(kind_lbl),
+                )
+                .child(Self::popover_opener(
+                    div()
+                        .id(ElementId::Name(format!("rt-bus-dev-{bus:?}").into()))
+                        .w(px(210.0))
+                        .h(px(26.0))
+                        .px(px(8.0))
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .rounded(px(RADIUS_CONTROL - 1.0))
+                        .bg(p.bg_elevated)
+                        .border_1()
+                        .border_color(p.border_subtle)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(p.bg_hover).border_color(p.border_default))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .truncate()
+                                .text_size(px(TEXT_CAPTION))
+                                .text_color(p.text_primary)
+                                .child(dev_name),
+                        )
+                        .child(icon(CHEVRON_DOWN, 11.0, p.text_secondary)),
+                    PopoverKind::OutputDevice(bus),
+                    cx,
+                ))
+                .child(div().flex_1().min_w(px(80.0)).child(slider(
+                    ElementId::Name(format!("rt-bus-fdr-{bus:?}").into()),
+                    false,
+                    gain_db_to_ratio(st.gain_db),
+                    if st.muted { p.text_muted } else { accent },
+                    p,
+                    cx,
+                    move |view, input, cx| view.bus_slider_input(bus, input, cx),
+                )))
+                .child(
+                    div()
+                        .w(px(54.0))
+                        .text_right()
+                        .text_size(px(TEXT_CAPTION))
+                        .font_family(MONO_FONT_FAMILY)
+                        .font_features(tabular_nums())
+                        .text_color(if st.muted {
+                            p.text_muted
+                        } else {
+                            p.text_secondary
+                        })
+                        .child(readout),
+                )
+                .child(
+                    icon_button(
+                        ElementId::Name(format!("rt-bus-mute-{bus:?}").into()),
+                        if st.muted { VOLUME_MUTED } else { VOLUME },
+                        if st.muted { p.danger } else { p.text_secondary },
+                        p,
+                    )
+                    .size(px(26.0))
+                    .when(st.muted, |d| d.bg(alpha(p.danger, 0.14)))
+                    .on_click(cx.listener(move |view, _, _, cx| view.toggle_bus_mute(bus, cx))),
+                )
+        };
+
+        // Active output mixes in user-defined column order (shared with Matrix Mixer),
+        // dynamically classified & filtered by All | Hardware | Virtual.
+        let mut ordered_rows = div().flex().flex_col().gap(px(6.0));
+        let mut shown_count = 0usize;
+        for &col in &ordered_cols {
+            let drag_col = show_reorder.then_some(col);
+            match col {
+                MixColumnId::Monitor => {
+                    let is_virt =
+                        device_is_virtual(self.state.master.monitor.output_device_id.as_deref());
+                    if !matches_filter(is_virt) {
+                        continue;
+                    }
+                    shown_count += 1;
+                    let base = self.state.master.monitor_display_name();
+                    let title = if vm {
+                        format!("{base} (A1)")
+                    } else {
+                        base.to_owned()
+                    };
+                    ordered_rows = ordered_rows.child(render_builtin_row(
+                        BananaBus::A1,
+                        title,
+                        is_virt,
+                        drag_col,
+                        cx,
+                    ));
+                }
+                MixColumnId::Stream => {
+                    let is_virt =
+                        device_is_virtual(self.state.master.stream.output_device_id.as_deref());
+                    if !matches_filter(is_virt) {
+                        continue;
+                    }
+                    shown_count += 1;
+                    let base = self.state.master.stream_display_name();
+                    let title = if vm {
+                        format!("{base} (B1)")
+                    } else {
+                        base.to_owned()
+                    };
+                    ordered_rows = ordered_rows.child(render_builtin_row(
+                        BananaBus::B1,
+                        title,
+                        is_virt,
+                        drag_col,
+                        cx,
+                    ));
+                }
+                MixColumnId::Custom { id } => {
+                    if let Some(mix) = self.state.custom_mixes.iter().find(|m| m.id == id) {
+                        let is_virt = mix.kind == MixKind::Virtual
+                            || device_is_virtual(mix.output_device_id.as_deref());
+                        if !matches_filter(is_virt) {
+                            continue;
+                        }
+                        shown_count += 1;
+                        ordered_rows = ordered_rows.child(
+                            self.render_custom_mix_row(mix, is_virt, drag_col, outputs, pro, p, cx),
+                        );
+                    }
+                }
+            }
+        }
+        if shown_count == 0 {
+            let empty_msg = match filter {
+                MixKindFilter::Hardware => {
+                    "No hardware mixes match this filter. Switch to All or assign a physical output."
+                }
+                MixKindFilter::Virtual => {
+                    "No virtual mixes yet. Pick Virtual above and click + Add Mix (e.g. MicFX)."
+                }
+                MixKindFilter::All => "No active output mixes.",
+            };
+            ordered_rows = ordered_rows.child(
                 div()
-                    .px(px(12.0))
-                    .py(px(8.0))
+                    .px(px(14.0))
+                    .py(px(16.0))
                     .rounded(px(RADIUS_CONTROL))
                     .bg(p.bg_inset)
-                    .border_1()
-                    .border_color(p.bg_subtle)
-                    .flex()
-                    .items_center()
-                    .gap(px(10.0))
-                    .child(div().size(px(8.0)).rounded(px(RADIUS_PILL)).bg(accent))
-                    .child(
-                        div()
-                            .w(px(140.0))
-                            .flex_none()
-                            .truncate()
-                            .text_size(px(TEXT_CONTROL))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(title),
-                    )
-                    .child(
-                        div()
-                            .w(px(96.0))
-                            .flex_none()
-                            .h(px(18.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(RADIUS_PILL))
-                            .bg(p.bg_elevated)
-                            .text_size(px(10.5))
-                            .text_color(p.text_muted)
-                            .child(kind_lbl),
-                    )
-                    .child(Self::popover_opener(
-                        div()
-                            .id(ElementId::Name(format!("rt-bus-dev-{bus:?}").into()))
-                            .w(px(210.0))
-                            .h(px(26.0))
-                            .px(px(8.0))
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .rounded(px(RADIUS_CONTROL - 1.0))
-                            .bg(p.bg_elevated)
-                            .border_1()
-                            .border_color(p.border_subtle)
-                            .cursor_pointer()
-                            .hover(|s| s.bg(p.bg_hover))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(0.0))
-                                    .truncate()
-                                    .text_size(px(TEXT_CAPTION))
-                                    .text_color(p.text_secondary)
-                                    .child(dev_name),
-                            )
-                            .child(icon(CHEVRON_DOWN, 11.0, p.text_muted)),
-                        PopoverKind::OutputDevice(bus),
-                        cx,
-                    ))
-                    .child(div().flex_1().min_w(px(80.0)).child(slider(
-                        ElementId::Name(format!("rt-bus-fdr-{bus:?}").into()),
-                        false,
-                        gain_db_to_ratio(st.gain_db),
-                        if st.muted { p.text_muted } else { accent },
-                        p,
-                        cx,
-                        move |view, input, cx| view.bus_slider_input(bus, input, cx),
-                    )))
-                    .child(
-                        div()
-                            .w(px(54.0))
-                            .text_right()
-                            .text_size(px(TEXT_CAPTION))
-                            .font_family(MONO_FONT_FAMILY)
-                            .font_features(tabular_nums())
-                            .text_color(if st.muted {
-                                p.text_muted
-                            } else {
-                                p.text_secondary
-                            })
-                            .child(readout),
-                    )
-                    .child(
-                        icon_button(
-                            ElementId::Name(format!("rt-bus-mute-{bus:?}").into()),
-                            if st.muted { VOLUME_MUTED } else { VOLUME },
-                            if st.muted { p.danger } else { p.text_secondary },
-                            p,
-                        )
-                        .size(px(26.0))
-                        .when(st.muted, |d| d.bg(alpha(p.danger, 0.14)))
-                        .on_click(cx.listener(move |view, _, _, cx| view.toggle_bus_mute(bus, cx))),
-                    ),
+                    .text_size(px(TEXT_CAPTION))
+                    .text_color(p.text_muted)
+                    .child(empty_msg),
             );
         }
 
-        // Dynamic custom mixes
-        let mut custom_col = div().flex().flex_col().gap(px(6.0));
-        if self.state.custom_mixes.is_empty() {
-            custom_col = custom_col.child(
-                div()
-                    .px(px(12.0))
-                    .py(px(14.0))
-                    .rounded(px(RADIUS_CONTROL))
-                    .bg(p.bg_inset)
-                    .border_1()
-                    .border_color(p.bg_subtle)
-                    .text_size(px(TEXT_CONTROL))
-                    .text_color(p.text_muted)
-                    .child("No custom mixes yet — add one above (e.g. VOD Track, Discord Feed, Studio Monitors)."),
-            );
-        } else {
-            for mix in &self.state.custom_mixes {
-                custom_col = custom_col.child(self.render_custom_mix_row(mix, outputs, pro, p, cx));
+        // Extra Voicemeeter buses (A2/A3/B2, plus A1/B1 if hidden from Matrix) when opted in.
+        let mut vm_aux_rows = div().flex().flex_col().gap(px(6.0));
+        if vm {
+            let mut aux_buses: Vec<(BananaBus, String, bool)> = Vec::new();
+            if self.state.master.hide_monitor_mix {
+                aux_buses.push((
+                    BananaBus::A1,
+                    format!("{} (A1)", self.state.master.monitor_display_name()),
+                    device_is_virtual(self.state.master.monitor.output_device_id.as_deref()),
+                ));
+            }
+            if self.state.master.hide_stream_mix {
+                aux_buses.push((
+                    BananaBus::B1,
+                    format!("{} (B1)", self.state.master.stream_display_name()),
+                    device_is_virtual(self.state.master.stream.output_device_id.as_deref()),
+                ));
+            }
+            aux_buses.extend([
+                (
+                    BananaBus::A2,
+                    "Speakers (A2)".to_owned(),
+                    device_is_virtual(self.state.master.a2.output_device_id.as_deref()),
+                ),
+                (
+                    BananaBus::A3,
+                    "Aux Out (A3)".to_owned(),
+                    device_is_virtual(self.state.master.a3.output_device_id.as_deref()),
+                ),
+                (BananaBus::B2, "Voice / Rec (B2)".to_owned(), true),
+            ]);
+            for (bus, title, is_virt) in aux_buses {
+                if matches_filter(is_virt) {
+                    vm_aux_rows =
+                        vm_aux_rows.child(render_builtin_row(bus, title, is_virt, None, cx));
+                }
             }
         }
 
+        let filter_pills = segmented(
+            "rt-mix-filter",
+            vec![
+                ("All".into(), filter == MixKindFilter::All, filter_all),
+                (
+                    "Hardware".into(),
+                    filter == MixKindFilter::Hardware,
+                    filter_hw,
+                ),
+                (
+                    "Virtual".into(),
+                    filter == MixKindFilter::Virtual,
+                    filter_virt,
+                ),
+            ],
+            p,
+            cx,
+        );
+
+        let shield_badge = self.engine_status.virtual_mic_isolated.then(|| {
+            div()
+                .h(px(22.0))
+                .px(px(8.0))
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .rounded(px(RADIUS_PILL))
+                .bg(alpha(p.success, 0.14))
+                .border_1()
+                .border_color(alpha(p.success, 0.35))
+                .text_size(px(10.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(p.success)
+                .child(icon(SHIELD_CHECK, 12.0, p.success))
+                .child("Virtual Mic Screen-Share Shielded")
+        });
+
         div()
-            .p(px(16.0))
+            .p(px(20.0))
             .rounded(px(RADIUS_CARD))
             .bg(p.bg_surface)
             .border_1()
-            .border_color(p.border_default)
+            .border_color(p.border_subtle)
             .flex()
             .flex_col()
             .gap(px(12.0))
@@ -361,23 +622,38 @@ impl MixerView {
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap(px(12.0))
                     .child(
                         div()
-                            .text_size(px(TEXT_SECTION))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("Output Mixes"),
+                            .flex()
+                            .items_center()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .text_size(px(TEXT_SECTION))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("Output Mixes"),
+                            )
+                            .children(shield_badge),
                     )
                     .child(
                         div()
-                            .text_size(px(TEXT_CAPTION))
-                            .font_family(MONO_FONT_FAMILY)
-                            .font_features(tabular_nums())
-                            .text_color(p.text_muted)
-                            .child(format!(
-                                "{} / {} custom mixes",
-                                self.state.custom_mixes.len(),
-                                MAX_CUSTOM_MIXES
-                            )),
+                            .flex()
+                            .items_center()
+                            .gap(px(10.0))
+                            .child(filter_pills)
+                            .child(
+                                div()
+                                    .text_size(px(TEXT_CAPTION))
+                                    .font_family(MONO_FONT_FAMILY)
+                                    .font_features(tabular_nums())
+                                    .text_color(p.text_muted)
+                                    .child(format!(
+                                        "{} / {} custom",
+                                        self.state.custom_mixes.len(),
+                                        MAX_CUSTOM_MIXES
+                                    )),
+                            ),
                     ),
             )
             .child(add_bar)
@@ -386,23 +662,32 @@ impl MixerView {
                     .text_size(px(TEXT_CAPTION))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(p.text_muted)
-                    .child("Custom Mixes"),
+                    .child(if show_reorder {
+                        "Active Mix Order (drag rows to reorder across Matrix & Routing)"
+                    } else {
+                        "Filtered view (switch filter back to All to drag-reorder columns)"
+                    }),
             )
-            .child(custom_col)
-            .child(
-                div()
-                    .pt(px(4.0))
-                    .text_size(px(TEXT_CAPTION))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(p.text_muted)
-                    .child("Built-in Studio Buses"),
-            )
-            .child(builtin_rows)
+            .child(ordered_rows)
+            .when(vm, |d| {
+                d.child(
+                    div()
+                        .pt(px(4.0))
+                        .text_size(px(TEXT_CAPTION))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.text_muted)
+                        .child("Voicemeeter Aux Buses"),
+                )
+                .child(vm_aux_rows)
+            })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_custom_mix_row(
         &self,
         mix: &CustomMixState,
+        is_virt: bool,
+        drag_col: Option<MixColumnId>,
         outputs: &[AudioDeviceInfo],
         pro: bool,
         p: &Palette,
@@ -467,38 +752,68 @@ impl MixerView {
                 .into_any_element()
         };
 
+        let drag_name = mix.name.clone();
+        let drag_palette = *p;
+        let drop_accent = p.accent;
+        let hover_bg = p.bg_hover;
+
         div()
             .id(ElementId::Name(format!("rt-mix-{mix_id}").into()))
             .px(px(12.0))
             .py(px(8.0))
             .rounded(px(RADIUS_CONTROL))
             .bg(p.bg_inset)
-            .border_1()
-            .border_color(alpha(accent, 0.35))
             .flex()
             .items_center()
             .gap(px(10.0))
+            .when_some(drag_col, |d, col| {
+                d.cursor_grab()
+                    .on_drag(
+                        DragMixColumn {
+                            col,
+                            name: drag_name,
+                        },
+                        move |drag, _, _, cx| drag_badge_view(drag.name.clone(), &drag_palette, cx),
+                    )
+                    .drag_over::<DragMixColumn>(move |style, dragged, _, _| {
+                        if dragged.col != col {
+                            style.border_2().border_color(drop_accent).bg(hover_bg)
+                        } else {
+                            style
+                        }
+                    })
+                    .on_drop(cx.listener(move |view, dragged: &DragMixColumn, _, cx| {
+                        view.reorder_mix_column_to(dragged.col, col, cx);
+                    }))
+                    .child(div().flex_none().opacity(0.5).child(icon(
+                        GRIP_VERTICAL,
+                        13.0,
+                        p.text_muted,
+                    )))
+            })
             .child(div().size(px(8.0)).rounded(px(RADIUS_PILL)).bg(accent))
             .child(name_slot)
             .child(
                 div()
-                    .px(px(7.0))
+                    .w(px(82.0))
+                    .flex_none()
                     .h(px(18.0))
                     .flex()
                     .items_center()
+                    .justify_center()
                     .rounded(px(RADIUS_PILL))
                     .bg(alpha(accent, 0.14))
+                    .border_1()
+                    .border_color(alpha(accent, 0.30))
                     .text_size(px(10.5))
+                    .font_weight(FontWeight::MEDIUM)
                     .text_color(accent)
-                    .child(match mix.kind {
-                        MixKind::Hardware => "Hardware",
-                        MixKind::Virtual => "Virtual",
-                    }),
+                    .child(if is_virt { "Virtual" } else { "Hardware" }),
             )
             .child(Self::popover_opener(
                 div()
                     .id(ElementId::Name(format!("rt-mix-dev-{mix_id}").into()))
-                    .w(px(200.0))
+                    .w(px(210.0))
                     .h(px(26.0))
                     .px(px(8.0))
                     .flex()
@@ -509,17 +824,17 @@ impl MixerView {
                     .border_1()
                     .border_color(p.border_subtle)
                     .cursor_pointer()
-                    .hover(|s| s.bg(p.bg_hover))
+                    .hover(|s| s.bg(p.bg_hover).border_color(p.border_default))
                     .child(
                         div()
                             .flex_1()
                             .min_w(px(0.0))
                             .truncate()
                             .text_size(px(TEXT_CAPTION))
-                            .text_color(p.text_secondary)
+                            .text_color(p.text_primary)
                             .child(dev_name),
                     )
-                    .child(icon(CHEVRON_DOWN, 11.0, p.text_muted)),
+                    .child(icon(CHEVRON_DOWN, 11.0, p.text_secondary)),
                 PopoverKind::CustomMixOutputDevice(mix_id),
                 cx,
             ))
@@ -585,20 +900,52 @@ impl MixerView {
 
     fn render_routing_matrix(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
         let vm = self.is_voicemeeter();
-        let visible_buses: Vec<(BananaBus, &'static str, f32)> = if vm {
-            vec![
-                (BananaBus::A1, "A1", 52.0),
-                (BananaBus::A2, "A2", 52.0),
-                (BananaBus::A3, "A3", 52.0),
-                (BananaBus::B1, "B1", 52.0),
-                (BananaBus::B2, "B2", 52.0),
-            ]
+        let ordered_cols = self.state.ordered_visible_mix_columns();
+
+        enum MatrixCol<'a> {
+            Bus(BananaBus, String, f32),
+            Custom(&'a CustomMixState),
+        }
+
+        let mut cols: Vec<MatrixCol<'_>> = Vec::new();
+        if vm {
+            for (bus, label) in [
+                (BananaBus::A1, "A1"),
+                (BananaBus::A2, "A2"),
+                (BananaBus::A3, "A3"),
+                (BananaBus::B1, "B1"),
+                (BananaBus::B2, "B2"),
+            ] {
+                cols.push(MatrixCol::Bus(bus, label.to_owned(), 52.0));
+            }
+            for &col in &ordered_cols {
+                if let MixColumnId::Custom { id } = col {
+                    if let Some(mix) = self.state.custom_mixes.iter().find(|m| m.id == id) {
+                        cols.push(MatrixCol::Custom(mix));
+                    }
+                }
+            }
         } else {
-            vec![
-                (BananaBus::A1, "My Mix", 72.0),
-                (BananaBus::B1, "Stream", 72.0),
-            ]
-        };
+            for &col in &ordered_cols {
+                match col {
+                    MixColumnId::Monitor => cols.push(MatrixCol::Bus(
+                        BananaBus::A1,
+                        self.state.master.monitor_display_name().to_owned(),
+                        76.0,
+                    )),
+                    MixColumnId::Stream => cols.push(MatrixCol::Bus(
+                        BananaBus::B1,
+                        self.state.master.stream_display_name().to_owned(),
+                        76.0,
+                    )),
+                    MixColumnId::Custom { id } => {
+                        if let Some(mix) = self.state.custom_mixes.iter().find(|m| m.id == id) {
+                            cols.push(MatrixCol::Custom(mix));
+                        }
+                    }
+                }
+            }
+        }
 
         let mut head = div()
             .flex()
@@ -617,41 +964,61 @@ impl MixerView {
                     .child("Channel"),
             );
 
-        for &(bus, label, col_w) in &visible_buses {
-            let accent = if bus.is_hardware() {
-                p.accent
-            } else {
-                p.success
-            };
-            head = head.child(
-                div()
-                    .w(px(col_w))
-                    .flex_none()
-                    .flex()
-                    .justify_center()
-                    .text_size(px(TEXT_CAPTION))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(accent)
-                    .child(label),
-            );
-        }
-        for mix in &self.state.custom_mixes {
-            let accent = parse_hex_color(&mix.color_accent, p.accent);
-            head = head.child(
-                div()
-                    .w(px(76.0))
-                    .flex_none()
-                    .px(px(4.0))
-                    .truncate()
-                    .text_center()
-                    .text_size(px(TEXT_CAPTION))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(accent)
-                    .child(mix.name.clone()),
-            );
+        for col in &cols {
+            match col {
+                MatrixCol::Bus(bus, label, col_w) => {
+                    let accent = if bus.is_hardware() {
+                        p.accent
+                    } else {
+                        p.success
+                    };
+                    head = head.child(
+                        div()
+                            .w(px(*col_w))
+                            .flex_none()
+                            .px(px(4.0))
+                            .truncate()
+                            .text_center()
+                            .text_size(px(TEXT_CAPTION))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(accent)
+                            .child(label.clone()),
+                    );
+                }
+                MatrixCol::Custom(mix) => {
+                    let accent = parse_hex_color(&mix.color_accent, p.accent);
+                    head = head.child(
+                        div()
+                            .w(px(76.0))
+                            .flex_none()
+                            .px(px(4.0))
+                            .truncate()
+                            .text_center()
+                            .text_size(px(TEXT_CAPTION))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(accent)
+                            .child(mix.name.clone()),
+                    );
+                }
+            }
         }
 
-        let mut rows = div().flex().flex_col().gap(px(5.0)).child(head);
+        let table_w = 172.0
+            + cols
+                .iter()
+                .map(|c| match c {
+                    MatrixCol::Bus(_, _, w) => *w + 6.0,
+                    MatrixCol::Custom(_) => 76.0 + 6.0,
+                })
+                .sum::<f32>();
+        let mut rows = div()
+            .flex_none()
+            .min_w_full()
+            .w(px(table_w))
+            .flex()
+            .flex_col()
+            .gap(px(5.0))
+            .child(head);
         for ch in &self.state.channels {
             let ch_id = ch.id;
             let mut row = div()
@@ -680,66 +1047,72 @@ impl MixerView {
                         ),
                 );
 
-            for &(bus, _, col_w) in &visible_buses {
-                let on = ch.bus_routes.get(bus);
-                let accent = if bus.is_hardware() {
-                    p.accent
-                } else {
-                    p.success
-                };
-                row = row.child(
-                    div()
-                        .w(px(col_w))
-                        .flex_none()
-                        .flex()
-                        .justify_center()
-                        .child(
-                            matrix_cell(
-                                ElementId::Name(format!("mtx-{}-{bus:?}", ch_id.0).into()),
-                                on,
-                                accent,
-                                p,
-                            )
-                            .on_click(cx.listener(
-                                move |view, _, _, cx| {
-                                    view.toggle_channel_bus(ch_id, bus, cx);
-                                },
-                            )),
-                        ),
-                );
-            }
-
-            for mix in &self.state.custom_mixes {
-                let mix_id = mix.id;
-                let routed = ch
-                    .custom_sends
-                    .iter()
-                    .find(|s| s.mix_id == mix_id)
-                    .is_some_and(|s| s.routed);
-                let accent = parse_hex_color(&mix.color_accent, p.accent);
-                row = row.child(
-                    div().w(px(76.0)).flex_none().flex().justify_center().child(
-                        matrix_cell(
-                            ElementId::Name(format!("mtx-{}-{mix_id}", ch_id.0).into()),
-                            routed,
-                            accent,
-                            p,
-                        )
-                        .on_click(cx.listener(move |view, _, _, cx| {
-                            view.toggle_channel_custom_mix(ch_id, mix_id, !routed, cx);
-                        })),
-                    ),
-                );
+            for col in &cols {
+                match col {
+                    MatrixCol::Bus(bus, _, col_w) => {
+                        let bus = *bus;
+                        let on = ch.bus_routes.get(bus);
+                        let accent = if bus.is_hardware() {
+                            p.accent
+                        } else {
+                            p.success
+                        };
+                        row = row.child(
+                            div()
+                                .w(px(*col_w))
+                                .flex_none()
+                                .flex()
+                                .justify_center()
+                                .child(
+                                    matrix_cell(
+                                        ElementId::Name(format!("mtx-{}-{bus:?}", ch_id.0).into()),
+                                        on,
+                                        accent,
+                                        p,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |view, _, _, cx| {
+                                            view.toggle_channel_bus(ch_id, bus, cx);
+                                        },
+                                    )),
+                                ),
+                        );
+                    }
+                    MatrixCol::Custom(mix) => {
+                        let mix_id = mix.id;
+                        let routed = ch
+                            .custom_sends
+                            .iter()
+                            .find(|s| s.mix_id == mix_id)
+                            .is_some_and(|s| s.routed);
+                        let accent = parse_hex_color(&mix.color_accent, p.accent);
+                        row = row.child(
+                            div().w(px(76.0)).flex_none().flex().justify_center().child(
+                                matrix_cell(
+                                    ElementId::Name(format!("mtx-{}-{mix_id}", ch_id.0).into()),
+                                    routed,
+                                    accent,
+                                    p,
+                                )
+                                .on_click(cx.listener(
+                                    move |view, _, _, cx| {
+                                        view.toggle_channel_custom_mix(ch_id, mix_id, !routed, cx);
+                                    },
+                                )),
+                            ),
+                        );
+                    }
+                }
             }
             rows = rows.child(row);
         }
 
         div()
-            .p(px(16.0))
+            .p(px(20.0))
             .rounded(px(RADIUS_CARD))
             .bg(p.bg_surface)
             .border_1()
-            .border_color(p.border_default)
+            .border_color(p.border_subtle)
             .flex()
             .flex_col()
             .gap(px(10.0))
@@ -753,6 +1126,8 @@ impl MixerView {
                 div()
                     .id("routing-matrix-scroll")
                     .w_full()
+                    .flex()
+                    .flex_row()
                     .overflow_x_scroll()
                     .child(rows),
             )
@@ -803,8 +1178,6 @@ impl MixerView {
                     .gap(px(6.0))
                     .rounded(px(RADIUS_CONTROL))
                     .bg(alpha(p.success, 0.14))
-                    .border_1()
-                    .border_color(alpha(p.success, 0.45))
                     .text_size(px(TEXT_CAPTION))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(p.success)
@@ -867,12 +1240,21 @@ impl MixerView {
                         )),
                 )
         } else {
+            let has_elgato = summary
+                .available_sinks
+                .iter()
+                .any(|(_, prov)| *prov == VirtualSinkProvider::ElgatoWaveLink);
+            let msg = if has_elgato {
+                "Elgato Virtual Audio supports per-app isolation, but requires a bidirectional virtual cable like free VB-Cable (CABLE Input -> CABLE Output) to feed processed MicFX into Discord/OBS without Wave Link running."
+            } else if has_sinks {
+                "Detected virtual sinks support per-app isolation, but require a bidirectional virtual cable like free VB-Cable (CABLE Input -> CABLE Output) to feed processed MicFX into Discord/OBS."
+            } else {
+                "AudLink works right now in Zero-Driver mode (100% anti-cheat safe via Windows Process Loopback). Install free WHQL-signed VB-Cable to unlock full per-app isolation and 1-click Discord/OBS MicFX in 30 seconds for $0."
+            };
             div()
                 .p(px(12.0))
                 .rounded(px(RADIUS_CONTROL))
-                .bg(p.bg_inset)
-                .border_1()
-                .border_color(alpha(p.warn, 0.35))
+                .bg(alpha(p.warn, 0.08))
                 .flex()
                 .flex_col()
                 .gap(px(8.0))
@@ -880,7 +1262,7 @@ impl MixerView {
                     div()
                         .text_size(px(TEXT_CAPTION))
                         .text_color(p.text_secondary)
-                        .child("AudLink works right now in Zero-Driver mode (100% anti-cheat safe via Windows Process Loopback). Install free WHQL-signed VB-Cable to unlock full per-app isolation and 1-click Discord/OBS MicFX in 30 seconds for $0."),
+                        .child(msg),
                 )
                 .child(
                     div()
@@ -889,9 +1271,11 @@ impl MixerView {
                         .items_center()
                         .gap(px(8.0))
                         .child(
-                            primary_button("rt-get-vbcable", "Get Free VB-Cable (WHQL)", p)
+                            primary_button("rt-get-vbcable", "Get VB-Cable (Free)", p)
                                 .h(px(28.0))
-                                .on_click(cx.listener(|view, _, _, cx| view.open_vb_cable_page(cx))),
+                                .on_click(
+                                    cx.listener(|view, _, _, cx| view.open_vb_cable_page(cx)),
+                                ),
                         )
                         .child(
                             button("rt-vad-refresh", Some(REFRESH), "Refresh Devices", p)
@@ -901,11 +1285,11 @@ impl MixerView {
         };
 
         div()
-            .p(px(16.0))
+            .p(px(20.0))
             .rounded(px(RADIUS_CARD))
             .bg(p.bg_surface)
             .border_1()
-            .border_color(p.border_default)
+            .border_color(p.border_subtle)
             .flex()
             .flex_col()
             .gap(px(12.0))
@@ -962,7 +1346,115 @@ impl MixerView {
                     ),
             )
             .child(provider_pills)
+            .child(self.render_system_isolation_box(
+                summary.recommended_system_output.as_ref().map(|(d, _)| d),
+                p,
+                cx,
+            ))
             .child(companion)
+    }
+
+    /// Endpoint loopback of a dedicated default sink (isolated) vs process loopback of every
+    /// app (unisolated, echoes apps already isolated to their own channels).
+    fn render_system_isolation_box(
+        &self,
+        recommended: Option<&AudioDeviceInfo>,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let isolated = self.system_loopback_is_isolated();
+        let echo_risk = self.system_loopback_echo_risk();
+        let tone = if isolated {
+            p.success
+        } else if echo_risk {
+            p.warn
+        } else {
+            p.text_secondary
+        };
+        let (msg, action): (String, Option<gpui::AnyElement>) = if isolated {
+            let default = self
+                .devices
+                .iter()
+                .find(|d| d.direction == AudioDirection::Output && d.is_default)
+                .map_or("a virtual sink", |d| d.name.as_str());
+            (
+                format!("Windows default output is {default}, so System Audio captures only apps playing there. Isolated apps like Discord never echo."),
+                Some(
+                    button("rt-sys-restore", Some(SPEAKER), "Restore Physical Default", p)
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            view.restore_physical_windows_default(cx);
+                        }))
+                        .into_any_element(),
+                ),
+            )
+        } else if let Some(sink) = recommended {
+            let (id, name) = (sink.id.clone(), sink.name.clone());
+            let lead = if echo_risk {
+                "Echo risk: System Audio re-captures every app, including ones isolated to their own channels (Discord, games)."
+            } else {
+                "System Audio captures all apps (unisolated)."
+            };
+            (
+                format!("{lead} Isolating makes {} the Windows default; My Mix stays on your headphones.", sink.name),
+                Some(
+                    primary_button("rt-sys-isolate", format!("Isolate System → {}", sink.name), p)
+                        .h(px(28.0))
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            view.isolate_system_audio(id.clone(), name.clone(), cx);
+                        }))
+                        .into_any_element(),
+                ),
+            )
+        } else {
+            (
+                "System Audio captures all apps (unisolated). Add a virtual sink such as free VB-Cable to isolate it from per-app channels.".to_owned(),
+                None,
+            )
+        };
+
+        let mut header = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(icon(if isolated { CHECK } else { SPEAKER }, 13.0, tone))
+                    .child(
+                        div()
+                            .text_size(px(TEXT_CONTROL))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.text_primary)
+                            .child("System Audio Isolation (Zero-Echo)"),
+                    ),
+            );
+        if let Some(action) = action {
+            header = header.child(action);
+        }
+        div()
+            .p(px(12.0))
+            .rounded(px(RADIUS_CONTROL))
+            .bg(p.bg_inset)
+            .border_1()
+            .border_color(if isolated || echo_risk {
+                alpha(tone, 0.45)
+            } else {
+                p.bg_subtle
+            })
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(header)
+            .child(
+                div()
+                    .text_size(px(TEXT_CAPTION))
+                    .text_color(p.text_secondary)
+                    .child(msg),
+            )
     }
 }
 
@@ -975,8 +1467,6 @@ fn sink_provider_pill(label: String, color: Hsla) -> Div {
         .gap(px(6.0))
         .rounded(px(RADIUS_PILL))
         .bg(alpha(color, 0.14))
-        .border_1()
-        .border_color(alpha(color, 0.35))
         .text_size(px(TEXT_CAPTION))
         .font_weight(FontWeight::MEDIUM)
         .text_color(color)

@@ -13,9 +13,9 @@ use gpui::{
 
 use crate::ui::components::controls::{button, primary_button, segmented, ViewAction};
 use crate::ui::design::icons::{
-    brand_mark, icon, AUDIOPHILE_WAVE, EQ_BANDS, GEAR, GLOBE, HEADPHONES, MICROPHONE, MIXER,
-    PAD_GRID, PLUG, PLUS, ROUTING, SHIELD_CHECK, SLIDERS, SPARKLES, SPEAKERS_DUAL, SPECTRUM_BARS,
-    TAPE_REEL, WAVE, WAVEFORM,
+    brand_mark, icon, AUDIOPHILE_WAVE, EQ_BANDS, FOLDER, GEAR, GLOBE, HEADPHONES, LAYOUT_MATRIX,
+    MICROPHONE, MIXER, PAD_GRID, PLUG, PLUS, ROUTING, SHIELD_CHECK, SLIDERS, SPARKLES,
+    SPEAKERS_DUAL, SPECTRUM_BARS, SUN, TAPE_REEL, WAVE, WAVEFORM,
 };
 use crate::ui::design::theme::{modal_shadows, opaque, specular_top_rim, Palette};
 use crate::ui::design::tokens::{RADIUS_CARD, RADIUS_CONTROL};
@@ -45,19 +45,22 @@ const fn card(icon: IconName, title: &'static str, body: &'static str) -> HelpCa
     HelpCard { icon, title, body }
 }
 
-const QUICK_START: [HelpCard; 6] = [
-    card(WAVE, "Run the Setup Wizard", "Pick headphones or IEMs, optional desktop speakers and your mic in three steps. Reopen it anytime with Setup Wizard below."),
+const QUICK_START: [HelpCard; 8] = [
+    card(WAVE, "Run the Setup Wizard", "Coming from Wave Link, Voicemeeter or starting fresh? Pick your path, outputs, mic and Discord MicFX in four steps. Reopen it anytime with Setup Wizard below."),
     card(SLIDERS, "My Mix vs Stream Mix", "Every channel has two faders: My Mix is what you hear, Stream Mix is what your audience and recordings hear. Link them to move both together."),
-    card(HEADPHONES, "Hearing", "The Hearing switch in the Master Dock picks what reaches your ears: My Mix, Stream, or Both. Press Space to cycle."),
+    card(LAYOUT_MATRIX, "Matrix Mixer", "The Wave Link-style matrix shows every channel against every mix. Reorder channels and mixes with Move in their menus, or switch to Vertical strips in Settings."),
+    card(HEADPHONES, "Hearing", "The Hearing switch picks what reaches your ears: My Mix, Stream, or Both. Press Space to cycle from anywhere in the console."),
     card(PLUS, "Add a channel", "+ Add Channel captures a running app, a microphone or a device loopback. Real app logos show which program is which."),
     card(MIXER, "Simple & Pro", "Simple is a clean everyday mixer. Pro adds dB readouts, the Tone Pad and Voicemeeter-style A1–A3 / B1–B2 buses."),
+    card(SUN, "17 Themes", "From Obsidian Pro and Wave Charcoal to Catppuccin, Nord and Dracula, plus custom accent colors. Pick one under Settings."),
     card(SHIELD_CHECK, "Saved State & Updates", "Channels, routing and FX are saved atomically and restored on launch. Update checks stay off until you opt in under Settings."),
 ];
 
-const MIXER_AUDIO: [HelpCard; 5] = [
-    card(SPEAKERS_DUAL, "Dual Output", "Play My Mix on a headset or IEMs and desktop speakers at once, then choose which one you hear from the Master Dock."),
+const MIXER_AUDIO: [HelpCard; 6] = [
+    card(SPEAKERS_DUAL, "Dual Output", "Play My Mix on a headset or IEMs and desktop speakers at once. Switch between IEM, Speakers or Both with Ctrl+Shift+O or in Settings."),
     card(AUDIOPHILE_WAVE, "Audiophile Mode", "Bit-transparent 0 dB listening: skips coloration on music channels and prefers 48/96 kHz low-jitter playback with optional Exclusive WASAPI."),
     card(ROUTING, "Pro Buses A1–B2", "In Pro, route any channel to hardware outputs A1–A3 and virtual buses B1–B2, plus up to 8 Custom Mixes."),
+    card(FOLDER, "Voicemeeter Import", "Banana and Potato .xml settings import in one click from the Setup Wizard, Routing or Settings. Your current mix is backed up first."),
     card(PAD_GRID, "Soundboard", "Trigger clips from pads, send each one to My Mix, Stream or both, and fire them with global hotkeys."),
     card(TAPE_REEL, "Recorder", "Record any mix straight to WAV, then play takes back or open their folder from the Recorder page."),
 ];
@@ -69,20 +72,28 @@ const FX_SPATIAL: [HelpCard; 7] = [
     card(MICROPHONE, "De-Esser & Dynamics", "Split-band de-essing tames harsh S sounds; gate, compressor and limiter keep levels steady."),
     card(WAVEFORM, "Tone / Pan Pad", "Drag one point to warm or brighten a source and place it left or right."),
     card(GLOBE, "3D / 8D Spatial", "Intellipan places a source around your head; the 8D presets orbit it slowly or spin it club-style."),
-    card(PLUG, "VST3, VST2 & CLAP", "Scan your plugin folders, open native editors and chain plugins in any channel's FX slots."),
+    card(PLUG, "VST3, VST2 & CLAP", "Plugins scan and load in the background so the console never freezes. Safe-Boot recovers from a crashing plugin on the next launch."),
 ];
 
-const VIRTUAL_SINKS: [HelpCard; 3] = [
-    card(ROUTING, "Per-App Capture", "Windows PROCESS_LOOPBACK captures a single app's audio with no driver install, so it is anti-cheat safe."),
+const VIRTUAL_SINKS: [HelpCard; 4] = [
+    card(ROUTING, "Per-App Capture", "Windows Process Loopback captures a single app's audio with no driver install, so it is anti-cheat safe."),
     card(SHIELD_CHECK, "Existing Sinks, Auto-Detected", "Wave Link, Voicemeeter, VB-Cable and Sonar virtual devices are recognized and offered for per-app routing."),
-    card(MICROPHONE, "Discord & OBS MicFX", "Send your processed mic to a virtual cable, then pick that cable as the input in Discord or OBS. The Routing page walks you through it."),
+    card(MICROPHONE, "Discord & OBS MicFX", "The Setup Wizard builds a MicFX mix that carries only your processed mic into a virtual cable. Pick that cable as the input in Discord or OBS."),
+    card(PLUG, "One VB-Cable Is Enough", "Playback apps use Windows Process Loopback, so a single free VB-Cable covers Discord and OBS MicFX. No extra drivers needed."),
 ];
 
-const SHORTCUT_CARDS: [HelpCard; 1] = [card(
-    GEAR,
-    "Global Hotkeys",
-    "Mic mute, Hearing, Dual Output, recording, Mini Mode, show/hide and sound pads work from any app. Rebind them under Settings.",
-)];
+const SHORTCUT_CARDS: [HelpCard; 2] = [
+    card(
+        GEAR,
+        "Global Hotkeys",
+        "Mic mute, Hearing, Dual Output, recording, Mini Mode, show/hide and sound pads work from any app. Rebind them under Settings.",
+    ),
+    card(
+        SLIDERS,
+        "Shift + Scroll Fine-Adjust",
+        "Click or drag any fader or slider, double-click to reset, and hold Shift + Scroll to fine-adjust without hijacking page scroll.",
+    ),
+];
 
 /// `(key cap, gpui key name, shift, action)` rows; tests keep them in sync with the mapper.
 pub const SHORTCUTS: [(&str, &str, bool, &str); 10] = [
@@ -223,12 +234,18 @@ impl MixerView {
             cx,
         );
 
-        let grid = tab
-            .cards()
-            .iter()
-            .fold(div().flex().flex_wrap().gap(px(10.0)), |grid, c| {
-                grid.child(help_card(c, &p))
-            });
+        // Explicit 2-column rows so cards always span the full modal width; a lone last card
+        // gets an invisible flex_1 spacer to keep both columns balanced.
+        let grid = tab.cards().chunks(2).fold(
+            div().w_full().flex_none().flex().flex_col().gap(px(10.0)),
+            |grid, pair| {
+                let row = pair.iter().fold(
+                    div().w_full().flex_none().flex().flex_row().gap(px(10.0)),
+                    |row, c| row.child(help_card(c, &p)),
+                );
+                grid.child(row.when(pair.len() == 1, |r| r.child(div().flex_1())))
+            },
+        );
         let body = div()
             .id("help-scroll")
             .w_full()
@@ -337,12 +354,20 @@ impl MixerView {
                                 .child(
                                     div()
                                         .w_full()
-                                        .p(px(22.0))
+                                        .px(px(28.0))
+                                        .py(px(24.0))
                                         .flex()
                                         .flex_col()
                                         .gap(px(16.0))
                                         .child(header)
-                                        .child(tabs)
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .flex_none()
+                                                .flex()
+                                                .justify_center()
+                                                .child(tabs),
+                                        )
                                         .child(body)
                                         .child(footer),
                                 )
@@ -360,18 +385,17 @@ impl MixerView {
     }
 }
 
-/// Two-up feature card: 36px tinted icon badge, title, wrapped body.
+/// Half-row feature card: 38px tinted icon badge, title, wrapped body.
 fn help_card(c: &HelpCard, p: &Palette) -> Div {
     div()
-        .w(px(326.0))
+        .flex_1()
+        .min_w(px(0.0))
         .p(px(14.0))
         .flex()
         .items_start()
         .gap(px(12.0))
         .rounded(px(RADIUS_CARD))
         .bg(p.bg_inset)
-        .border_1()
-        .border_color(p.bg_subtle)
         .child(
             div()
                 .flex_none()
@@ -410,12 +434,12 @@ fn help_card(c: &HelpCard, p: &Palette) -> Div {
 fn shortcut_table(p: &Palette) -> Div {
     SHORTCUTS.iter().fold(
         div()
+            .w_full()
+            .flex_none()
             .flex()
             .flex_col()
             .rounded(px(RADIUS_CARD))
             .bg(p.bg_inset)
-            .border_1()
-            .border_color(p.bg_subtle)
             .px(px(14.0))
             .py(px(6.0)),
         |table, (cap, _, _, action)| {
@@ -432,8 +456,6 @@ fn shortcut_table(p: &Palette) -> Div {
                                 .py(px(3.0))
                                 .rounded(px(RADIUS_CONTROL - 2.0))
                                 .bg(p.bg_elevated)
-                                .border_1()
-                                .border_color(p.border_subtle)
                                 .text_size(px(TEXT_CAPTION))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .child(*cap),

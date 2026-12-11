@@ -17,7 +17,9 @@ use std::time::UNIX_EPOCH;
 use parking_lot::Mutex;
 use rtrb::{Consumer, Producer, RingBuffer};
 
-use crate::domain::models::{db_to_linear, RecordingFileInfo, SoundPad, DEFAULT_SAMPLE_RATE};
+use crate::domain::models::{
+    db_to_linear, MixId, RecordingFileInfo, SoundPad, DEFAULT_SAMPLE_RATE, MAX_CUSTOM_MIXES,
+};
 use crate::dsp::sanitize_sample;
 use crate::error::{AudLinkError, Result};
 
@@ -44,6 +46,8 @@ struct Voice {
     gain: f32,
     monitor: bool,
     stream: bool,
+    custom_mixes: [Option<MixId>; MAX_CUSTOM_MIXES],
+    custom_count: usize,
 }
 
 struct AudioSide {
@@ -135,13 +139,14 @@ impl SoundboardEngine {
             db_to_linear(pad.volume_db),
             pad.route_to_monitor,
             pad.route_to_stream,
+            &pad.custom_mix_ids,
         )
     }
 
     /// Recorder playback preview: plays a WAV file on the Monitor bus only (never the stream).
     pub fn play_wav_file(&self, path: &Path) -> Result<()> {
         let sound = Arc::new(load_wav(path, self.sample_rate())?);
-        self.push(sound, 1.0, true, false)
+        self.push(sound, 1.0, true, false, &[])
     }
 
     /// Silences every voice (applied at the next audio block).
@@ -149,11 +154,29 @@ impl SoundboardEngine {
         self.stop_epoch.fetch_add(1, Ordering::Release);
     }
 
-    fn push(&self, sound: Arc<Sound>, gain: f32, monitor: bool, stream: bool) -> Result<()> {
+    fn push(
+        &self,
+        sound: Arc<Sound>,
+        gain: f32,
+        monitor: bool,
+        stream: bool,
+        custom_mix_ids: &[MixId],
+    ) -> Result<()> {
         let mut keep = self.keepalive.lock();
         keep.retain(|s| Arc::strong_count(s) > 1);
         keep.push(Arc::clone(&sound));
         drop(keep);
+        let mut custom_mixes = [None; MAX_CUSTOM_MIXES];
+        let mut custom_count = 0usize;
+        for &id in custom_mix_ids {
+            if custom_count >= MAX_CUSTOM_MIXES {
+                break;
+            }
+            if !custom_mixes[..custom_count].contains(&Some(id)) {
+                custom_mixes[custom_count] = Some(id);
+                custom_count += 1;
+            }
+        }
         self.tx
             .lock()
             .push(Voice {
@@ -162,6 +185,8 @@ impl SoundboardEngine {
                 gain,
                 monitor,
                 stream,
+                custom_mixes,
+                custom_count,
             })
             .map_err(|_| AudLinkError::AudioBackend("soundboard queue is full".into()))
     }
@@ -174,7 +199,14 @@ impl SoundboardEngine {
         stream_l: &mut [f32],
         stream_r: &mut [f32],
     ) {
-        self.mix_into_inner(monitor_l, monitor_r, stream_l, stream_r, None);
+        self.mix_into_inner(
+            monitor_l,
+            monitor_r,
+            stream_l,
+            stream_r,
+            None,
+            |_, _, _, _| {},
+        );
     }
 
     /// Audio thread: adds playing voices to Monitor, Stream, and a non-doubling `Both` union buffer
@@ -197,17 +229,48 @@ impl SoundboardEngine {
             stream_l,
             stream_r,
             Some((both_l, both_r, mon_master, str_master)),
+            |_, _, _, _| {},
         );
     }
 
-    fn mix_into_inner(
+    /// Audio thread: adds playing voices into Monitor, Stream, `Both`, and any routed Custom Mixes
+    /// (such as `MicFX`) via the zero-alloc `add_custom(mix_id, frame_idx, l, r)` callback.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mix_into_all<F>(
+        &self,
+        monitor_l: &mut [f32],
+        monitor_r: &mut [f32],
+        stream_l: &mut [f32],
+        stream_r: &mut [f32],
+        both_l: &mut [f32],
+        both_r: &mut [f32],
+        mon_master: f32,
+        str_master: f32,
+        add_custom: F,
+    ) where
+        F: FnMut(MixId, usize, f32, f32),
+    {
+        self.mix_into_inner(
+            monitor_l,
+            monitor_r,
+            stream_l,
+            stream_r,
+            Some((both_l, both_r, mon_master, str_master)),
+            add_custom,
+        );
+    }
+
+    fn mix_into_inner<F>(
         &self,
         monitor_l: &mut [f32],
         monitor_r: &mut [f32],
         stream_l: &mut [f32],
         stream_r: &mut [f32],
         mut both: Option<(&mut [f32], &mut [f32], f32, f32)>,
-    ) {
+        mut add_custom: F,
+    ) where
+        F: FnMut(MixId, usize, f32, f32),
+    {
         let Some(mut audio) = self.audio.try_lock() else {
             return;
         };
@@ -255,6 +318,9 @@ impl SoundboardEngine {
                         bl[j] += l * bg;
                         br[j] += r * bg;
                     }
+                }
+                for mix_id in v.custom_mixes[..v.custom_count].iter().flatten() {
+                    add_custom(*mix_id, j, l, r);
                 }
             }
             v.pos = end;

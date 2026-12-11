@@ -7,7 +7,7 @@ use gpui::{
     div, prelude::*, px, Context, Div, ElementId, FontWeight, IntoElement, MouseButton, Stateful,
 };
 
-use crate::domain::models::{OutputBus, RecordingFileInfo};
+use crate::domain::models::{MixColumnId, RecordingFileInfo, RecordingSource, WavBitDepth};
 use crate::ui::components::controls::{button, icon_button, segmented, ViewAction};
 use crate::ui::components::meter_bar::horizontal_meter;
 use crate::ui::design::icons::{
@@ -19,21 +19,86 @@ use crate::ui::design::typography::{
     tabular_nums, MONO_FONT_FAMILY, TEXT_BODY, TEXT_CAPTION, TEXT_CONTROL, TEXT_PAGE_TITLE,
     TEXT_SECTION,
 };
-use crate::ui::model::{format_bytes, format_duration_ms};
+use crate::ui::model::{format_bytes, format_db, format_duration_ms};
+use crate::ui::pages::{page_column, page_scaffold};
 use crate::ui::state::MixerView;
 
 impl MixerView {
     pub(crate) fn render_recorder_page(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let p = self.palette();
+        let pro = self.is_pro();
         let rec = self.recorder.is_recording;
-        let source = self.record_source;
-        let meter = match source {
-            OutputBus::Stream => self.meters.stream_master,
-            OutputBus::Monitor => self.meters.monitor_master,
+        let source = if rec {
+            self.recorder.source
+        } else {
+            self.effective_record_source()
+        };
+        let bit_depth = if rec {
+            self.recorder.bit_depth
+        } else {
+            self.record_bit_depth
+        };
+        let meter = self.reading_for_recording_source(source);
+
+        let source_label = match source {
+            RecordingSource::Monitor => self.state.master.monitor_display_name().to_owned(),
+            RecordingSource::Stream => self.state.master.stream_display_name().to_owned(),
+            RecordingSource::Both => format!(
+                "Both ({} + {})",
+                self.state.master.monitor_display_name(),
+                self.state.master.stream_display_name()
+            ),
+            RecordingSource::Custom { id } => self
+                .state
+                .custom_mixes
+                .iter()
+                .find(|m| m.id == id)
+                .map_or_else(|| "Custom Mix".to_owned(), |m| m.name.clone()),
         };
 
-        let from_stream: ViewAction = Rc::new(|v, cx| v.set_record_source(OutputBus::Stream, cx));
-        let from_mix: ViewAction = Rc::new(|v, cx| v.set_record_source(OutputBus::Monitor, cx));
+        // Dynamically reflect every active mix (renamed My Mix / IEM, Both, plus all Custom Mixes like MicFX).
+        let mut source_options: Vec<(gpui::SharedString, bool, ViewAction)> = Vec::new();
+        for col in self.state.ordered_visible_mix_columns() {
+            match col {
+                MixColumnId::Monitor => {
+                    let act: ViewAction =
+                        Rc::new(|v, cx| v.set_record_source(RecordingSource::Monitor, cx));
+                    source_options.push((
+                        self.state.master.monitor_display_name().to_owned().into(),
+                        source == RecordingSource::Monitor,
+                        act,
+                    ));
+                }
+                MixColumnId::Stream => {
+                    let act: ViewAction =
+                        Rc::new(|v, cx| v.set_record_source(RecordingSource::Stream, cx));
+                    source_options.push((
+                        self.state.master.stream_display_name().to_owned().into(),
+                        source == RecordingSource::Stream,
+                        act,
+                    ));
+                }
+                MixColumnId::Custom { id } => {
+                    if let Some(mix) = self.state.custom_mixes.iter().find(|m| m.id == id) {
+                        let act: ViewAction = Rc::new(move |v, cx| {
+                            v.set_record_source(RecordingSource::Custom { id }, cx);
+                        });
+                        source_options.push((
+                            mix.name.clone().into(),
+                            source == RecordingSource::Custom { id },
+                            act,
+                        ));
+                    }
+                }
+            }
+        }
+        let both_act: ViewAction = Rc::new(|v, cx| v.set_record_source(RecordingSource::Both, cx));
+        source_options.push(("Both".into(), source == RecordingSource::Both, both_act));
+
+        let depth_16: ViewAction = Rc::new(|v, cx| v.set_record_bit_depth(WavBitDepth::Pcm16, cx));
+        let depth_24: ViewAction = Rc::new(|v, cx| v.set_record_bit_depth(WavBitDepth::Pcm24, cx));
+        let depth_32f: ViewAction =
+            Rc::new(|v, cx| v.set_record_bit_depth(WavBitDepth::Float32, cx));
 
         let header = div()
             .flex_none()
@@ -72,9 +137,10 @@ impl MixerView {
                                 div()
                                     .text_size(px(TEXT_CONTROL))
                                     .text_color(p.text_secondary)
-                                    .child(
-                                        "Lossless 16-bit PCM WAV tape deck with lock-free capture",
-                                    ),
+                                    .child(format!(
+                                        "Lossless {} WAV tape deck with lock-free capture from any active mix",
+                                        bit_depth.label()
+                                    )),
                             ),
                     ),
             )
@@ -131,8 +197,9 @@ impl MixerView {
                 .unwrap_or_else(|| "Recording in progress...".to_owned())
         } else {
             format!(
-                "{} Hz stereo · Saving to {}",
+                "{} Hz · {} stereo · Saving to {}",
                 self.engine_status.sample_rate,
+                bit_depth.label(),
                 self.recordings_dir().display()
             )
         };
@@ -207,28 +274,60 @@ impl MixerView {
                             .flex()
                             .flex_col()
                             .items_end()
-                            .gap(px(6.0))
+                            .gap(px(8.0))
                             .when(rec, |d| d.opacity(0.55))
                             .child(
                                 div()
-                                    .text_size(px(TEXT_CAPTION))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(p.text_muted)
-                                    .child("Source Bus"),
+                                    .flex()
+                                    .flex_col()
+                                    .items_end()
+                                    .gap(px(4.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(TEXT_CAPTION))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.text_muted)
+                                            .child("Source Mix"),
+                                    )
+                                    .child(segmented("recp-source", source_options, &p, cx)),
                             )
-                            .child(segmented(
-                                "recp-source",
-                                vec![
-                                    (
-                                        "Stream Mix".into(),
-                                        source == OutputBus::Stream,
-                                        from_stream,
-                                    ),
-                                    ("My Mix".into(), source == OutputBus::Monitor, from_mix),
-                                ],
-                                &p,
-                                cx,
-                            )),
+                            .when(pro, |d| {
+                                d.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(TEXT_CAPTION))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(p.text_muted)
+                                                .child("Format"),
+                                        )
+                                        .child(segmented(
+                                            "recp-bit-depth",
+                                            vec![
+                                                (
+                                                    "16-bit PCM".into(),
+                                                    bit_depth == WavBitDepth::Pcm16,
+                                                    depth_16,
+                                                ),
+                                                (
+                                                    "24-bit PCM".into(),
+                                                    bit_depth == WavBitDepth::Pcm24,
+                                                    depth_24,
+                                                ),
+                                                (
+                                                    "32-bit Float".into(),
+                                                    bit_depth == WavBitDepth::Float32,
+                                                    depth_32f,
+                                                ),
+                                            ],
+                                            &p,
+                                            cx,
+                                        )),
+                                )
+                            }),
                     ),
             )
             .child(
@@ -245,11 +344,7 @@ impl MixerView {
                                 div()
                                     .text_size(px(TEXT_CAPTION))
                                     .text_color(p.text_muted)
-                                    .child(if source == OutputBus::Stream {
-                                        "Stream Mix Input Level"
-                                    } else {
-                                        "My Mix Input Level"
-                                    }),
+                                    .child(format!("{source_label} Input Level")),
                             )
                             .child(
                                 div()
@@ -257,18 +352,73 @@ impl MixerView {
                                     .font_family(MONO_FONT_FAMILY)
                                     .font_features(tabular_nums())
                                     .text_color(p.text_muted)
-                                    .child(format!("{} frames", self.recorder.frames_written)),
+                                    .child(if pro {
+                                        format!(
+                                            "{} frames · {} dropped",
+                                            self.recorder.frames_written,
+                                            self.recorder.dropped_frames
+                                        )
+                                    } else {
+                                        format!("{} frames", self.recorder.frames_written)
+                                    }),
                             ),
                     )
-                    .child(horizontal_meter(meter, &p)),
+                    .child(horizontal_meter(meter, &p))
+                    .when(pro, |d| {
+                        let peak_max = meter.peak_left_db.max(meter.peak_right_db);
+                        let headroom = (-peak_max).max(0.0);
+                        d.child(
+                            div()
+                                .pt(px(2.0))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(12.0))
+                                .text_size(px(11.0))
+                                .font_family(MONO_FONT_FAMILY)
+                                .font_features(tabular_nums())
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(12.0))
+                                        .text_color(p.text_secondary)
+                                        .child(format!(
+                                            "Peak L {} / R {}",
+                                            format_db(meter.peak_left_db),
+                                            format_db(meter.peak_right_db)
+                                        ))
+                                        .child(format!(
+                                            "RMS L {} / R {}",
+                                            format_db(meter.rms_left_db),
+                                            format_db(meter.rms_right_db)
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .text_color(if meter.clipping {
+                                            p.danger
+                                        } else if headroom < 3.0 {
+                                            p.warn
+                                        } else {
+                                            p.success
+                                        })
+                                        .child(if meter.clipping {
+                                            "CLIP!".to_owned()
+                                        } else {
+                                            format!("Headroom {headroom:.1} dB")
+                                        }),
+                                ),
+                        )
+                    }),
             );
 
         let mut library = div()
-            .p(px(16.0))
+            .p(px(20.0))
             .rounded(px(RADIUS_CARD))
             .bg(p.bg_surface)
             .border_1()
-            .border_color(p.border_default)
+            .border_color(p.border_subtle)
             .flex()
             .flex_col()
             .gap(px(10.0))
@@ -341,19 +491,10 @@ impl MixerView {
             library = library.child(rows);
         }
 
-        div()
-            .id("recorder-page")
-            .flex_1()
-            .min_h(px(0.0))
-            .w_full()
-            .overflow_y_scroll()
-            .p(px(20.0))
-            .flex()
-            .flex_col()
-            .gap(px(16.0))
-            .child(header)
-            .child(deck_card)
-            .child(library)
+        page_scaffold(
+            "recorder-page",
+            page_column().child(header).child(deck_card).child(library),
+        )
     }
 
     fn render_recording_row(
@@ -378,12 +519,6 @@ impl MixerView {
             } else {
                 p.bg_inset
             })
-            .border_1()
-            .border_color(if is_playing {
-                alpha(p.accent, 0.45)
-            } else {
-                p.bg_subtle
-            })
             .flex()
             .items_center()
             .gap(px(10.0))
@@ -397,12 +532,6 @@ impl MixerView {
                     .justify_center()
                     .rounded(px(RADIUS_PILL))
                     .bg(if is_playing { p.accent } else { p.bg_elevated })
-                    .border_1()
-                    .border_color(if is_playing {
-                        p.accent
-                    } else {
-                        p.border_subtle
-                    })
                     .cursor_pointer()
                     .hover(|s| s.opacity(0.9))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())

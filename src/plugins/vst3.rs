@@ -67,6 +67,9 @@ const PARAM_HIDDEN: i32 = 1 << 4;
 const MAX_CHANGES: usize = 64;
 const MAX_BUSES: i32 = 16;
 const MAX_BUS_CHANNELS: usize = 32;
+const CTX_PLAYING: u32 = 1 << 1;
+const CTX_TEMPO_VALID: u32 = 1 << 10;
+const CTX_TIME_SIG_VALID: u32 = 1 << 13;
 
 // --- ABI mirrors (field names follow the SDK; unread fields exist for layout) ---
 
@@ -126,6 +129,56 @@ struct AudioBusBuffers {
     num_channels: i32,
     silence_flags: u64,
     buffers: *mut *mut f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ProcessContext {
+    state: u32,
+    sample_rate: f64,
+    project_time_samples: i64,
+    system_time_ns: i64,
+    continuous_time_samples: i64,
+    project_time_music: f64,
+    bar_position_music: f64,
+    cycle_start_music: f64,
+    cycle_end_music: f64,
+    tempo: f64,
+    time_sig_numerator: i32,
+    time_sig_denominator: i32,
+    chord: [i16; 2],
+    smpte_offset_subframes: i32,
+    frame_rate: [u32; 2],
+    samples_to_next_clock: i32,
+}
+
+impl ProcessContext {
+    fn new(sample_rate: u32) -> Self {
+        Self {
+            state: CTX_PLAYING | CTX_TEMPO_VALID | CTX_TIME_SIG_VALID,
+            sample_rate: f64::from(sample_rate.max(1)),
+            project_time_samples: 0,
+            system_time_ns: 0,
+            continuous_time_samples: 0,
+            project_time_music: 0.0,
+            bar_position_music: 0.0,
+            cycle_start_music: 0.0,
+            cycle_end_music: 0.0,
+            tempo: 120.0,
+            time_sig_numerator: 4,
+            time_sig_denominator: 4,
+            chord: [0; 2],
+            smpte_offset_subframes: 0,
+            frame_rate: [0; 2],
+            samples_to_next_clock: 0,
+        }
+    }
+
+    fn advance(&mut self, samples: usize) {
+        let delta = samples as i64;
+        self.project_time_samples = self.project_time_samples.wrapping_add(delta);
+        self.continuous_time_samples = self.continuous_time_samples.wrapping_add(delta);
+    }
 }
 
 #[repr(C)]
@@ -731,6 +784,7 @@ pub struct Vst3Plugin {
     handler: Box<ComponentHandler>,
     edits: rtrb::Consumer<(u32, f64)>,
     changes: Box<ParamChanges>,
+    process_context: ProcessContext,
     max_block: usize,
     main_in: usize,
     main_out: usize,
@@ -776,6 +830,7 @@ impl Vst3Plugin {
             }),
             edits: edits_rx,
             changes: ParamChanges::new(),
+            process_context: ProcessContext::new(sample_rate),
             max_block: 0,
             main_in: 0,
             main_out: 0,
@@ -947,6 +1002,7 @@ impl Vst3Plugin {
                 return Err("setupProcessing rejected 32-bit realtime format");
             }
             self.build_buffers(block, &in_ch, &out_ch);
+            self.process_context.sample_rate = f64::from(sample_rate.max(1));
             if (cv.set_active)(c, 1) != RESULT_OK {
                 return Err("setActive(true) failed");
             }
@@ -1039,12 +1095,13 @@ impl PluginInstance for Vst3Plugin {
             output_parameter_changes: null_mut(),
             input_events: null_mut(),
             output_events: null_mut(),
-            process_context: null_mut(),
+            process_context: &mut self.process_context as *mut ProcessContext as This,
         };
         // SAFETY: buffers hold `max_block` samples and outlive the call.
         let ok =
             unsafe { (vt::<ProcessorVtbl>(self.processor).process)(self.processor, &mut data) }
                 == RESULT_OK;
+        self.process_context.advance(n);
         self.changes.count = 0;
         if !ok {
             return;
@@ -1187,6 +1244,7 @@ impl Vst3Editor {
                     release(v);
                     return false;
                 }
+                (vt::<PlugViewVtbl>(v).set_frame)(v, &*self.frame as *const PlugFrame as This);
                 self.view = v;
             }
         }
@@ -1271,5 +1329,39 @@ mod tests {
         }
         assert_eq!(c.count, MAX_CHANGES);
         assert!(c.queues.iter().all(|q| q.value <= 1.0));
+    }
+
+    #[test]
+    fn process_context_abi_layout_and_sample_advance() {
+        use std::mem::{align_of, offset_of, size_of};
+
+        assert_eq!(align_of::<ProcessContext>(), 8);
+        assert_eq!(size_of::<ProcessContext>(), 112);
+        assert_eq!(offset_of!(ProcessContext, state), 0);
+        assert_eq!(offset_of!(ProcessContext, sample_rate), 8);
+        assert_eq!(offset_of!(ProcessContext, project_time_samples), 16);
+        assert_eq!(offset_of!(ProcessContext, system_time_ns), 24);
+        assert_eq!(offset_of!(ProcessContext, continuous_time_samples), 32);
+        assert_eq!(offset_of!(ProcessContext, project_time_music), 40);
+        assert_eq!(offset_of!(ProcessContext, tempo), 72);
+        assert_eq!(offset_of!(ProcessContext, time_sig_numerator), 80);
+        assert_eq!(offset_of!(ProcessContext, time_sig_denominator), 84);
+        assert_eq!(offset_of!(ProcessContext, chord), 88);
+        assert_eq!(offset_of!(ProcessContext, smpte_offset_subframes), 92);
+        assert_eq!(offset_of!(ProcessContext, frame_rate), 96);
+        assert_eq!(offset_of!(ProcessContext, samples_to_next_clock), 104);
+
+        let mut ctx = ProcessContext::new(48_000);
+        assert_eq!(
+            ctx.state,
+            CTX_PLAYING | CTX_TEMPO_VALID | CTX_TIME_SIG_VALID
+        );
+        assert_eq!(ctx.sample_rate, 48_000.0);
+        assert_eq!(ctx.tempo, 120.0);
+        assert_eq!((ctx.time_sig_numerator, ctx.time_sig_denominator), (4, 4));
+        ctx.advance(256);
+        ctx.advance(512);
+        assert_eq!(ctx.project_time_samples, 768);
+        assert_eq!(ctx.continuous_time_samples, 768);
     }
 }

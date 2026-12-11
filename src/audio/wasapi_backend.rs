@@ -17,13 +17,15 @@ use tokio::sync::watch;
 use uuid::Uuid;
 
 use crate::domain::models::{
-    AudioAppInfo, AudioDeviceInfo, AudioEngineConfig, AudioEngineStatus, BananaBus, ChannelId,
-    ChannelKind, DualOutputMode, MasterBusState, MeterReading, MeterSnapshot, MixId, MixerState,
-    OutputBus, RecorderStatus, SoundPad, SpectrumData,
+    AudioAppInfo, AudioDeviceInfo, AudioEngineConfig, AudioEngineStatus, AuditionTarget, BananaBus,
+    ChannelId, ChannelKind, DualOutputMode, MasterBusState, MeterReading, MeterSnapshot, MixId,
+    MixKind, MixerState, OutputBus, RecorderStatus, RecordingSource, SoundPad, SpectrumData,
+    WavBitDepth,
 };
 use crate::domain::ports::AudioBackend;
 use crate::error::{AudLinkError, Result};
 
+use super::app_discovery;
 use super::app_routing;
 use super::elgato;
 use super::extras::BackendExtras;
@@ -38,6 +40,7 @@ fn inactive_snapshot() -> MeterSnapshot {
         channels: Vec::new(),
         monitor_master: Default::default(),
         stream_master: Default::default(),
+        custom_mix_meters: Vec::new(),
         master_spectrum: SpectrumData::default(),
         selected_spectrum: SpectrumData::default(),
     }
@@ -88,6 +91,7 @@ fn spectrum_changed(a: &SpectrumData, b: &SpectrumData) -> bool {
 fn meters_changed(prev: &MeterSnapshot, next: &MeterSnapshot) -> bool {
     prev.active != next.active
         || prev.channels.len() != next.channels.len()
+        || prev.custom_mix_meters.len() != next.custom_mix_meters.len()
         || reading_changed(&prev.monitor_master, &next.monitor_master)
         || reading_changed(&prev.stream_master, &next.stream_master)
         || spectrum_changed(&prev.master_spectrum, &next.master_spectrum)
@@ -97,6 +101,11 @@ fn meters_changed(prev: &MeterSnapshot, next: &MeterSnapshot) -> bool {
             .iter()
             .zip(&next.channels)
             .any(|(p, n)| p.channel_id != n.channel_id || reading_changed(&p.reading, &n.reading))
+        || prev
+            .custom_mix_meters
+            .iter()
+            .zip(&next.custom_mix_meters)
+            .any(|(p, n)| p.mix_id != n.mix_id || reading_changed(&p.reading, &n.reading))
 }
 
 /// Jitter-buffer pre-fill & smooth drift controller for asynchronous USB capture clocks.
@@ -144,10 +153,25 @@ impl JitterQueue {
 
     /// Pops `dst_l.len()` frames with ~20 ms pre-fill cushion, smooth underrun decay
     /// (zero hard zero-stuffing clicks), and 32-sample crossfade trim on fast-clock overflow.
+    #[cfg(test)]
     fn pop_into(&mut self, dst_l: &mut [f32], dst_r: &mut [f32], target: usize) {
         let target = target.max(32);
+        self.pop_into_with_limit(dst_l, dst_r, target, target.saturating_mul(3));
+    }
+
+    /// Configurable-cushion variant used by low-latency mic monitoring (Karaoke / Anti-Feedback)
+    /// to bypass the 20 ms / 60 ms USB cushion down to ~4 ms / ~8 ms while staying click-free.
+    fn pop_into_with_limit(
+        &mut self,
+        dst_l: &mut [f32],
+        dst_r: &mut [f32],
+        target: usize,
+        overflow_limit: usize,
+    ) {
+        let target = target.max(32);
+        let overflow_limit = overflow_limit.max(target.saturating_add(dst_l.len()));
         let len = self.l.len().min(self.r.len());
-        if len > target * 3 {
+        if len > overflow_limit {
             let drop_count = len - target;
             let xfade = 32usize.min(target).min(drop_count);
             for k in 0..xfade {
@@ -161,6 +185,11 @@ impl JitterQueue {
             }
             self.l.drain(..drop_count);
             self.r.drain(..drop_count);
+        } else if self.primed && len > target.saturating_add(dst_l.len()) {
+            // Gentle 1-sample drift trim keeps latency anchored at `target` instead of creeping
+            // up to `overflow_limit` when a capture clock runs slightly faster than primary.
+            let _ = self.l.pop_front();
+            let _ = self.r.pop_front();
         }
 
         if !self.primed {
@@ -195,6 +224,31 @@ impl JitterQueue {
     }
 }
 
+/// Lock-free / control-rate runtime telemetry shared from the WASAPI render thread.
+#[derive(Default)]
+struct EngineTelemetry {
+    exclusive_active: AtomicBool,
+    virtual_mic_isolated: AtomicBool,
+    output_format: Mutex<String>,
+}
+
+impl EngineTelemetry {
+    fn set_primary(&self, format_label: &str, exclusive: bool) {
+        self.exclusive_active.store(exclusive, Ordering::Relaxed);
+        if let Ok(mut slot) = self.output_format.lock() {
+            *slot = if exclusive {
+                format!("{format_label} Exclusive")
+            } else {
+                format!("{format_label} Shared")
+            };
+        }
+    }
+
+    fn set_virtual_mic_isolated(&self, isolated: bool) {
+        self.virtual_mic_isolated.store(isolated, Ordering::Relaxed);
+    }
+}
+
 /// WASAPI-backed `AudioBackend`. On non-Windows targets it enumerates nothing
 /// and `start` fails cleanly (see `create_audio_backend` fallback).
 pub struct WasapiAudioBackend {
@@ -205,6 +259,7 @@ pub struct WasapiAudioBackend {
     running: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
     xrun_count: Arc<AtomicU64>,
+    telemetry: Arc<EngineTelemetry>,
     thread: Mutex<Option<JoinHandle<()>>>,
     recorder: Arc<RecorderController>,
     extras: Arc<BackendExtras>,
@@ -238,6 +293,7 @@ impl WasapiAudioBackend {
             running: Arc::new(AtomicBool::new(false)),
             stop_flag: Arc::new(AtomicBool::new(false)),
             xrun_count: Arc::new(AtomicU64::new(0)),
+            telemetry: Arc::new(EngineTelemetry::default()),
             thread: Mutex::new(None),
             recorder: Arc::new(RecorderController::new()),
             extras: Arc::new(BackendExtras::new(&AudioEngineConfig::default())),
@@ -278,16 +334,23 @@ impl WasapiAudioBackend {
         let stop = Arc::clone(&self.stop_flag);
         let running = Arc::clone(&self.running);
         let xrun = Arc::clone(&self.xrun_count);
+        let telemetry = Arc::clone(&self.telemetry);
         let meter_tx = self.meter_tx.clone();
         let recorder = Arc::clone(&self.recorder);
         let extras = Arc::clone(&self.extras);
         running.store(true, Ordering::SeqCst);
         let (init_tx, init_rx) = std::sync::mpsc::channel::<std::result::Result<(), String>>();
-        let handle = std::thread::spawn(move || {
-            worker_main(
-                consumer, config, state, stop, running, xrun, meter_tx, init_tx, recorder, extras,
-            );
-        });
+        let handle = std::thread::Builder::new()
+            .name("audlink-wasapi-rt".to_owned())
+            .spawn(move || {
+                worker_main(
+                    consumer, config, state, stop, running, xrun, telemetry, meter_tx, init_tx,
+                    recorder, extras,
+                );
+            })
+            .map_err(|e| {
+                AudLinkError::AudioBackend(format!("failed to spawn WASAPI thread: {e}"))
+            })?;
         if let Ok(mut slot) = self.thread.lock() {
             *slot = Some(handle);
         }
@@ -382,22 +445,40 @@ impl AudioBackend for WasapiAudioBackend {
 
     fn status(&self) -> AudioEngineStatus {
         let config = self.config.lock().map(|c| *c).unwrap_or_default();
+        let output_format = self
+            .telemetry
+            .output_format
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or_default();
         AudioEngineStatus {
             running: self.running.load(Ordering::SeqCst),
             backend_name: "wasapi".to_owned(),
             sample_rate: config.sample_rate,
             buffer_frames: config.buffer_frames,
             xrun_count: self.xrun_count.load(Ordering::Relaxed),
+            exclusive_active: self.telemetry.exclusive_active.load(Ordering::Relaxed),
+            output_format,
+            virtual_mic_isolated: self.telemetry.virtual_mic_isolated.load(Ordering::Relaxed),
         }
     }
 
     fn start_recording(&self, source_bus: OutputBus) -> Result<RecorderStatus> {
+        self.start_recording_source(source_bus.into(), WavBitDepth::Pcm16)
+    }
+
+    fn start_recording_source(
+        &self,
+        source: RecordingSource,
+        bit_depth: WavBitDepth,
+    ) -> Result<RecorderStatus> {
         let sample_rate = self
             .config
             .lock()
             .map(|c| c.sample_rate)
             .unwrap_or_default();
-        self.recorder.start(source_bus, sample_rate)
+        self.recorder
+            .start_with_options(source, bit_depth, sample_rate)
     }
 
     fn stop_recording(&self) -> Result<RecorderStatus> {
@@ -431,20 +512,50 @@ impl AudioBackend for WasapiAudioBackend {
         channel_kind: ChannelKind,
         used_device_ids: &[String],
     ) -> Result<Option<(String, String)>> {
+        self.isolate_app_to_virtual_endpoint_with_fallback(
+            pid,
+            app_name,
+            channel_kind,
+            used_device_ids,
+            &[],
+        )
+    }
+
+    fn isolate_app_to_virtual_endpoint_with_fallback(
+        &self,
+        pid: u32,
+        app_name: &str,
+        channel_kind: ChannelKind,
+        blocked_device_ids: &[String],
+        app_used_device_ids: &[String],
+    ) -> Result<Option<(String, String)>> {
         if pid == 0 {
             return Ok(None);
         }
         let devices = self.list_devices()?;
-        let Some(sink) = app_routing::pick_virtual_sink_for_app(
+        let Some(sink) = app_routing::pick_virtual_sink_for_app_with_fallback(
             &devices,
-            used_device_ids,
+            blocked_device_ids,
+            app_used_device_ids,
             app_name,
             channel_kind,
         ) else {
             return Ok(None);
         };
-        match app_routing::set_app_output_endpoint(pid, &sink.id) {
-            Ok(()) => Ok(Some((sink.id, sink.name))),
+        let procs = app_discovery::snapshot_processes();
+        let own_pid = std::process::id();
+        let tree_root = app_discovery::resolve_app_tree_pid(&procs, app_name, Some(pid), own_pid)
+            .unwrap_or(pid);
+        let mut tree_pids: Vec<u32> =
+            app_discovery::collect_app_tree_policy_pids(&procs, tree_root, own_pid)
+                .into_iter()
+                .map(|(p, _)| p)
+                .collect();
+        if !tree_pids.contains(&pid) {
+            tree_pids.push(pid);
+        }
+        match app_routing::set_app_tree_output_endpoint(&tree_pids, &sink.id) {
+            Ok(_) => Ok(Some((sink.id, sink.name))),
             Err(err) => {
                 tracing::warn!(
                     pid,
@@ -461,7 +572,28 @@ impl AudioBackend for WasapiAudioBackend {
         if pid == 0 {
             return Ok(());
         }
-        app_routing::reset_app_output_endpoint(pid)
+        let procs = app_discovery::snapshot_processes();
+        let own_pid = std::process::id();
+        let tree_root = procs
+            .iter()
+            .find(|p| p.pid == pid)
+            .and_then(|entry| {
+                app_discovery::resolve_app_tree_pid(&procs, &entry.exe_name, Some(pid), own_pid)
+            })
+            .unwrap_or(pid);
+        let mut tree_pids: Vec<u32> =
+            app_discovery::collect_app_tree_policy_pids(&procs, tree_root, own_pid)
+                .into_iter()
+                .map(|(p, _)| p)
+                .collect();
+        if !tree_pids.contains(&pid) {
+            tree_pids.push(pid);
+        }
+        app_routing::reset_app_tree_output_endpoint(&tree_pids)
+    }
+
+    fn set_default_playback_endpoint(&self, device_id: &str) -> Result<()> {
+        app_routing::set_default_playback_endpoint(device_id)
     }
 }
 
@@ -477,6 +609,7 @@ where
     std::thread::Builder::new()
         .name("audlink-wasapi-probe".to_owned())
         .spawn(move || {
+            let _rt_guard = crate::system::realtime::AudioRealtimeGuard::enter();
             let _ = wasapi::initialize_mta();
             f()
         })
@@ -590,6 +723,7 @@ fn worker_main(
     _stop: Arc<AtomicBool>,
     _running: Arc<AtomicBool>,
     _xrun: Arc<AtomicU64>,
+    _telemetry: Arc<EngineTelemetry>,
     _meter_tx: watch::Sender<MeterSnapshot>,
     init_tx: std::sync::mpsc::Sender<std::result::Result<(), String>>,
     _recorder: Arc<RecorderController>,
@@ -607,11 +741,13 @@ fn worker_main(
     stop: Arc<AtomicBool>,
     running: Arc<AtomicBool>,
     xrun: Arc<AtomicU64>,
+    telemetry: Arc<EngineTelemetry>,
     meter_tx: watch::Sender<MeterSnapshot>,
     init_tx: std::sync::mpsc::Sender<std::result::Result<(), String>>,
     recorder: Arc<RecorderController>,
     extras: Arc<BackendExtras>,
 ) {
+    let _rt_guard = crate::system::realtime::AudioRealtimeGuard::enter();
     let _ = wasapi::initialize_mta();
     // The tap is handed over once here and returned at teardown: no locks in the loop.
     let mut tap = recorder.take_tap();
@@ -621,6 +757,7 @@ fn worker_main(
         state,
         &stop,
         &xrun,
+        &telemetry,
         &meter_tx,
         &init_tx,
         &mut tap,
@@ -629,6 +766,7 @@ fn worker_main(
     if let Some(tap) = tap {
         recorder.restore_tap(tap);
     }
+    telemetry.set_virtual_mic_isolated(false);
     running.store(false, Ordering::SeqCst);
     // If initialization already reported success, `init_tx` is disconnected and
     // this send is a no-op; a post-init failure still lands in `start` if it is
@@ -637,8 +775,8 @@ fn worker_main(
 }
 
 /// Where a secondary render stream takes its samples from.
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum OutputSource {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OutputSource {
     Bus(BananaBus),
     Mix(MixId),
 }
@@ -653,6 +791,53 @@ pub(crate) enum SecondaryA2Source {
     Audition,
     /// Dual physical output set to `Primary` only: keeps A2 silently clocked for instant switching.
     Silent,
+}
+
+/// What audio `primary` (`A1` / `My Mix`) renders on each block.
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PrimaryFeed {
+    /// Play the active audition mix (`engine.audition_into`).
+    Audition,
+    /// Play `A1` (`My Mix`) directly while physical `B1` (`Stream`) plays its own mix simultaneously.
+    OwnMonitor,
+    /// Silence `A1` because another physical output currently owns monitoring.
+    Silent,
+}
+
+/// Resolved feed for any secondary render output slot on each render block.
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SecondaryFeed {
+    /// Play this slot's own bus or custom mix.
+    OwnSource,
+    /// Mirror the active audition mix (Dual Output A2 mirroring).
+    Audition,
+    /// Mirror `A1` (`My Mix`) while physical `B1` plays `Stream` simultaneously.
+    Monitor,
+    /// Silence this physical output because another mix is currently being listened to.
+    Silent,
+}
+
+/// Classifies whether a secondary output slot feeds a virtual sink (OBS/Discord/VB-Cable/Voicemeeter)
+/// rather than physical speakers/headphones.
+#[cfg(any(windows, test))]
+pub(crate) fn is_virtual_output_source(
+    source: OutputSource,
+    state: &MixerState,
+    device_is_virtual: bool,
+) -> bool {
+    match source {
+        OutputSource::Bus(BananaBus::B2) => true,
+        OutputSource::Bus(_) => device_is_virtual,
+        OutputSource::Mix(id) => {
+            device_is_virtual
+                || state
+                    .custom_mixes
+                    .iter()
+                    .any(|m| m.id == id && m.kind == MixKind::Virtual)
+        }
+    }
 }
 
 /// Pure routing decision for primary (`A1`, Headset/IEM) and secondary (`A2`, Speakers) outputs.
@@ -680,22 +865,155 @@ pub(crate) fn resolve_dual_output_routing(
     }
 }
 
+/// Pure per-block listening router across `primary` (A1) and all secondary outputs.
+///
+/// - In Voicemeeter mode (`!dual_output_mirror_audition`): every bus/mix plays independently.
+/// - In standard AudLink mode (`dual_output_mirror_audition == true`):
+///   - Virtual outputs (Stream on VB-Cable/Wave Link, B2, `MixKind::Virtual`) ALWAYS keep streaming
+///     their own mix to OBS/Discord.
+///   - When listening to a single mix with its own distinct physical device (e.g. physical Stream/IEM
+///     on Focusrite or a physical Custom Mix), ONLY that physical device plays its mix while A1 and all
+///     other physical outputs are silently clocked (instant zero-reopen switch).
+///   - When listening to `Both` and `Stream`/`B1` has its own distinct physical device (e.g. `My Mix`
+///     on Speakers + `IEM` on Focusrite), BOTH play simultaneously on their own assigned devices:
+///     `A1` (and `A2` per Dual Output mode) plays `My Mix` while `B1` plays `Stream`/`IEM`.
+///   - When listening to `My Mix`, `Both` with a virtual/unassigned/shared `B1`, or a virtual/unassigned/
+///     primary-device mix, `A1` (and `A2` per Dual Output mode) plays `audition_output()` while
+///     unrelated physical outputs stay silent.
+#[cfg(any(windows, test))]
+pub(crate) fn resolve_listening_routing_into(
+    state: &MixerState,
+    primary_id: &str,
+    slots: &[(OutputSource, bool)],
+    out_feeds: &mut [SecondaryFeed],
+) -> PrimaryFeed {
+    let n = slots.len().min(out_feeds.len());
+    if !state.master.dual_output_mirror_audition {
+        out_feeds[..n].fill(SecondaryFeed::OwnSource);
+        return PrimaryFeed::Audition;
+    }
+
+    let target = state.master.effective_audition_target(&state.custom_mixes);
+    let dedicated_physical_source = match target {
+        AuditionTarget::Stream => {
+            let src = OutputSource::Bus(BananaBus::B1);
+            slots[..n]
+                .iter()
+                .any(|&(s, is_virt)| s == src && !is_virt)
+                .then_some(src)
+        }
+        AuditionTarget::Custom { id } => {
+            let src = OutputSource::Mix(id);
+            slots[..n]
+                .iter()
+                .any(|&(s, is_virt)| s == src && !is_virt)
+                .then_some(src)
+        }
+        AuditionTarget::Monitor | AuditionTarget::Both => None,
+    };
+
+    if let Some(active_src) = dedicated_physical_source {
+        for (dst, &(src, is_virt)) in out_feeds[..n].iter_mut().zip(&slots[..n]) {
+            *dst = if is_virt || src == active_src {
+                SecondaryFeed::OwnSource
+            } else {
+                SecondaryFeed::Silent
+            };
+        }
+        return PrimaryFeed::Silent;
+    }
+
+    let (primary_audible, a2_source) = resolve_dual_output_routing(&state.master, primary_id);
+    let both_split_physical_b1 = target == AuditionTarget::Both
+        && slots[..n]
+            .iter()
+            .any(|&(s, is_virt)| s == OutputSource::Bus(BananaBus::B1) && !is_virt);
+
+    if both_split_physical_b1 {
+        for (dst, &(src, is_virt)) in out_feeds[..n].iter_mut().zip(&slots[..n]) {
+            *dst = if is_virt || src == OutputSource::Bus(BananaBus::B1) {
+                SecondaryFeed::OwnSource
+            } else if src == OutputSource::Bus(BananaBus::A2) {
+                match a2_source {
+                    SecondaryA2Source::IndependentA2 => SecondaryFeed::OwnSource,
+                    SecondaryA2Source::Audition => SecondaryFeed::Monitor,
+                    SecondaryA2Source::Silent => SecondaryFeed::Silent,
+                }
+            } else {
+                SecondaryFeed::Silent
+            };
+        }
+        return if primary_audible {
+            PrimaryFeed::OwnMonitor
+        } else {
+            PrimaryFeed::Silent
+        };
+    }
+
+    for (dst, &(src, is_virt)) in out_feeds[..n].iter_mut().zip(&slots[..n]) {
+        *dst = if is_virt {
+            SecondaryFeed::OwnSource
+        } else if src == OutputSource::Bus(BananaBus::A2) {
+            match a2_source {
+                SecondaryA2Source::IndependentA2 => SecondaryFeed::OwnSource,
+                SecondaryA2Source::Audition => SecondaryFeed::Audition,
+                SecondaryA2Source::Silent => SecondaryFeed::Silent,
+            }
+        } else {
+            SecondaryFeed::Silent
+        };
+    }
+    if primary_audible {
+        PrimaryFeed::Audition
+    } else {
+        PrimaryFeed::Silent
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn resolve_listening_routing(
+    state: &MixerState,
+    primary_id: &str,
+    slots: &[(OutputSource, bool)],
+) -> (PrimaryFeed, Vec<SecondaryFeed>) {
+    let mut feeds = vec![SecondaryFeed::Silent; slots.len()];
+    let primary = resolve_listening_routing_into(state, primary_id, slots, &mut feeds);
+    (primary, feeds)
+}
+
 /// Secondary render endpoints: A2/A3/B1/B2 and custom mixes with an assigned
-/// device, skipping the primary (A1) endpoint and duplicates (first one wins).
+/// device, skipping the primary (A1) endpoint and deduplicating by device id.
+/// When a non-primary device is shared by multiple mixes, the currently listened
+/// target takes priority so switching "Listening to" always follows that mix.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn secondary_targets(state: &MixerState, primary_id: &str) -> Vec<(OutputSource, String)> {
-    let buses = [BananaBus::A2, BananaBus::A3, BananaBus::B1, BananaBus::B2].map(|b| {
-        (
-            OutputSource::Bus(b),
-            state.master.bus(b).output_device_id.as_deref(),
-        )
-    });
-    let mixes = state
-        .custom_mixes
-        .iter()
-        .map(|m| (OutputSource::Mix(m.id), m.output_device_id.as_deref()));
+    let mut candidates: Vec<(OutputSource, Option<&str>)> =
+        Vec::with_capacity(5 + state.custom_mixes.len());
+    match state.master.effective_audition_target(&state.custom_mixes) {
+        AuditionTarget::Custom { id } => {
+            if let Some(mix) = state.custom_mixes.iter().find(|m| m.id == id) {
+                candidates.push((OutputSource::Mix(id), mix.output_device_id.as_deref()));
+            }
+        }
+        AuditionTarget::Stream | AuditionTarget::Both => {
+            candidates.push((
+                OutputSource::Bus(BananaBus::B1),
+                state.master.stream.output_device_id.as_deref(),
+            ));
+        }
+        AuditionTarget::Monitor => {}
+    }
+    for bus in [BananaBus::A2, BananaBus::A3, BananaBus::B1, BananaBus::B2] {
+        candidates.push((
+            OutputSource::Bus(bus),
+            state.master.bus(bus).output_device_id.as_deref(),
+        ));
+    }
+    for mix in &state.custom_mixes {
+        candidates.push((OutputSource::Mix(mix.id), mix.output_device_id.as_deref()));
+    }
     let mut out: Vec<(OutputSource, String)> = Vec::new();
-    for (source, id) in buses.into_iter().chain(mixes) {
+    for (source, id) in candidates {
         match id {
             Some(id) if !id.is_empty() && id != primary_id && !out.iter().any(|(_, d)| d == id) => {
                 out.push((source, id.to_owned()));
@@ -706,17 +1024,394 @@ fn secondary_targets(state: &MixerState, primary_id: &str) -> Vec<(OutputSource,
     out
 }
 
+/// How `AudioSource::DefaultSystemLoopback` captures "System" audio.
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SystemLoopbackStrategy {
+    /// Windows default render endpoint differs from AudLink's primary output (e.g. a virtual
+    /// `System` sink): endpoint loopback captures ONLY un-isolated system apps and completely
+    /// excludes Discord/games routed to other endpoints (zero bleed, zero echo).
+    DefaultEndpointLoopback,
+    /// Windows default render endpoint IS AudLink's primary output (or unavailable): endpoint
+    /// loopback would feedback-loop, so fall back to exclude-self process loopback.
+    ExcludeSelfProcessLoopback,
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn collect_all_output_device_ids(
+    state: &MixerState,
+    primary_id: &str,
+) -> std::collections::HashSet<String> {
+    let mut ids = std::collections::HashSet::new();
+    if !primary_id.is_empty() {
+        ids.insert(primary_id.to_owned());
+    }
+    for bus in BananaBus::ALL {
+        if let Some(id) = state
+            .master
+            .bus(bus)
+            .output_device_id
+            .as_deref()
+            .filter(|s| !s.is_empty())
+        {
+            ids.insert(id.to_owned());
+        }
+    }
+    for mix in &state.custom_mixes {
+        if let Some(id) = mix.output_device_id.as_deref().filter(|s| !s.is_empty()) {
+            ids.insert(id.to_owned());
+        }
+    }
+    ids
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn choose_system_loopback_strategy_for_outputs(
+    default_render_id: Option<&str>,
+    output_ids: &std::collections::HashSet<String>,
+) -> SystemLoopbackStrategy {
+    match default_render_id.filter(|id| !id.is_empty()) {
+        Some(id) if !output_ids.contains(id) => SystemLoopbackStrategy::DefaultEndpointLoopback,
+        _ => SystemLoopbackStrategy::ExcludeSelfProcessLoopback,
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn choose_system_loopback_strategy(
+    default_render_id: Option<&str>,
+    primary_id: &str,
+) -> SystemLoopbackStrategy {
+    let mut ids = std::collections::HashSet::new();
+    if !primary_id.is_empty() {
+        ids.insert(primary_id.to_owned());
+    }
+    choose_system_loopback_strategy_for_outputs(default_render_id, &ids)
+}
+
+/// True when a bound capture must be reopened after AudLink's rendered output set changes:
+/// System loopback re-picks its strategy, and loopback of any active render endpoint
+/// (A1/A2/A3/B1/B2/CustomMix) would otherwise feed AudLink's own mix or mic straight back in.
+#[cfg(any(windows, test))]
+fn rebind_on_outputs_change(
+    source: &crate::domain::models::AudioSource,
+    output_ids: &std::collections::HashSet<String>,
+) -> bool {
+    use crate::domain::models::AudioSource;
+    match source {
+        AudioSource::DefaultSystemLoopback => true,
+        AudioSource::LoopbackDevice { device_id } => output_ids.contains(device_id),
+        AudioSource::Application {
+            isolated_device_id: Some(id),
+            ..
+        } => output_ids.contains(id),
+        _ => false,
+    }
+}
+
+/// Convenience wrapper for tests verifying primary-only changes.
+#[cfg(test)]
+fn rebind_on_primary_change(source: &crate::domain::models::AudioSource, primary_id: &str) -> bool {
+    let mut ids = std::collections::HashSet::new();
+    if !primary_id.is_empty() {
+        ids.insert(primary_id.to_owned());
+    }
+    rebind_on_outputs_change(source, &ids)
+}
+
+/// True when a channel requested the low-latency karaoke/anti-feedback capture path.
+#[cfg(any(windows, test))]
+pub(crate) fn is_low_latency_mic_channel(ch: &crate::domain::models::ChannelState) -> bool {
+    !ch.dsp_chain.dsp_bypass
+        && ch.dsp_chain.anti_feedback.enabled
+        && ch.dsp_chain.anti_feedback.low_latency_mic
+}
+
+/// Computes `(prefill_target, overflow_limit)` in frames for a channel's capture `JitterQueue`.
+#[cfg(any(windows, test))]
+pub(crate) fn capture_jitter_limits(
+    sample_rate: u32,
+    frames: usize,
+    low_latency: bool,
+) -> (usize, usize) {
+    let sr = sample_rate.max(1) as usize;
+    if low_latency {
+        // ~4 ms pre-fill (min 32, max 256 frames) and tight ~8–10 ms overflow trim for karaoke.
+        let target = (sr / 250).max(frames / 2).clamp(32, 256);
+        let limit = (target.saturating_mul(2)).max(frames.saturating_add(64));
+        (target, limit)
+    } else {
+        let target = (sr / 50).max(frames.saturating_mul(2));
+        (
+            target,
+            target
+                .saturating_mul(2)
+                .max(target.saturating_add(frames.saturating_mul(2))),
+        )
+    }
+}
+
+/// Tighter `(prefill_target, overflow_limit)` for OS software loopback & per-app loopback streams
+/// (clocked by `audiodg.exe` in crisp ~10 ms packets, unlike jittery external USB mic hardware).
+#[cfg(any(windows, test))]
+pub(crate) fn loopback_jitter_limits(sample_rate: u32, frames: usize) -> (usize, usize) {
+    let sr = sample_rate.max(1) as usize;
+    let target = (sr / 100).max(frames); // ~10 ms at 48 kHz (480 frames)
+    let limit = target
+        .saturating_mul(2)
+        .max(target.saturating_add(frames.saturating_mul(2)));
+    (target, limit)
+}
+
+/// True when `source` is a software/process loopback clocked by Windows `audiodg.exe`.
+#[cfg(any(windows, test))]
+pub(crate) fn is_software_loopback_source(source: &crate::domain::models::AudioSource) -> bool {
+    matches!(
+        source,
+        crate::domain::models::AudioSource::DefaultSystemLoopback
+            | crate::domain::models::AudioSource::LoopbackDevice { .. }
+            | crate::domain::models::AudioSource::Application { .. }
+    )
+}
+
+/// Target queued padding (in frames) for secondary `PollingShared`/`PollingExclusive` render
+/// endpoints so they never sit permanently jammed at a 30–40 ms full-buffer latency.
+#[cfg(any(windows, test))]
+pub(crate) fn secondary_target_padding(
+    sample_rate: u32,
+    frames: usize,
+    buffer_size: usize,
+) -> usize {
+    let sr = sample_rate.max(1) as usize;
+    let desired = (sr / 100).max(frames.saturating_mul(2)); // ~10.7 ms @ 48 kHz / 256 buf
+    let max_half = (buffer_size / 2).max(frames.min(buffer_size));
+    desired.min(max_half).max(32.min(buffer_size))
+}
+
+/// Adaptive drift-compensated write plan for a secondary render stream driven by a different
+/// hardware crystal than the primary clocking output.
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SecondaryWritePlan {
+    /// Smooth-decay silence frames prepended when recovering from a complete underrun (`padding == 0`).
+    pub prepend_decay: usize,
+    /// Leading frames skipped from the incoming block when trimming severe latency spikes.
+    pub skip_head: usize,
+    /// Incoming frames copied from `l[skip_head..skip_head + copy_frames]`.
+    pub copy_frames: usize,
+    /// Extra duplicated tail sample (`0` or `1`) to gently counter a slightly faster secondary clock.
+    pub repeat_tail: usize,
+}
+
+#[cfg(any(windows, test))]
+impl SecondaryWritePlan {
+    pub(crate) const fn total_frames(self) -> usize {
+        self.prepend_decay + self.copy_frames + self.repeat_tail
+    }
+}
+
+/// Pure per-block secondary render pacing controller:
+/// - Keeps queue depth anchored near `target_pad` (~10–12 ms) instead of 100% buffer bloat (30–40 ms).
+/// - Uses inaudible +/-1-sample slip compensation across mismatched hardware crystals (e.g. speakers
+///   vs Focusrite USB DAC) so the secondary output never underruns or drops sample bursts.
+/// - Recovers cleanly from complete underruns (`padding == 0`) or severe OS stalls (`padding > max_pad`).
+#[cfg(any(windows, test))]
+pub(crate) fn compute_secondary_write_plan(
+    padding: usize,
+    buffer_size: usize,
+    block_len: usize,
+    target_pad: usize,
+) -> SecondaryWritePlan {
+    let available = buffer_size.saturating_sub(padding);
+    if available == 0 || block_len == 0 {
+        return SecondaryWritePlan {
+            prepend_decay: 0,
+            skip_head: 0,
+            copy_frames: 0,
+            repeat_tail: 0,
+        };
+    }
+
+    let target = target_pad.clamp(32.min(buffer_size), (buffer_size / 2).max(1));
+    let min_pad = (target / 2).max(block_len / 2).min(target);
+    let drift_high = target.saturating_add(block_len);
+    let max_pad = target
+        .saturating_mul(2)
+        .saturating_add(block_len)
+        .min(buffer_size.saturating_sub(block_len / 2).max(drift_high));
+
+    if padding == 0 {
+        // Recover immediately from dry buffer by prepending a short smooth cushion.
+        let want_prepend = target.saturating_sub(block_len);
+        let prepend_decay = want_prepend.min(available.saturating_sub(block_len));
+        let copy_frames = block_len.min(available.saturating_sub(prepend_decay));
+        return SecondaryWritePlan {
+            prepend_decay,
+            skip_head: 0,
+            copy_frames,
+            repeat_tail: 0,
+        };
+    }
+
+    if padding < min_pad {
+        // Secondary clock draining slightly faster than primary: add +1 sample before underrun.
+        if available > block_len {
+            return SecondaryWritePlan {
+                prepend_decay: 0,
+                skip_head: 0,
+                copy_frames: block_len,
+                repeat_tail: 1,
+            };
+        }
+        return SecondaryWritePlan {
+            prepend_decay: 0,
+            skip_head: 0,
+            copy_frames: block_len.min(available),
+            repeat_tail: 0,
+        };
+    }
+
+    if padding > max_pad {
+        // Severe latency spike (e.g. wake from sleep / OS stall): trim up to half a block per wake.
+        let excess = padding.saturating_sub(target);
+        let max_trim = (block_len / 2).max(1).min(block_len.saturating_sub(1));
+        let skip_head = excess.min(max_trim);
+        let copy_frames = block_len.saturating_sub(skip_head).min(available);
+        return SecondaryWritePlan {
+            prepend_decay: 0,
+            skip_head,
+            copy_frames,
+            repeat_tail: 0,
+        };
+    }
+
+    if padding > drift_high && block_len > 1 {
+        // Secondary clock draining slightly slower than primary: drop 1 sample to glide back to target.
+        let copy_frames = (block_len - 1).min(available);
+        return SecondaryWritePlan {
+            prepend_decay: 0,
+            skip_head: 0,
+            copy_frames,
+            repeat_tail: 0,
+        };
+    }
+
+    SecondaryWritePlan {
+        prepend_decay: 0,
+        skip_head: 0,
+        copy_frames: block_len.min(available),
+        repeat_tail: 0,
+    }
+}
 /// How often unresolved sources/outputs are retried and app PIDs re-checked.
 #[cfg(windows)]
 const REBIND_TICK: std::time::Duration = std::time::Duration::from_secs(2);
 
-#[cfg(windows)]
-fn interleave(buf: &mut Vec<u8>, l: &[f32], r: &[f32]) {
-    buf.clear();
-    for (a, b) in l.iter().zip(r) {
-        buf.extend_from_slice(&a.to_le_bytes());
-        buf.extend_from_slice(&b.to_le_bytes());
+/// Negotiated wire sample encoding for stereo WASAPI render streams.
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RenderWireFormat {
+    F32,
+    I32,
+    I24In32,
+    I24Packed,
+    I16,
+}
+
+#[cfg(any(windows, test))]
+impl RenderWireFormat {
+    pub(crate) const fn frame_bytes(self) -> usize {
+        match self {
+            Self::F32 | Self::I32 | Self::I24In32 => 8,
+            Self::I24Packed => 6,
+            Self::I16 => 4,
+        }
     }
+
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::F32 => "32-bit Float",
+            Self::I32 => "32-bit PCM",
+            Self::I24In32 => "24-bit PCM",
+            Self::I24Packed => "24-bit Packed",
+            Self::I16 => "16-bit PCM",
+        }
+    }
+}
+
+#[cfg(any(windows, test))]
+#[inline]
+fn clean_unit_sample(s: f32) -> f32 {
+    if s.is_finite() {
+        s.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// Appends interleaved stereo samples encoded as `fmt` into `buf` without allocating if pre-sized.
+#[cfg(any(windows, test))]
+pub(crate) fn interleave_format_append(
+    buf: &mut Vec<u8>,
+    l: &[f32],
+    r: &[f32],
+    fmt: RenderWireFormat,
+) {
+    match fmt {
+        RenderWireFormat::F32 => {
+            for (&a, &b) in l.iter().zip(r) {
+                let a = if a.is_finite() { a } else { 0.0 };
+                let b = if b.is_finite() { b } else { 0.0 };
+                buf.extend_from_slice(&a.to_le_bytes());
+                buf.extend_from_slice(&b.to_le_bytes());
+            }
+        }
+        RenderWireFormat::I32 => {
+            for (&a, &b) in l.iter().zip(r) {
+                let ia = (f64::from(clean_unit_sample(a)) * 2_147_483_647.0).round() as i32;
+                let ib = (f64::from(clean_unit_sample(b)) * 2_147_483_647.0).round() as i32;
+                buf.extend_from_slice(&ia.to_le_bytes());
+                buf.extend_from_slice(&ib.to_le_bytes());
+            }
+        }
+        RenderWireFormat::I24In32 => {
+            for (&a, &b) in l.iter().zip(r) {
+                let ia = ((f64::from(clean_unit_sample(a)) * 8_388_607.0).round() as i32) << 8;
+                let ib = ((f64::from(clean_unit_sample(b)) * 8_388_607.0).round() as i32) << 8;
+                buf.extend_from_slice(&ia.to_le_bytes());
+                buf.extend_from_slice(&ib.to_le_bytes());
+            }
+        }
+        RenderWireFormat::I24Packed => {
+            for (&a, &b) in l.iter().zip(r) {
+                let ia =
+                    ((f64::from(clean_unit_sample(a)) * 8_388_607.0).round() as i32).to_le_bytes();
+                let ib =
+                    ((f64::from(clean_unit_sample(b)) * 8_388_607.0).round() as i32).to_le_bytes();
+                buf.extend_from_slice(&ia[..3]);
+                buf.extend_from_slice(&ib[..3]);
+            }
+        }
+        RenderWireFormat::I16 => {
+            for (&a, &b) in l.iter().zip(r) {
+                let ia = (clean_unit_sample(a) * 32_767.0).round() as i16;
+                let ib = (clean_unit_sample(b) * 32_767.0).round() as i16;
+                buf.extend_from_slice(&ia.to_le_bytes());
+                buf.extend_from_slice(&ib.to_le_bytes());
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn interleave_format(buf: &mut Vec<u8>, l: &[f32], r: &[f32], fmt: RenderWireFormat) {
+    buf.clear();
+    interleave_format_append(buf, l, r, fmt);
+}
+
+#[cfg(any(windows, test))]
+#[inline]
+fn interleave_single_frame(buf: &mut Vec<u8>, l: f32, r: f32, fmt: RenderWireFormat) {
+    interleave_format_append(buf, &[l], &[r], fmt);
 }
 
 #[cfg(windows)]
@@ -724,13 +1419,19 @@ struct RenderStream {
     device_id: String,
     client: wasapi::AudioClient,
     render: wasapi::AudioRenderClient,
+    wire_format: RenderWireFormat,
+    exclusive: bool,
+    buffer_size_frames: usize,
+    target_padding_frames: usize,
+    last_l: f32,
+    last_r: f32,
 }
 
 #[cfg(windows)]
 impl RenderStream {
-    /// Initializes float-stereo render on `device`; the caller attaches an event
-    /// handle (event modes) and then calls `start`.
-    fn open(
+    /// Initializes float-stereo shared render on `device`; the caller attaches an event
+    /// handle (event modes) and then calls `start` or `start_with_prefill`.
+    fn open_shared(
         device: &wasapi::Device,
         format: &wasapi::WaveFormat,
         mode: wasapi::StreamMode,
@@ -738,29 +1439,190 @@ impl RenderStream {
         let mut client = device.get_iaudioclient()?;
         client.initialize_client(format, wasapi::Direction::Render, mode, None)?;
         let render = client.get_audiorenderclient()?;
+        let buffer_size_frames = client.get_buffer_size()? as usize;
         Ok(Self {
             device_id: device.get_id()?,
             client,
             render,
+            wire_format: RenderWireFormat::F32,
+            exclusive: false,
+            buffer_size_frames,
+            target_padding_frames: buffer_size_frames / 2,
+            last_l: 0.0,
+            last_r: 0.0,
         })
     }
 
-    /// Primes the endpoint buffer with silence, then starts playback.
+    /// Negotiates a hardware-supported Exclusive stereo format (`F32 -> I32 -> I24In32 -> I24Packed -> I16`)
+    /// with `WAVEFORMATEX`/`WAVEFORMATEXTENSIBLE` quirks and aligned device periods so USB DACs,
+    /// speakers, and VB-Audio cables never fail with `AUDCLNT_E_UNSUPPORTED_FORMAT` (`0x88890008`).
+    fn open_exclusive(
+        device: &wasapi::Device,
+        sample_rate: u32,
+        desired_hns: i64,
+        event_driven: bool,
+    ) -> std::result::Result<Self, String> {
+        use wasapi::{Direction, SampleType, StreamMode, WaveFormat};
+
+        const CANDIDATES: &[(usize, usize, SampleType, RenderWireFormat)] = &[
+            (32, 32, SampleType::Float, RenderWireFormat::F32),
+            (32, 32, SampleType::Int, RenderWireFormat::I32),
+            (32, 24, SampleType::Int, RenderWireFormat::I24In32),
+            (24, 24, SampleType::Int, RenderWireFormat::I24Packed),
+            (16, 16, SampleType::Int, RenderWireFormat::I16),
+        ];
+
+        let dev_name = device
+            .get_friendlyname()
+            .unwrap_or_else(|_| "output device".to_owned());
+        let mut last_err = String::new();
+        for &(store_bits, valid_bits, stype, wire_fmt) in CANDIDATES {
+            let probe = match device.get_iaudioclient() {
+                Ok(c) => c,
+                Err(e) => {
+                    last_err = e.to_string();
+                    continue;
+                }
+            };
+            let wanted =
+                WaveFormat::new(store_bits, valid_bits, stype, sample_rate as usize, 2, None);
+            let Ok(negotiated) = probe.is_supported_exclusive_with_quirks(&wanted) else {
+                continue;
+            };
+            let (def_period, min_period) = probe
+                .get_device_period()
+                .unwrap_or((desired_hns.max(10_000), desired_hns.max(10_000)));
+            let aligned = probe
+                .calculate_aligned_period_near(desired_hns.max(min_period), Some(128), &negotiated)
+                .unwrap_or(def_period);
+
+            let try_periods = if aligned == def_period {
+                vec![aligned]
+            } else {
+                vec![aligned, def_period]
+            };
+            for period_hns in try_periods {
+                let mut client = match device.get_iaudioclient() {
+                    Ok(c) => c,
+                    Err(e) => {
+                        last_err = e.to_string();
+                        continue;
+                    }
+                };
+                let mode = if event_driven {
+                    StreamMode::EventsExclusive { period_hns }
+                } else {
+                    let buf_hns = client
+                        .calculate_aligned_period_near(
+                            (desired_hns * 4).max(300_000).max(period_hns),
+                            Some(128),
+                            &negotiated,
+                        )
+                        .unwrap_or(period_hns.max(300_000));
+                    StreamMode::PollingExclusive {
+                        buffer_duration_hns: buf_hns,
+                        period_hns,
+                    }
+                };
+                match client.initialize_client(&negotiated, Direction::Render, mode, None) {
+                    Ok(()) => {
+                        let render = client.get_audiorenderclient().map_err(|e| e.to_string())?;
+                        let device_id = device.get_id().map_err(|e| e.to_string())?;
+                        let buffer_size_frames =
+                            client.get_buffer_size().map_err(|e| e.to_string())? as usize;
+                        return Ok(Self {
+                            device_id,
+                            client,
+                            render,
+                            wire_format: wire_fmt,
+                            exclusive: true,
+                            buffer_size_frames,
+                            target_padding_frames: buffer_size_frames / 2,
+                            last_l: 0.0,
+                            last_r: 0.0,
+                        });
+                    }
+                    Err(e) => {
+                        last_err = e.to_string();
+                    }
+                }
+            }
+        }
+        Err(format!(
+            "Exclusive Mode unsupported at {sample_rate} Hz on `{dev_name}` ({}). Check Windows Sound -> Advanced -> 'Allow applications to take exclusive control' or switch to 48 kHz.",
+            if last_err.is_empty() {
+                "no compatible PCM/float exclusive format".to_owned()
+            } else {
+                last_err
+            }
+        ))
+    }
+
+    /// Primes the entire endpoint buffer with silence, then starts playback (event-driven primary).
     fn start(&self) -> std::result::Result<(), wasapi::WasapiError> {
-        let frames = self.client.get_available_space_in_frames()? as usize;
-        self.render.write_to_device(&vec![0u8; frames * 8], None)?;
+        self.start_with_prefill(None)
+    }
+
+    /// Primes either `prefill_frames` (for low-latency secondary outputs) or the full available
+    /// buffer (`None`, for event-driven primary) with silence, then starts playback.
+    fn start_with_prefill(
+        &self,
+        prefill_frames: Option<usize>,
+    ) -> std::result::Result<(), wasapi::WasapiError> {
+        let available = self.client.get_available_space_in_frames()? as usize;
+        let frames = match prefill_frames {
+            Some(target) => target.min(available),
+            None => available,
+        };
+        if frames > 0 {
+            let bytes = frames * self.wire_format.frame_bytes();
+            self.render.write_to_device(&vec![0u8; bytes], None)?;
+        }
         self.client.start_stream()
     }
 
-    /// Writes as much of `l`/`r` as fits now; never blocks (clock-drift overflow is dropped).
-    fn write_available(
-        &self,
+    /// Adaptive drift-compensated write for secondary render streams: keeps latency anchored at
+    /// `target_padding_frames` (~10–12 ms) and absorbs crystal drift across mismatched DACs with
+    /// inaudible +/-1-sample slip so secondary outputs neither underrun nor accumulate lag.
+    fn write_paced(
+        &mut self,
         l: &[f32],
         r: &[f32],
         buf: &mut Vec<u8>,
     ) -> std::result::Result<(), wasapi::WasapiError> {
-        let n = (self.client.get_available_space_in_frames()? as usize).min(l.len());
-        interleave(buf, &l[..n], &r[..n]);
+        let padding = self.client.get_current_padding()? as usize;
+        let block_len = l.len().min(r.len());
+        let plan = compute_secondary_write_plan(
+            padding,
+            self.buffer_size_frames,
+            block_len,
+            self.target_padding_frames,
+        );
+        if plan.total_frames() == 0 {
+            return Ok(());
+        }
+        buf.clear();
+        for _ in 0..plan.prepend_decay {
+            self.last_l *= 0.92;
+            self.last_r *= 0.92;
+            if self.last_l.abs() < 1e-6 {
+                self.last_l = 0.0;
+            }
+            if self.last_r.abs() < 1e-6 {
+                self.last_r = 0.0;
+            }
+            interleave_single_frame(buf, self.last_l, self.last_r, self.wire_format);
+        }
+        if plan.copy_frames > 0 {
+            let start = plan.skip_head;
+            let end = start + plan.copy_frames;
+            interleave_format_append(buf, &l[start..end], &r[start..end], self.wire_format);
+            self.last_l = l[end - 1];
+            self.last_r = r[end - 1];
+        }
+        for _ in 0..plan.repeat_tail {
+            interleave_single_frame(buf, self.last_l, self.last_r, self.wire_format);
+        }
         self.render.write_to_device(buf, None)
     }
 }
@@ -773,14 +1635,291 @@ impl Drop for RenderStream {
 }
 
 /// Per-channel capture binding. `stream: None` with a non-`None` source means
-/// unresolved (device missing, app not running) and is retried on the tick.
+/// unresolved (device missing, app not running) and is retried when signaled by `BackgroundMonitor`.
 #[cfg(windows)]
 struct CaptureSlot {
     source: crate::domain::models::AudioSource,
     stream: Option<super::process_loopback::CaptureStream>,
     /// PID a process-loopback stream is bound to, for exit detection.
     pid: Option<u32>,
+    /// Windows default render endpoint a `DefaultSystemLoopback` stream was opened against;
+    /// a change reopens it so the loopback strategy follows the OS default.
+    bound_default_render_id: Option<String>,
     queue: JitterQueue,
+}
+
+#[cfg(windows)]
+struct WatchSlotSummary {
+    source: crate::domain::models::AudioSource,
+    bound_pid: Option<u32>,
+    bound_default_render_id: Option<String>,
+    unresolved: bool,
+}
+
+#[cfg(windows)]
+struct WatchSpec {
+    slots: Vec<WatchSlotSummary>,
+    output_ids: std::collections::HashSet<String>,
+    has_unresolved_outputs: bool,
+}
+
+#[cfg(windows)]
+struct MonitorProbeResult {
+    procs: Vec<super::app_discovery::ProcessEntry>,
+    default_render_id: Option<String>,
+    rebind_captures: bool,
+    rebind_outputs: bool,
+}
+
+/// Low-priority background watcher that owns ALL periodic OS probing (`CreateToolhelp32Snapshot`,
+/// Windows default playback endpoint COM queries, and `AudioPolicyConfig` process-tree pinning)
+/// completely off the real-time WASAPI render thread.
+///
+/// Sleeps on `recv_timeout(REBIND_TICK)` when idle and only pushes to the lock-free `rtrb` ring
+/// when a capture or output stream actually needs to open/reopen — so steady-state gameplay does
+/// zero process snapshots, zero COM RPCs, and zero allocations on the audio thread.
+#[cfg(windows)]
+struct BackgroundMonitor {
+    spec_tx: std::sync::mpsc::SyncSender<WatchSpec>,
+    result_rx: rtrb::Consumer<MonitorProbeResult>,
+}
+
+#[cfg(windows)]
+impl BackgroundMonitor {
+    fn spawn() -> Option<Self> {
+        use super::app_discovery::{
+            collect_app_tree_policy_pids, is_running, resolve_app_tree_pid, snapshot_processes,
+        };
+        use crate::domain::models::AudioSource;
+
+        let (spec_tx, spec_rx) = std::sync::mpsc::sync_channel::<WatchSpec>(4);
+        let (mut result_tx, result_rx) = rtrb::RingBuffer::new(4);
+        std::thread::Builder::new()
+            .name("audlink-rebind-watch".to_owned())
+            .spawn(move || {
+                crate::system::realtime::demote_background_thread();
+                let _ = wasapi::initialize_mta();
+                let enumerator = wasapi::DeviceEnumerator::new().ok();
+                let own_pid = std::process::id();
+                let mut current: Option<WatchSpec> = None;
+                let mut enforced: Vec<(usize, String, String)> = Vec::new();
+                let mut prev_sources: Vec<AudioSource> = Vec::new();
+
+                let enforce_policies =
+                    |spec: &WatchSpec,
+                     procs: &[super::app_discovery::ProcessEntry],
+                     default_now: Option<&str>,
+                     enforced: &mut Vec<(usize, String, String)>| {
+                        for (i, slot) in spec.slots.iter().enumerate() {
+                            let AudioSource::Application {
+                                process_name,
+                                pid,
+                                isolated_device_id: Some(dev_id),
+                                ..
+                            } = &slot.source
+                            else {
+                                continue;
+                            };
+                            if dev_id.is_empty()
+                                || spec.output_ids.contains(dev_id)
+                                || default_now == Some(dev_id.as_str())
+                            {
+                                continue;
+                            }
+                            let Some(root_pid) = slot.bound_pid.or_else(|| {
+                                resolve_app_tree_pid(procs, process_name, *pid, own_pid)
+                            }) else {
+                                continue;
+                            };
+                            let tree = collect_app_tree_policy_pids(procs, root_pid, own_pid);
+                            let mut missing_pids = Vec::new();
+                            let mut missing_entries = Vec::new();
+                            for (p, stem) in tree {
+                                if !enforced
+                                    .iter()
+                                    .any(|(idx, s, d)| *idx == i && s == &stem && d == dev_id)
+                                {
+                                    missing_pids.push(p);
+                                    missing_entries.push((i, stem, dev_id.clone()));
+                                }
+                            }
+                            if !missing_pids.is_empty()
+                                && app_routing::set_app_tree_output_endpoint(&missing_pids, dev_id)
+                                    .is_ok()
+                            {
+                                enforced.extend(missing_entries);
+                            }
+                        }
+                    };
+
+                loop {
+                    let wake_from_spec = match spec_rx.recv_timeout(REBIND_TICK) {
+                        Ok(mut spec) => {
+                            while let Ok(newer) = spec_rx.try_recv() {
+                                spec = newer;
+                            }
+                            // Clear cached policy stems for slots whose source changed or unbound.
+                            for (i, slot) in spec.slots.iter().enumerate() {
+                                if prev_sources.get(i) != Some(&slot.source)
+                                    || slot.bound_pid.is_none()
+                                {
+                                    enforced.retain(|(idx, _, _)| *idx != i);
+                                }
+                            }
+                            enforced.retain(|(idx, _, _)| *idx < spec.slots.len());
+                            prev_sources = spec.slots.iter().map(|s| s.source.clone()).collect();
+                            current = Some(spec);
+                            true
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => false,
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    };
+
+                    let Some(spec) = current.as_ref() else {
+                        continue;
+                    };
+
+                    let has_bound_system = spec
+                        .slots
+                        .iter()
+                        .any(|s| !s.unresolved && s.source == AudioSource::DefaultSystemLoopback);
+                    let has_isolated_app = spec.slots.iter().any(|s| {
+                        matches!(
+                            s.source,
+                            AudioSource::Application {
+                                isolated_device_id: Some(ref d),
+                                ..
+                            } if !d.is_empty()
+                        )
+                    });
+                    let has_bound_app = spec.slots.iter().any(|s| s.bound_pid.is_some());
+                    let has_unresolved_app = spec.slots.iter().any(|s| {
+                        s.unresolved && matches!(s.source, AudioSource::Application { .. })
+                    });
+                    let has_unresolved_non_app = spec.slots.iter().any(|s| {
+                        s.unresolved
+                            && !matches!(
+                                s.source,
+                                AudioSource::None | AudioSource::Application { .. }
+                            )
+                    });
+
+                    // On immediate spec updates (e.g. channel added/re-isolated), only enforce
+                    // process-tree policy pinning off-thread without triggering a redundant rebind.
+                    if wake_from_spec {
+                        if has_isolated_app {
+                            let default_now = enumerator.as_ref().and_then(|e| {
+                                e.get_default_device(wasapi::Direction::Render)
+                                    .and_then(|d| d.get_id())
+                                    .ok()
+                            });
+                            let procs = snapshot_processes();
+                            enforce_policies(spec, &procs, default_now.as_deref(), &mut enforced);
+                        }
+                        continue;
+                    }
+
+                    if !(has_bound_system
+                        || has_isolated_app
+                        || has_bound_app
+                        || has_unresolved_app
+                        || has_unresolved_non_app
+                        || spec.has_unresolved_outputs)
+                    {
+                        continue;
+                    }
+
+                    let default_now = if has_bound_system || has_isolated_app {
+                        enumerator.as_ref().and_then(|e| {
+                            e.get_default_device(wasapi::Direction::Render)
+                                .and_then(|d| d.get_id())
+                                .ok()
+                        })
+                    } else {
+                        None
+                    };
+
+                    let procs = if has_bound_app || has_unresolved_app || has_isolated_app {
+                        snapshot_processes()
+                    } else {
+                        Vec::new()
+                    };
+
+                    if has_isolated_app {
+                        enforce_policies(spec, &procs, default_now.as_deref(), &mut enforced);
+                    }
+
+                    let system_moved = has_bound_system
+                        && spec.slots.iter().any(|s| {
+                            !s.unresolved
+                                && s.source == AudioSource::DefaultSystemLoopback
+                                && s.bound_default_render_id != default_now
+                        });
+                    let app_exited = spec.slots.iter().any(|s| {
+                        matches!(
+                            (s.bound_pid, &s.source),
+                            (Some(pid), AudioSource::Application { process_name, .. })
+                                if !is_running(&procs, pid, process_name)
+                        )
+                    });
+                    let unresolved_app_ready = spec.slots.iter().any(|s| {
+                        s.unresolved
+                            && matches!(
+                                &s.source,
+                                AudioSource::Application { process_name, pid, .. }
+                                    if resolve_app_tree_pid(&procs, process_name, *pid, own_pid)
+                                        .is_some()
+                            )
+                    });
+                    let rebind_captures = system_moved
+                        || app_exited
+                        || unresolved_app_ready
+                        || has_unresolved_non_app;
+                    let rebind_outputs = spec.has_unresolved_outputs;
+
+                    if rebind_captures || rebind_outputs {
+                        let _ = result_tx.push(MonitorProbeResult {
+                            procs,
+                            default_render_id: default_now,
+                            rebind_captures,
+                            rebind_outputs,
+                        });
+                    }
+                }
+            })
+            .ok()?;
+        Some(Self { spec_tx, result_rx })
+    }
+
+    fn update_spec(
+        &self,
+        slots: &[CaptureSlot],
+        output_ids: &std::collections::HashSet<String>,
+        outputs: &[OutputSlot],
+    ) {
+        let spec = WatchSpec {
+            slots: slots
+                .iter()
+                .map(|s| WatchSlotSummary {
+                    source: s.source.clone(),
+                    bound_pid: s.pid,
+                    bound_default_render_id: s.bound_default_render_id.clone(),
+                    unresolved: s.unresolved(),
+                })
+                .collect(),
+            output_ids: output_ids.clone(),
+            has_unresolved_outputs: outputs.iter().any(|o| o.stream.is_none()),
+        };
+        let _ = self.spec_tx.try_send(spec);
+    }
+
+    fn pop_latest(&mut self) -> Option<MonitorProbeResult> {
+        let mut latest = None;
+        while let Ok(res) = self.result_rx.pop() {
+            latest = Some(res);
+        }
+        latest
+    }
 }
 
 #[cfg(windows)]
@@ -794,6 +1933,8 @@ impl CaptureSlot {
 struct OutputSlot {
     source: OutputSource,
     device_id: String,
+    device_is_virtual: bool,
+    is_virtual: bool,
     stream: Option<RenderStream>,
 }
 
@@ -801,10 +1942,14 @@ struct OutputSlot {
 struct RenderCtx {
     enumerator: wasapi::DeviceEnumerator,
     sample_rate: u32,
+    frames: usize,
     buffer_hns: i64,
     format: wasapi::WaveFormat,
     /// Endpoint id the primary (A1) stream plays on.
     primary_id: String,
+    /// All render endpoint ids AudLink currently outputs to (A1–B2 + custom mixes).
+    /// Loopback of any of these is refused so AudLink never captures its own mic or mix.
+    output_ids: std::collections::HashSet<String>,
 }
 
 #[cfg(windows)]
@@ -824,17 +1969,15 @@ fn open_primary(
         None => enumerator.get_default_device(Direction::Render),
     }
     .map_err(|e| e.to_string())?;
-    let mode = if config.exclusive_mode {
-        StreamMode::EventsExclusive {
-            period_hns: buffer_hns,
-        }
+    let stream = if config.exclusive_mode {
+        RenderStream::open_exclusive(&device, config.sample_rate, buffer_hns, true)?
     } else {
-        StreamMode::EventsShared {
+        let mode = StreamMode::EventsShared {
             autoconvert: true, // sets AUTOCONVERTPCM | SRC_DEFAULT_QUALITY
             buffer_duration_hns: buffer_hns,
-        }
+        };
+        RenderStream::open_shared(&device, format, mode).map_err(|e| e.to_string())?
     };
-    let stream = RenderStream::open(&device, format, mode).map_err(|e| e.to_string())?;
     let event = stream
         .client
         .set_get_eventhandle()
@@ -844,74 +1987,170 @@ fn open_primary(
 }
 
 #[cfg(windows)]
-fn open_output(ctx: &RenderCtx, device_id: &str) -> Option<RenderStream> {
-    let device = ctx.enumerator.get_device(device_id).ok()?;
+fn open_output(
+    ctx: &RenderCtx,
+    device_id: &str,
+    isolate_exclusive: bool,
+) -> (Option<RenderStream>, bool) {
+    let Ok(device) = ctx.enumerator.get_device(device_id) else {
+        return (None, false);
+    };
+    let device_is_virtual = device
+        .get_friendlyname()
+        .ok()
+        .is_some_and(|name| app_routing::classify_virtual_sink_name(&name).is_some());
+    // For virtual mic/mix sinks (e.g. `MicFX` on `CABLE In 16ch`), try PollingExclusive FIRST:
+    // Exclusive mode bypasses Windows `audiodg.exe` shared software mixing so Discord Entire-Screen
+    // Share (`VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK`) cannot capture the user's mic, while the
+    // virtual cable's Capture side (`CABLE Output`) still feeds Discord Voice Input cleanly!
+    if isolate_exclusive && device_is_virtual {
+        if let Ok(mut stream) =
+            RenderStream::open_exclusive(&device, ctx.sample_rate, ctx.buffer_hns, false)
+        {
+            let target_pad =
+                secondary_target_padding(ctx.sample_rate, ctx.frames, stream.buffer_size_frames);
+            stream.target_padding_frames = target_pad;
+            if stream.start_with_prefill(Some(target_pad)).is_ok() {
+                return (Some(stream), true);
+            }
+        }
+    }
     let mode = wasapi::StreamMode::PollingShared {
         autoconvert: true,
-        buffer_duration_hns: (ctx.buffer_hns * 4).max(300_000),
+        buffer_duration_hns: (ctx.buffer_hns * 4).max(200_000),
     };
-    let stream = RenderStream::open(&device, &ctx.format, mode).ok()?;
-    stream.start().ok()?;
-    Some(stream)
+    let stream = RenderStream::open_shared(&device, &ctx.format, mode)
+        .ok()
+        .and_then(|mut s| {
+            let target_pad =
+                secondary_target_padding(ctx.sample_rate, ctx.frames, s.buffer_size_frames);
+            s.target_padding_frames = target_pad;
+            s.start_with_prefill(Some(target_pad)).ok().map(|()| s)
+        });
+    (stream, device_is_virtual)
 }
 
-/// Opens one channel source; `None` = silent or unresolved right now. Loopback
-/// of the primary output endpoint is refused: it would feed the monitor mix back in.
+/// Opens one channel source; `None` = silent or unresolved right now.
+///
+/// - Loopback of ANY endpoint AudLink renders to (`ctx.output_ids`) is strictly refused
+///   so AudLink never captures its own mix or MicFX bus back into an input channel.
+/// - `AudioSource::Application` ALWAYS prefers per-process loopback (`open_include_process`)
+///   scoped strictly to that app's process tree (refusing `own_pid` and any ancestor),
+///   even when `isolated_device_id` is set via `AudioPolicyConfig`: that way the app stays
+///   isolated off speakers/System AND can never capture mic/other-app bleed from a shared
+///   virtual cable like `CABLE Input`. Endpoint loopback is only used as a fallback when
+///   the app IS running, `open_include_process` fails, and the sink is not an AudLink output.
+///
+/// Returns `(stream, bound pid, default render id System loopback was opened against)`.
 #[cfg(windows)]
 fn open_source(
     ctx: &RenderCtx,
     source: &crate::domain::models::AudioSource,
     procs: &[super::app_discovery::ProcessEntry],
-) -> Option<(super::process_loopback::CaptureStream, Option<u32>)> {
+    shared_isolated_sink: bool,
+) -> Option<(
+    super::process_loopback::CaptureStream,
+    Option<u32>,
+    Option<String>,
+)> {
     use super::process_loopback::CaptureStream;
     use crate::domain::models::AudioSource;
     use wasapi::Direction;
 
-    let open = |device: wasapi::Device| {
-        if device.get_id().ok().as_deref() == Some(ctx.primary_id.as_str()) {
+    let open_loopback_safe = |device: wasapi::Device| {
+        if device
+            .get_id()
+            .ok()
+            .is_some_and(|id| ctx.output_ids.contains(&id))
+        {
             return None;
         }
         CaptureStream::open_device(&device, ctx.sample_rate, ctx.buffer_hns).ok()
     };
     let stream = match source {
         AudioSource::None => None,
-        AudioSource::DefaultInput => {
-            open(ctx.enumerator.get_default_device(Direction::Capture).ok()?)
+        AudioSource::DefaultInput => CaptureStream::open_device(
+            &ctx.enumerator.get_default_device(Direction::Capture).ok()?,
+            ctx.sample_rate,
+            ctx.buffer_hns,
+        )
+        .ok(),
+        AudioSource::InputDevice { device_id } => CaptureStream::open_device(
+            &ctx.enumerator.get_device(device_id).ok()?,
+            ctx.sample_rate,
+            ctx.buffer_hns,
+        )
+        .ok(),
+        AudioSource::LoopbackDevice { device_id } => {
+            open_loopback_safe(ctx.enumerator.get_device(device_id).ok()?)
         }
-        AudioSource::InputDevice { device_id } | AudioSource::LoopbackDevice { device_id } => {
-            open(ctx.enumerator.get_device(device_id).ok()?)
+        AudioSource::DefaultSystemLoopback => {
+            // Process loopback (exclude-self) hears EVERY render endpoint, including per-app
+            // virtual sinks (Discord, games): prefer endpoint loopback of the OS default when
+            // it is separated from ALL AudLink outputs so neither AudLink nor isolated apps bleed.
+            let default_dev = ctx.enumerator.get_default_device(Direction::Render).ok();
+            let default_id = default_dev.as_ref().and_then(|d| d.get_id().ok());
+            let exclude_self = || CaptureStream::open_exclude_self(ctx.sample_rate).ok();
+            let stream = match choose_system_loopback_strategy_for_outputs(
+                default_id.as_deref(),
+                &ctx.output_ids,
+            ) {
+                SystemLoopbackStrategy::DefaultEndpointLoopback => default_dev
+                    .and_then(open_loopback_safe)
+                    .or_else(exclude_self),
+                SystemLoopbackStrategy::ExcludeSelfProcessLoopback => exclude_self(),
+            };
+            return stream.map(|s| (s, None, default_id));
         }
-        AudioSource::DefaultSystemLoopback => CaptureStream::open_exclude_self(ctx.sample_rate)
-            .ok()
-            .or_else(|| open(ctx.enumerator.get_default_device(Direction::Render).ok()?)),
         AudioSource::Application {
             process_name,
             pid,
             isolated_device_id,
             ..
         } => {
-            if let Some(dev_id) = isolated_device_id.as_deref().filter(|s| !s.is_empty()) {
-                if let Some(stream) = ctx.enumerator.get_device(dev_id).ok().and_then(open) {
-                    return Some((stream, None));
+            let own_pid = std::process::id();
+            let app_pid =
+                super::app_discovery::resolve_app_tree_pid(procs, process_name, *pid, own_pid)?;
+            if let Ok(stream) = CaptureStream::open_include_process(app_pid, ctx.sample_rate) {
+                return Some((stream, Some(app_pid), None));
+            }
+            // Fallback for older Windows or protected processes where process loopback fails:
+            // only capture the isolated virtual sink if the app is running, the sink is dedicated
+            // to this single channel (not shared quarantine), and it is not an AudLink output.
+            if !shared_isolated_sink {
+                if let Some(dev_id) = isolated_device_id.as_deref().filter(|s| !s.is_empty()) {
+                    if let Some(stream) = ctx
+                        .enumerator
+                        .get_device(dev_id)
+                        .ok()
+                        .and_then(open_loopback_safe)
+                    {
+                        return Some((stream, Some(app_pid), None));
+                    }
                 }
             }
-            let pid = super::app_discovery::resolve_pid(procs, process_name, *pid)?;
-            let stream = CaptureStream::open_include_process(pid, ctx.sample_rate).ok()?;
-            return Some((stream, Some(pid)));
+            return None;
         }
     };
-    stream.map(|s| (s, None))
+    stream.map(|s| (s, None, None))
 }
 
-/// Hot-rebinds capture slots to `state`: changed sources reopen immediately; on
-/// `tick`, unresolved sources are retried and app streams whose process exited
-/// are released so a relaunched app is picked up by name.
+/// Hot-rebinds capture slots to `state`: changed sources reopen immediately; when
+/// `prefetched` is supplied by `BackgroundMonitor`, uses those off-thread process &
+/// default-device snapshots with zero blocking `CreateToolhelp32Snapshot` calls on the audio thread.
 #[cfg(windows)]
-fn rebind_captures(slots: &mut [CaptureSlot], state: &MixerState, ctx: &RenderCtx, tick: bool) {
+fn rebind_captures(
+    slots: &mut [CaptureSlot],
+    state: &MixerState,
+    ctx: &RenderCtx,
+    tick: bool,
+    prefetched: Option<(&[super::app_discovery::ProcessEntry], Option<&str>)>,
+) -> bool {
     use super::app_discovery::{is_running, snapshot_processes};
     use crate::domain::models::AudioSource;
 
     let mut open_now = [false; crate::domain::models::MAX_CHANNELS];
+    let mut changed = false;
     for (i, slot) in slots.iter_mut().enumerate() {
         let want = state
             .channels
@@ -921,10 +2160,33 @@ fn rebind_captures(slots: &mut [CaptureSlot], state: &MixerState, ctx: &RenderCt
             slot.source = want.clone();
             slot.stream = None;
             slot.pid = None;
+            slot.bound_default_render_id = None;
             slot.queue.clear();
             open_now[i] = true;
+            changed = true;
         } else {
             open_now[i] = tick && slot.unresolved();
+        }
+    }
+    let bound_system =
+        |s: &CaptureSlot| s.stream.is_some() && s.source == AudioSource::DefaultSystemLoopback;
+    if tick && slots.iter().any(bound_system) {
+        let default_now = match prefetched {
+            Some((_, def)) => def.map(str::to_owned),
+            None => ctx
+                .enumerator
+                .get_default_device(wasapi::Direction::Render)
+                .and_then(|d| d.get_id())
+                .ok(),
+        };
+        for (i, slot) in slots.iter_mut().enumerate() {
+            if bound_system(slot) && slot.bound_default_render_id != default_now {
+                slot.stream = None;
+                slot.bound_default_render_id = None;
+                slot.queue.clear();
+                open_now[i] = true;
+                changed = true;
+            }
         }
     }
     let check_bound = tick && slots.iter().any(|s| s.pid.is_some());
@@ -932,55 +2194,118 @@ fn rebind_captures(slots: &mut [CaptureSlot], state: &MixerState, ctx: &RenderCt
         .iter()
         .zip(open_now)
         .any(|(s, o)| o && matches!(s.source, AudioSource::Application { .. }));
-    let procs = if check_bound || want_app {
-        snapshot_processes()
+    if !check_bound && !open_now.iter().any(|&o| o) {
+        return changed;
+    }
+    let owned_procs;
+    let procs: &[super::app_discovery::ProcessEntry] = if let Some((p, _)) = prefetched {
+        p
+    } else if check_bound || want_app {
+        owned_procs = snapshot_processes();
+        &owned_procs
     } else {
-        Vec::new()
+        &[]
     };
     for (i, slot) in slots.iter_mut().enumerate() {
         if let (true, Some(pid), AudioSource::Application { process_name, .. }) =
             (check_bound, slot.pid, &slot.source)
         {
-            if !is_running(&procs, pid, process_name) {
+            if !is_running(procs, pid, process_name) {
                 slot.stream = None;
                 slot.pid = None;
                 open_now[i] = true;
+                changed = true;
             }
         }
         if open_now[i] {
-            if let Some((stream, pid)) = open_source(ctx, &slot.source, &procs) {
+            let shared_sink = match &slot.source {
+                AudioSource::Application {
+                    isolated_device_id: Some(dev_id),
+                    ..
+                } if !dev_id.is_empty() => {
+                    state
+                        .channels
+                        .iter()
+                        .filter(|c| {
+                            matches!(
+                                &c.source,
+                                AudioSource::Application {
+                                    isolated_device_id: Some(other),
+                                    ..
+                                } if other == dev_id
+                            )
+                        })
+                        .count()
+                        > 1
+                }
+                _ => false,
+            };
+            if let Some((stream, pid, bound)) = open_source(ctx, &slot.source, procs, shared_sink) {
                 slot.stream = Some(stream);
                 slot.pid = pid;
+                slot.bound_default_render_id = bound;
+                changed = true;
             }
         }
     }
+    changed
 }
 
-/// Reconciles secondary outputs with `state`; new targets open now, failed ones on `tick`.
 #[cfg(windows)]
-fn rebind_outputs(outputs: &mut Vec<OutputSlot>, state: &MixerState, ctx: &RenderCtx, tick: bool) {
-    let targets = secondary_targets(state, &ctx.primary_id);
-    outputs.retain(|o| {
-        targets
+fn prefers_exclusive_isolation(source: OutputSource, state: &MixerState) -> bool {
+    match source {
+        OutputSource::Mix(id) => state
+            .custom_mixes
             .iter()
-            .any(|(s, d)| *s == o.source && *d == o.device_id)
-    });
-    for o in outputs.iter_mut().filter(|o| tick && o.stream.is_none()) {
-        o.stream = open_output(ctx, &o.device_id);
+            .any(|m| m.id == id && m.kind == MixKind::Virtual),
+        OutputSource::Bus(BananaBus::B2) => true,
+        OutputSource::Bus(_) => false,
+    }
+}
+
+/// Reconciles secondary outputs with `state`; preserves open WASAPI streams when
+/// a device merely switches source (zero-glitch listening switches), opens new
+/// targets immediately, and retries failed ones on `tick`.
+#[cfg(windows)]
+fn rebind_outputs(
+    outputs: &mut Vec<OutputSlot>,
+    state: &MixerState,
+    ctx: &RenderCtx,
+    telemetry: &EngineTelemetry,
+    tick: bool,
+) {
+    let targets = secondary_targets(state, &ctx.primary_id);
+    outputs.retain(|o| targets.iter().any(|(_, d)| *d == o.device_id));
+    for o in outputs.iter_mut() {
+        if let Some((source, _)) = targets.iter().find(|(_, d)| *d == o.device_id) {
+            o.source = *source;
+        }
+        let want_excl = prefers_exclusive_isolation(o.source, state);
+        if tick && o.stream.is_none() {
+            let (stream, dev_virt) = open_output(ctx, &o.device_id, want_excl);
+            o.stream = stream;
+            o.device_is_virtual = dev_virt;
+        }
+        o.is_virtual = is_virtual_output_source(o.source, state, o.device_is_virtual);
     }
     for (source, device_id) in targets {
-        if !outputs
-            .iter()
-            .any(|o| o.source == source && o.device_id == device_id)
-        {
-            let stream = open_output(ctx, &device_id);
+        if !outputs.iter().any(|o| o.device_id == device_id) {
+            let want_excl = prefers_exclusive_isolation(source, state);
+            let (stream, device_is_virtual) = open_output(ctx, &device_id, want_excl);
+            let is_virtual = is_virtual_output_source(source, state, device_is_virtual);
             outputs.push(OutputSlot {
                 source,
                 device_id,
+                device_is_virtual,
+                is_virtual,
                 stream,
             });
         }
     }
+    let any_virt_excl = outputs
+        .iter()
+        .any(|o| o.is_virtual && o.stream.as_ref().is_some_and(|s| s.exclusive));
+    telemetry.set_virtual_mic_isolated(any_virt_excl);
 }
 
 #[cfg(windows)]
@@ -991,13 +2316,12 @@ fn run_stream(
     mut state: MixerState,
     stop: &AtomicBool,
     xrun: &AtomicU64,
+    telemetry: &EngineTelemetry,
     meter_tx: &watch::Sender<MeterSnapshot>,
     init_tx: &std::sync::mpsc::Sender<std::result::Result<(), String>>,
     tap: &mut Option<super::recorder::RecorderTap>,
     extras: &BackendExtras,
 ) -> std::result::Result<(), String> {
-    use std::time::Instant;
-
     use crate::domain::models::{AudioSource, MAX_CHANNELS, MAX_CUSTOM_MIXES};
     use wasapi::{DeviceEnumerator, SampleType, WaveFormat};
 
@@ -1015,26 +2339,38 @@ fn run_stream(
         &format,
         buffer_hns,
     )?;
+    telemetry.set_primary(primary.wire_format.label(), primary.exclusive);
+    let primary_id = primary.device_id.clone();
+    let output_ids = collect_all_output_device_ids(&state, &primary_id);
     let mut ctx = RenderCtx {
         enumerator,
         sample_rate: sr,
+        frames,
         buffer_hns,
         format,
-        primary_id: primary.device_id.clone(),
+        primary_id,
+        output_ids,
     };
     let queue_cap = sr as usize / 5;
-    let jitter_target = (sr as usize / 50).max(frames * 2);
+    let (jitter_target, jitter_limit) = capture_jitter_limits(sr, frames, false);
+    let (loopback_target, loopback_limit) = loopback_jitter_limits(sr, frames);
+    let (low_lat_target, low_lat_limit) = capture_jitter_limits(sr, frames, true);
     let mut slots: Vec<CaptureSlot> = (0..MAX_CHANNELS)
         .map(|_| CaptureSlot {
             source: AudioSource::None,
             stream: None,
             pid: None,
+            bound_default_render_id: None,
             queue: JitterQueue::with_capacity(queue_cap),
         })
         .collect();
+    let mut bg_monitor = BackgroundMonitor::spawn();
     let mut outputs: Vec<OutputSlot> = Vec::with_capacity(4 + MAX_CUSTOM_MIXES);
-    rebind_captures(&mut slots, &state, &ctx, false);
-    rebind_outputs(&mut outputs, &state, &ctx, false);
+    let _ = rebind_captures(&mut slots, &state, &ctx, false, None);
+    rebind_outputs(&mut outputs, &state, &ctx, telemetry, false);
+    if let Some(mon) = bg_monitor.as_ref() {
+        mon.update_spec(&slots, &ctx.output_ids, &outputs);
+    }
     let _ = init_tx.send(Ok(()));
 
     let mut engine = AudioMixerEngine::with_config(config);
@@ -1047,15 +2383,30 @@ fn run_stream(
     let mut stream_l = vec![0.0f32; frames];
     let mut stream_r = vec![0.0f32; frames];
     let silent_buf = vec![0.0f32; frames];
-    let mut byte_buf: Vec<u8> = Vec::with_capacity(frames * 8);
-    let mut publish_counter = 0u32;
-    let mut next_tick = Instant::now() + REBIND_TICK;
+    // Pre-sized for worst-case underrun cushion + full stereo block: zero RT reallocations.
+    let mut byte_buf: Vec<u8> = Vec::with_capacity((frames * 4).max(2_048) * 8);
+    let init_primary_frames = primary.buffer_size_frames.max(frames);
+    let mut primary_byte_buf: Vec<u8> = Vec::with_capacity(init_primary_frames * 8);
+    // Pre-allocated meter snapshot scratch reused across ~30 Hz publishes (zero per-block allocs).
+    let mut meter_scratch = MeterSnapshot {
+        timestamp_ms: 0,
+        active: true,
+        channels: Vec::with_capacity(MAX_CHANNELS),
+        monitor_master: Default::default(),
+        stream_master: Default::default(),
+        custom_mix_meters: Vec::with_capacity(MAX_CUSTOM_MIXES),
+        master_spectrum: SpectrumData::default(),
+        selected_spectrum: SpectrumData::default(),
+    };
+    let publish_interval_samples = (sr as usize / 30).max(frames);
+    let mut publish_samples = 0usize;
 
     loop {
         if stop.load(Ordering::SeqCst) {
             break;
         }
-        // Drain latest mixer state without ever blocking, then hot-rebind.
+        let mut monitor_spec_dirty = false;
+        // Drain latest mixer state without ever blocking, then hot-rebind only what changed.
         let mut latest: Option<MixerState> = None;
         while let Ok(s) = consumer.pop() {
             latest = Some(s);
@@ -1063,6 +2414,7 @@ fn run_stream(
         if let Some(s) = latest {
             state = s;
             engine.set_state(&state);
+            let mut outputs_changed = false;
             if state.master.monitor.output_device_id != primary_req {
                 primary_req = state.master.monitor.output_device_id.clone();
                 // On failure keep playing on the current endpoint.
@@ -1073,27 +2425,80 @@ fn run_stream(
                     &ctx.format,
                     buffer_hns,
                 ) {
+                    outputs_changed = p.device_id != ctx.primary_id;
                     ctx.primary_id = p.device_id.clone();
+                    telemetry.set_primary(p.wire_format.label(), p.exclusive);
+                    let want_cap = p.buffer_size_frames.max(frames) * 8;
+                    if primary_byte_buf.capacity() < want_cap {
+                        primary_byte_buf.reserve(want_cap - primary_byte_buf.capacity());
+                    }
                     primary = p;
                     event = e;
                 }
             }
-            rebind_captures(&mut slots, &state, &ctx, false);
-            rebind_outputs(&mut outputs, &state, &ctx, false);
-        }
-        let now = Instant::now();
-        if now >= next_tick {
-            next_tick = now + REBIND_TICK;
-            if slots.iter().any(|s| s.unresolved() || s.pid.is_some())
-                || outputs.iter().any(|o| o.stream.is_none())
+            let next_output_ids = collect_all_output_device_ids(&state, &ctx.primary_id);
+            if next_output_ids != ctx.output_ids {
+                ctx.output_ids = next_output_ids;
+                outputs_changed = true;
+            }
+            if outputs_changed {
+                // Never keep a stale System strategy or a loopback of any active AudLink output.
+                for slot in slots
+                    .iter_mut()
+                    .filter(|s| rebind_on_outputs_change(&s.source, &ctx.output_ids))
+                {
+                    slot.stream = None;
+                    slot.pid = None;
+                    slot.bound_default_render_id = None;
+                    slot.queue.clear();
+                }
+            }
+            let any_source_changed = slots.iter().enumerate().any(|(i, slot)| {
+                let want = state
+                    .channels
+                    .get(i)
+                    .map_or(&AudioSource::None, |c| &c.source);
+                slot.source != *want
+            });
+            if (any_source_changed || outputs_changed)
+                && rebind_captures(&mut slots, &state, &ctx, outputs_changed, None)
             {
-                rebind_captures(&mut slots, &state, &ctx, true);
-                rebind_outputs(&mut outputs, &state, &ctx, true);
+                monitor_spec_dirty = true;
+            }
+            let prev_out_len = outputs.len();
+            let prev_unresolved = outputs.iter().filter(|o| o.stream.is_none()).count();
+            rebind_outputs(&mut outputs, &state, &ctx, telemetry, false);
+            if outputs_changed
+                || outputs.len() != prev_out_len
+                || outputs.iter().filter(|o| o.stream.is_none()).count() != prev_unresolved
+            {
+                monitor_spec_dirty = true;
+            }
+        }
+        // Lock-free poll for off-thread probe alerts (only arrives when something actually changed).
+        if let Some(probe) = bg_monitor.as_mut().and_then(BackgroundMonitor::pop_latest) {
+            if probe.rebind_captures
+                && rebind_captures(
+                    &mut slots,
+                    &state,
+                    &ctx,
+                    true,
+                    Some((&probe.procs, probe.default_render_id.as_deref())),
+                )
+            {
+                monitor_spec_dirty = true;
+            }
+            if probe.rebind_outputs {
+                let before = outputs.iter().filter(|o| o.stream.is_none()).count();
+                rebind_outputs(&mut outputs, &state, &ctx, telemetry, true);
+                if outputs.iter().filter(|o| o.stream.is_none()).count() != before {
+                    monitor_spec_dirty = true;
+                }
             }
         }
 
-        // Non-blocking capture drain; a dead stream becomes unresolved (retried on tick).
-        let drain_captures = |slots: &mut [CaptureSlot]| {
+        // Non-blocking capture drain; a dead stream becomes unresolved (notifies background monitor).
+        let drain_captures = |slots: &mut [CaptureSlot], dirty: &mut bool| {
             for slot in slots.iter_mut() {
                 if let Some(stream) = slot.stream.as_mut() {
                     if stream
@@ -1102,11 +2507,19 @@ fn run_stream(
                     {
                         slot.stream = None;
                         slot.pid = None;
+                        slot.bound_default_render_id = None;
+                        *dirty = true;
                     }
                 }
             }
         };
-        drain_captures(&mut slots);
+        drain_captures(&mut slots, &mut monitor_spec_dirty);
+        if monitor_spec_dirty {
+            if let Some(mon) = bg_monitor.as_ref() {
+                mon.update_spec(&slots, &ctx.output_ids, &outputs);
+            }
+            monitor_spec_dirty = false;
+        }
 
         match event.wait_for_event(200) {
             Ok(()) => {}
@@ -1120,13 +2533,16 @@ fn run_stream(
             Err(e) => return Err(e.to_string()),
         }
         // Pull packets that arrived while waiting on the render event so jitter stays minimal.
-        drain_captures(&mut slots);
+        drain_captures(&mut slots, &mut monitor_spec_dirty);
 
         let available = primary
             .client
             .get_available_space_in_frames()
             .map_err(|e| e.to_string())? as usize;
+        primary_byte_buf.clear();
         let mut written = 0usize;
+        let has_meter_subs = meter_tx.receiver_count() > 0;
+        let spectrum_hop = has_meter_subs.then_some(1_024);
         while written < available {
             if stop.load(Ordering::SeqCst) {
                 break;
@@ -1134,66 +2550,136 @@ fn run_stream(
             let n = (available - written).min(frames);
             let channel_count = state.channels.len().min(MAX_CHANNELS);
             for (i, slot) in slots.iter_mut().enumerate().take(channel_count) {
-                slot.queue
-                    .pop_into(&mut input_l[i][..n], &mut input_r[i][..n], jitter_target);
+                let low_lat = state
+                    .channels
+                    .get(i)
+                    .is_some_and(is_low_latency_mic_channel);
+                let (target, limit) = if low_lat {
+                    (low_lat_target, low_lat_limit)
+                } else if is_software_loopback_source(&slot.source) {
+                    (loopback_target, loopback_limit)
+                } else {
+                    (jitter_target, jitter_limit)
+                };
+                slot.queue.pop_into_with_limit(
+                    &mut input_l[i][..n],
+                    &mut input_r[i][..n],
+                    target,
+                    limit,
+                );
             }
             let inputs: [(&[f32], &[f32]); MAX_CHANNELS] =
                 std::array::from_fn(|i| (&input_l[i][..n], &input_r[i][..n]));
-            let snapshot = engine.process_block(
+            publish_samples += n;
+            let publish_now = has_meter_subs && publish_samples >= publish_interval_samples;
+            if publish_now {
+                publish_samples = 0;
+            }
+            engine.process_block_into(
                 &inputs[..channel_count],
                 &mut out_l[..n],
                 &mut out_r[..n],
                 &mut stream_l[..n],
                 &mut stream_r[..n],
+                spectrum_hop,
+                publish_now.then_some(&mut meter_scratch),
             );
             if let Some(tap) = tap.as_mut() {
-                tap.push_buses((&out_l[..n], &out_r[..n]), (&stream_l[..n], &stream_r[..n]));
+                let both = engine.both_output();
+                tap.push_mix_block(
+                    (&out_l[..n], &out_r[..n]),
+                    (&stream_l[..n], &stream_r[..n]),
+                    both,
+                    |id| engine.custom_mix_output(id),
+                );
             }
-            let (primary_audible, a2_source) =
-                resolve_dual_output_routing(&state.master, &ctx.primary_id);
-            for o in outputs.iter_mut() {
-                let Some(stream) = o.stream.as_ref() else {
+            let mut slot_meta = [(OutputSource::Bus(BananaBus::A2), false); 4 + MAX_CUSTOM_MIXES];
+            let mut secondary_feeds = [SecondaryFeed::Silent; 4 + MAX_CUSTOM_MIXES];
+            let slot_count = outputs.len().min(slot_meta.len());
+            for (k, o) in outputs.iter().take(slot_count).enumerate() {
+                slot_meta[k] = (o.source, o.is_virtual);
+            }
+            let primary_feed = resolve_listening_routing_into(
+                &state,
+                &ctx.primary_id,
+                &slot_meta[..slot_count],
+                &mut secondary_feeds[..slot_count],
+            );
+            for (idx, o) in outputs.iter_mut().enumerate() {
+                let Some(stream) = o.stream.as_mut() else {
                     continue;
                 };
-                let (l, r) = match o.source {
-                    OutputSource::Bus(BananaBus::A2) => match a2_source {
-                        SecondaryA2Source::IndependentA2 => engine.bus_output(BananaBus::A2),
-                        SecondaryA2Source::Audition => engine.audition_output(),
-                        SecondaryA2Source::Silent => (&silent_buf[..n], &silent_buf[..n]),
-                    },
-                    OutputSource::Bus(bus) => engine.bus_output(bus),
-                    OutputSource::Mix(id) => match engine.custom_mix_output(id) {
-                        Some(block) => block,
-                        None => continue,
+                let feed = secondary_feeds
+                    .get(idx)
+                    .copied()
+                    .unwrap_or(SecondaryFeed::Silent);
+                let (l, r) = match feed {
+                    SecondaryFeed::Silent => (&silent_buf[..n], &silent_buf[..n]),
+                    SecondaryFeed::Audition => engine.audition_output(),
+                    SecondaryFeed::Monitor => engine.bus_output(BananaBus::A1),
+                    SecondaryFeed::OwnSource => match o.source {
+                        OutputSource::Bus(bus) => engine.bus_output(bus),
+                        OutputSource::Mix(id) => match engine.custom_mix_output(id) {
+                            Some(block) => block,
+                            None => (&silent_buf[..n], &silent_buf[..n]),
+                        },
                     },
                 };
-                if stream.write_available(l, r, &mut byte_buf).is_err() {
+                if stream.write_paced(l, r, &mut byte_buf).is_err() {
                     o.stream = None;
+                    monitor_spec_dirty = true;
                 }
             }
-            if primary_audible {
-                engine.audition_into(&mut out_l[..n], &mut out_r[..n]);
-                interleave(&mut byte_buf, &out_l[..n], &out_r[..n]);
-            } else {
-                interleave(&mut byte_buf, &silent_buf[..n], &silent_buf[..n]);
+            match primary_feed {
+                PrimaryFeed::Audition => {
+                    engine.audition_into(&mut out_l[..n], &mut out_r[..n]);
+                    interleave_format_append(
+                        &mut primary_byte_buf,
+                        &out_l[..n],
+                        &out_r[..n],
+                        primary.wire_format,
+                    );
+                }
+                PrimaryFeed::OwnMonitor => {
+                    // `out_l`/`out_r` already carries A1 (`My Mix`) from `engine.process_block_into`.
+                    interleave_format_append(
+                        &mut primary_byte_buf,
+                        &out_l[..n],
+                        &out_r[..n],
+                        primary.wire_format,
+                    );
+                }
+                PrimaryFeed::Silent => {
+                    interleave_format_append(
+                        &mut primary_byte_buf,
+                        &silent_buf[..n],
+                        &silent_buf[..n],
+                        primary.wire_format,
+                    );
+                }
             }
-            primary
-                .render
-                .write_to_device(&byte_buf, None)
-                .map_err(|e| e.to_string())?;
             written += n;
 
-            publish_counter += 1;
-            if publish_counter >= 3 {
-                publish_counter = 0;
+            if publish_now {
                 meter_tx.send_if_modified(|current| {
-                    if meters_changed(current, &snapshot) {
-                        *current = snapshot;
+                    if meters_changed(current, &meter_scratch) {
+                        current.clone_from(&meter_scratch);
                         true
                     } else {
                         false
                     }
                 });
+            }
+        }
+        if !primary_byte_buf.is_empty() {
+            primary
+                .render
+                .write_to_device(&primary_byte_buf, None)
+                .map_err(|e| e.to_string())?;
+        }
+        if monitor_spec_dirty {
+            if let Some(mon) = bg_monitor.as_ref() {
+                mon.update_spec(&slots, &ctx.output_ids, &outputs);
             }
         }
     }
@@ -1269,6 +2755,57 @@ mod tests {
     }
 
     #[test]
+    fn system_loopback_uses_endpoint_only_when_default_is_separated_from_primary() {
+        use SystemLoopbackStrategy::*;
+        assert_eq!(
+            choose_system_loopback_strategy(Some("system-sink"), "headphones"),
+            DefaultEndpointLoopback
+        );
+        assert_eq!(
+            choose_system_loopback_strategy(Some("headphones"), "headphones"),
+            ExcludeSelfProcessLoopback
+        );
+        assert_eq!(
+            choose_system_loopback_strategy(None, "headphones"),
+            ExcludeSelfProcessLoopback
+        );
+        assert_eq!(
+            choose_system_loopback_strategy(Some(""), "headphones"),
+            ExcludeSelfProcessLoopback
+        );
+    }
+
+    #[test]
+    fn primary_change_rebinds_system_and_loopbacks_of_new_primary_only() {
+        use crate::domain::models::AudioSource;
+        let app = |isolated: Option<&str>| AudioSource::Application {
+            process_name: "Discord.exe".into(),
+            pid: None,
+            isolated_device_id: isolated.map(str::to_owned),
+            isolated_device_name: None,
+        };
+        let loopback = |id: &str| AudioSource::LoopbackDevice {
+            device_id: id.into(),
+        };
+        assert!(rebind_on_primary_change(
+            &AudioSource::DefaultSystemLoopback,
+            "hp"
+        ));
+        assert!(rebind_on_primary_change(&loopback("hp"), "hp"));
+        assert!(!rebind_on_primary_change(&loopback("speakers"), "hp"));
+        assert!(rebind_on_primary_change(&app(Some("hp")), "hp"));
+        assert!(!rebind_on_primary_change(&app(Some("discord-sink")), "hp"));
+        assert!(!rebind_on_primary_change(&app(None), "hp"));
+        assert!(!rebind_on_primary_change(&AudioSource::DefaultInput, "hp"));
+        assert!(!rebind_on_primary_change(
+            &AudioSource::InputDevice {
+                device_id: "hp".into()
+            },
+            "hp"
+        ));
+    }
+
+    #[test]
     fn dual_output_routing_switches_primary_secondary_both_and_voicemeeter() {
         let mut master = MasterBusState::default();
         master.a2.output_device_id = Some("speakers".into());
@@ -1339,6 +2876,7 @@ mod tests {
             }],
             monitor_master: MeterReading::default(),
             stream_master: MeterReading::default(),
+            custom_mix_meters: Vec::new(),
             master_spectrum: SpectrumData::default(),
             selected_spectrum: SpectrumData::default(),
         };
@@ -1442,5 +2980,395 @@ mod tests {
             })
             .expect("spawn COM STA regression thread");
         handle.join().expect("COM STA regression thread panicked");
+    }
+
+    #[test]
+    fn listening_routing_follows_active_mix_and_silences_other_physical_outputs() {
+        use crate::domain::models::{AuditionMode, CustomMixState};
+
+        let mut state = MixerState::empty();
+        state.master.dual_output_mirror_audition = true;
+        state.master.dual_output_mode = DualOutputMode::Primary;
+        state.master.monitor.output_device_id = Some("speakers".into());
+        state.master.stream.output_device_id = Some("focusrite".into()); // physical IEM on B1
+
+        let micfx_id = MixId::new_v4();
+        let hp_id = MixId::new_v4();
+        state.custom_mixes = vec![
+            CustomMixState {
+                id: micfx_id,
+                name: "MicFX".into(),
+                kind: MixKind::Virtual,
+                output_device_id: Some("vbcable".into()),
+                gain_db: 0.0,
+                muted: false,
+                color_accent: "#F97316".into(),
+            },
+            CustomMixState {
+                id: hp_id,
+                name: "Headphones".into(),
+                kind: MixKind::Hardware,
+                output_device_id: Some("usb-hp".into()),
+                gain_db: 0.0,
+                muted: false,
+                color_accent: "#8B5CF6".into(),
+            },
+        ];
+
+        let slots = [
+            (OutputSource::Bus(BananaBus::B1), false), // physical Focusrite
+            (OutputSource::Mix(micfx_id), true),       // virtual MicFX
+            (OutputSource::Mix(hp_id), false),         // physical USB Headphones
+        ];
+
+        // 1. Listening to My Mix (A1): primary plays, physical B1 & Headphones silent, virtual MicFX live.
+        state.master.audition_mode = AuditionMode::Monitor;
+        state.master.monitor_output_mix = OutputBus::Monitor;
+        state.master.audition_custom_mix_id = None;
+        assert_eq!(
+            resolve_listening_routing(&state, "speakers", &slots),
+            (
+                PrimaryFeed::Audition,
+                vec![
+                    SecondaryFeed::Silent,
+                    SecondaryFeed::OwnSource,
+                    SecondaryFeed::Silent,
+                ]
+            )
+        );
+
+        // 2. Listening to IEM (physical B1): primary (Speakers) silenced, Focusrite plays B1, virtual MicFX live.
+        state.master.audition_mode = AuditionMode::Stream;
+        state.master.monitor_output_mix = OutputBus::Stream;
+        assert_eq!(
+            resolve_listening_routing(&state, "speakers", &slots),
+            (
+                PrimaryFeed::Silent,
+                vec![
+                    SecondaryFeed::OwnSource,
+                    SecondaryFeed::OwnSource,
+                    SecondaryFeed::Silent,
+                ]
+            )
+        );
+
+        // 3. Listening to Both Mixes with physical B1 (Speakers + Focusrite IEM): BOTH play their own mixes
+        //    simultaneously, virtual MicFX keeps streaming, unrelated physical Headphones stay silent.
+        state.master.audition_mode = AuditionMode::Both;
+        state.master.monitor_output_mix = OutputBus::Monitor;
+        assert_eq!(
+            resolve_listening_routing(&state, "speakers", &slots),
+            (
+                PrimaryFeed::OwnMonitor,
+                vec![
+                    SecondaryFeed::OwnSource,
+                    SecondaryFeed::OwnSource,
+                    SecondaryFeed::Silent,
+                ]
+            )
+        );
+
+        // 3b. Listening to Both Mixes when B1 is virtual (e.g. OBS VB-Cable): primary plays combined Audition,
+        //     virtual B1 keeps streaming its own Stream mix.
+        let virtual_b1_slots = [
+            (OutputSource::Bus(BananaBus::B1), true),
+            (OutputSource::Mix(micfx_id), true),
+        ];
+        assert_eq!(
+            resolve_listening_routing(&state, "speakers", &virtual_b1_slots),
+            (
+                PrimaryFeed::Audition,
+                vec![SecondaryFeed::OwnSource, SecondaryFeed::OwnSource]
+            )
+        );
+
+        // 3c. Listening to Both Mixes with a 3rd physical A2 mirroring A1 + physical B1 on Focusrite:
+        //     A1 + A2 carry My Mix while Focusrite carries IEM.
+        state.master.a2.output_device_id = Some("desk-monitors".into());
+        state.master.dual_output_mode = DualOutputMode::Both;
+        let three_out_slots = [
+            (OutputSource::Bus(BananaBus::A2), false),
+            (OutputSource::Bus(BananaBus::B1), false),
+        ];
+        assert_eq!(
+            resolve_listening_routing(&state, "speakers", &three_out_slots),
+            (
+                PrimaryFeed::OwnMonitor,
+                vec![SecondaryFeed::Monitor, SecondaryFeed::OwnSource]
+            )
+        );
+        state.master.a2.output_device_id = None;
+        state.master.dual_output_mode = DualOutputMode::Primary;
+
+        // 4. Listening to Headphones (physical custom mix): primary & Focusrite silenced, Headphones plays, virtual MicFX live.
+        state.master.audition_custom_mix_id = Some(hp_id);
+        assert_eq!(
+            resolve_listening_routing(&state, "speakers", &slots),
+            (
+                PrimaryFeed::Silent,
+                vec![
+                    SecondaryFeed::Silent,
+                    SecondaryFeed::OwnSource,
+                    SecondaryFeed::OwnSource,
+                ]
+            )
+        );
+
+        // 5. Listening to virtual MicFX: primary previews MicFX, virtual MicFX keeps streaming, physical outs silent.
+        state.master.audition_custom_mix_id = Some(micfx_id);
+        assert_eq!(
+            resolve_listening_routing(&state, "speakers", &slots),
+            (
+                PrimaryFeed::Audition,
+                vec![
+                    SecondaryFeed::Silent,
+                    SecondaryFeed::OwnSource,
+                    SecondaryFeed::Silent,
+                ]
+            )
+        );
+
+        // 6. Voicemeeter mode (`dual_output_mirror_audition == false`): every output plays independently.
+        state.master.dual_output_mirror_audition = false;
+        assert_eq!(
+            resolve_listening_routing(&state, "speakers", &slots),
+            (
+                PrimaryFeed::Audition,
+                vec![
+                    SecondaryFeed::OwnSource,
+                    SecondaryFeed::OwnSource,
+                    SecondaryFeed::OwnSource,
+                ]
+            )
+        );
+    }
+
+    #[test]
+    fn secondary_targets_prioritizes_active_audition_mix_on_shared_device() {
+        use crate::domain::models::CustomMixState;
+
+        let mut state = MixerState::empty();
+        state.master.a2.output_device_id = Some("speakers".into());
+        let mix_id = MixId::new_v4();
+        state.custom_mixes.push(CustomMixState {
+            id: mix_id,
+            name: "Karaoke".into(),
+            kind: MixKind::Hardware,
+            output_device_id: Some("speakers".into()),
+            gain_db: 0.0,
+            muted: false,
+            color_accent: "#F97316".into(),
+        });
+        state.master.audition_custom_mix_id = Some(mix_id);
+        assert_eq!(
+            secondary_targets(&state, "focusrite"),
+            vec![(OutputSource::Mix(mix_id), "speakers".to_owned())]
+        );
+
+        // When Listening to Both Mixes and B1 + A2 share the same non-primary device, B1 wins.
+        state.master.audition_custom_mix_id = None;
+        state.master.audition_mode = crate::domain::models::AuditionMode::Both;
+        state.master.stream.output_device_id = Some("speakers".into());
+        assert_eq!(
+            secondary_targets(&state, "focusrite"),
+            vec![(OutputSource::Bus(BananaBus::B1), "speakers".to_owned())]
+        );
+    }
+
+    #[test]
+    fn all_outputs_loopback_exclusion_blocks_stream_and_custom_mix_outputs() {
+        use crate::domain::models::{AudioSource, CustomMixState};
+
+        let mut state = MixerState::empty();
+        state.master.monitor.output_device_id = Some("speakers".into());
+        state.master.stream.output_device_id = Some("focusrite".into());
+        state.custom_mixes.push(CustomMixState {
+            id: MixId::new_v4(),
+            name: "MicFX".into(),
+            kind: MixKind::Virtual,
+            output_device_id: Some("vbcable".into()),
+            gain_db: 0.0,
+            muted: false,
+            color_accent: "#F97316".into(),
+        });
+
+        let outputs = collect_all_output_device_ids(&state, "speakers");
+        assert!(outputs.contains("speakers"));
+        assert!(outputs.contains("focusrite"));
+        assert!(outputs.contains("vbcable"));
+
+        // If OS default playback is Focusrite (B1) or vbcable (MicFX), System must use ExcludeSelf.
+        assert_eq!(
+            choose_system_loopback_strategy_for_outputs(Some("focusrite"), &outputs),
+            SystemLoopbackStrategy::ExcludeSelfProcessLoopback
+        );
+        assert_eq!(
+            choose_system_loopback_strategy_for_outputs(Some("vbcable"), &outputs),
+            SystemLoopbackStrategy::ExcludeSelfProcessLoopback
+        );
+        assert_eq!(
+            choose_system_loopback_strategy_for_outputs(Some("clean-sys-sink"), &outputs),
+            SystemLoopbackStrategy::DefaultEndpointLoopback
+        );
+
+        let app_on_cable = AudioSource::Application {
+            process_name: "Spotify.exe".into(),
+            pid: None,
+            isolated_device_id: Some("vbcable".into()),
+            isolated_device_name: None,
+        };
+        assert!(rebind_on_outputs_change(&app_on_cable, &outputs));
+        assert!(rebind_on_outputs_change(
+            &AudioSource::LoopbackDevice {
+                device_id: "focusrite".into()
+            },
+            &outputs
+        ));
+    }
+
+    #[test]
+    fn low_latency_mic_jitter_limits_bypass_20ms_cushion() {
+        use crate::domain::models::{ChannelConfig, ChannelState};
+
+        let (norm_target, norm_limit) = capture_jitter_limits(48_000, 256, false);
+        let (low_target, low_limit) = capture_jitter_limits(48_000, 256, true);
+        assert!(norm_target >= 960, "normal cushion should be ~20 ms");
+        assert!(
+            low_target <= 256 && low_limit < norm_target && low_limit < norm_limit,
+            "low-latency mic path must drop well below normal 20 ms cushion: target={low_target}, limit={low_limit}"
+        );
+
+        let mut ch = ChannelState::from_config(
+            ChannelConfig {
+                name: "Mic".into(),
+                kind: ChannelKind::Mic,
+                input_device_id: None,
+                color_accent: None,
+                source: None,
+            },
+            0,
+        );
+        assert!(!is_low_latency_mic_channel(&ch));
+        ch.dsp_chain.anti_feedback.enabled = true;
+        ch.dsp_chain.anti_feedback.low_latency_mic = true;
+        assert!(is_low_latency_mic_channel(&ch));
+        ch.dsp_chain.dsp_bypass = true;
+        assert!(!is_low_latency_mic_channel(&ch));
+    }
+
+    #[test]
+    fn interleave_format_encodes_all_exclusive_wire_formats_safely() {
+        let l = [1.0f32, -1.0, 0.0, f32::NAN];
+        let r = [-0.5f32, 2.0, 0.5, f32::INFINITY];
+        let mut buf = Vec::new();
+
+        interleave_format(&mut buf, &l, &r, RenderWireFormat::F32);
+        assert_eq!(buf.len(), 4 * 8);
+        assert_eq!(f32::from_le_bytes(buf[0..4].try_into().unwrap()), 1.0);
+        assert_eq!(f32::from_le_bytes(buf[24..28].try_into().unwrap()), 0.0); // NaN -> 0
+
+        interleave_format(&mut buf, &l, &r, RenderWireFormat::I32);
+        assert_eq!(buf.len(), 4 * 8);
+        assert_eq!(
+            i32::from_le_bytes(buf[0..4].try_into().unwrap()),
+            2_147_483_647
+        );
+
+        interleave_format(&mut buf, &l, &r, RenderWireFormat::I24In32);
+        assert_eq!(buf.len(), 4 * 8);
+        assert_eq!(
+            i32::from_le_bytes(buf[0..4].try_into().unwrap()),
+            8_388_607 << 8
+        );
+
+        interleave_format(&mut buf, &l, &r, RenderWireFormat::I24Packed);
+        assert_eq!(buf.len(), 4 * 6);
+        assert_eq!(&buf[0..3], &8_388_607i32.to_le_bytes()[..3]);
+
+        interleave_format(&mut buf, &l, &r, RenderWireFormat::I16);
+        assert_eq!(buf.len(), 4 * 4);
+        assert_eq!(i16::from_le_bytes(buf[0..2].try_into().unwrap()), 32_767);
+        assert_eq!(i16::from_le_bytes(buf[6..8].try_into().unwrap()), 32_767); // 2.0 clamped
+        assert_eq!(i16::from_le_bytes(buf[12..14].try_into().unwrap()), 0); // NaN -> 0
+    }
+
+    #[test]
+    fn secondary_write_plan_paces_crystal_drift_and_caps_latency() {
+        let buf = 1_440; // 30 ms @ 48 kHz
+        let block = 256;
+        let target = secondary_target_padding(48_000, block, buf);
+        assert_eq!(target, 512, "target padding should anchor near ~10.7 ms");
+
+        // Sweet spot (padding == target): exact passthrough, zero slip.
+        let steady = compute_secondary_write_plan(target, buf, block, target);
+        assert_eq!(steady.prepend_decay, 0);
+        assert_eq!(steady.skip_head, 0);
+        assert_eq!(steady.copy_frames, block);
+        assert_eq!(steady.repeat_tail, 0);
+
+        // Complete underrun (padding == 0): prepends smooth cushion so DAC immediately recovers headroom.
+        let dry = compute_secondary_write_plan(0, buf, block, target);
+        assert_eq!(dry.prepend_decay, target - block);
+        assert_eq!(dry.copy_frames, block);
+        assert!(dry.total_frames() <= buf);
+
+        // Fast secondary crystal (padding dipping below min_pad): slips +1 sample before underrun.
+        let fast = compute_secondary_write_plan(120, buf, block, target);
+        assert_eq!(fast.prepend_decay, 0);
+        assert_eq!(fast.copy_frames, block);
+        assert_eq!(fast.repeat_tail, 1);
+
+        // Slow secondary crystal (padding drifting past target + block): drops 1 sample gently.
+        let slow = compute_secondary_write_plan(target + block + 32, buf, block, target);
+        assert_eq!(slow.prepend_decay, 0);
+        assert_eq!(slow.skip_head, 0);
+        assert_eq!(slow.copy_frames, block - 1);
+        assert_eq!(slow.repeat_tail, 0);
+
+        // Severe OS stall spike (padding near full): trims aggressively while never overflowing available.
+        let full = compute_secondary_write_plan(buf - 100, buf, block, target);
+        assert!(full.skip_head > 0);
+        assert!(full.total_frames() <= 100);
+    }
+
+    #[test]
+    fn loopback_jitter_limits_tighter_than_usb_mic_and_drift_trims_gently() {
+        let (usb_target, usb_limit) = capture_jitter_limits(48_000, 256, false);
+        let (loop_target, loop_limit) = loopback_jitter_limits(48_000, 256);
+        assert!(
+            loop_target < usb_target && loop_limit < usb_limit,
+            "software loopback should use tighter latency bounds than USB mic: loop=({loop_target},{loop_limit}) usb=({usb_target},{usb_limit})"
+        );
+        assert!(is_software_loopback_source(
+            &crate::domain::models::AudioSource::DefaultSystemLoopback
+        ));
+        assert!(!is_software_loopback_source(
+            &crate::domain::models::AudioSource::DefaultInput
+        ));
+
+        // Primed JitterQueue slightly above `target + block` trims 1 sample per block gently.
+        let mut q = JitterQueue::with_capacity(4_096);
+        let target = 64;
+        let limit = 256;
+        let mut out_l = [0.0f32; 32];
+        let mut out_r = [0.0f32; 32];
+        for i in 0..120 {
+            q.l.push_back(i as f32);
+            q.r.push_back(i as f32);
+        }
+        q.pop_into_with_limit(&mut out_l, &mut out_r, target, limit);
+        assert!(q.primed);
+        assert_eq!(q.l.len(), 88); // first priming block pops 32 without drift trim
+                                   // Push 32 more -> len = 120 (> target + 32 = 96), already primed -> trims 1 + pops 32.
+        for i in 0..32 {
+            q.l.push_back(i as f32);
+            q.r.push_back(i as f32);
+        }
+        q.pop_into_with_limit(&mut out_l, &mut out_r, target, limit);
+        assert_eq!(
+            q.l.len(),
+            87,
+            "primed queue above target+block must gently shed 1 sample per block"
+        );
     }
 }

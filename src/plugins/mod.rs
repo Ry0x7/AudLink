@@ -2,7 +2,8 @@
 //!
 //! Threading model:
 //! - Instances are created, reconfigured and destroyed on control threads (`sync_state`).
-//! - The audio thread reaches them through [`PluginRack::try_process`], which uses
+//! - The audio thread reaches them through [`PluginRack::try_process_channel`] (or
+//!   [`PluginRack::try_process`]), which checks an atomic active count first and uses
 //!   `try_lock`: it never blocks, and plugins are bypassed for one block if a control
 //!   operation briefly holds the rack.
 //! - Editors run on one dedicated STA GUI thread ([`editor_window`]); an editor is always
@@ -14,9 +15,11 @@ pub mod scanner;
 pub mod vst2;
 pub mod vst3;
 
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use parking_lot::{Mutex, MutexGuard};
+use tracing::warn;
 use uuid::Uuid;
 
 use crate::domain::models::{
@@ -96,6 +99,7 @@ pub(crate) fn plugin_error(path: &str, msg: impl std::fmt::Display) -> AudLinkEr
 struct RackEntry {
     channel_id: ChannelId,
     slot: PluginSlotState,
+    enabled: Arc<AtomicBool>,
     instance: Box<dyn PluginInstance>,
 }
 
@@ -103,7 +107,8 @@ struct RackEntry {
 #[derive(Default)]
 pub struct PluginRack {
     entries: Mutex<Vec<RackEntry>>,
-    max_block: std::sync::atomic::AtomicUsize,
+    max_block: AtomicUsize,
+    active_count: AtomicUsize,
 }
 
 /// Audio-thread view of the rack for one block.
@@ -112,18 +117,62 @@ pub struct RackGuard<'a> {
     max_block: usize,
 }
 
+fn process_channel_entries(
+    entries: &mut [RackEntry],
+    max_block: usize,
+    channel_id: ChannelId,
+    left: &mut [f32],
+    right: &mut [f32],
+) {
+    let n = left.len().min(right.len());
+    for entry in entries
+        .iter_mut()
+        .filter(|e| e.channel_id == channel_id && e.enabled.load(Ordering::Acquire))
+    {
+        let mut start = 0;
+        while start < n {
+            let end = (start + max_block).min(n);
+            entry
+                .instance
+                .process(&mut left[start..end], &mut right[start..end]);
+            start = end;
+        }
+        sanitize_block(&mut left[..n]);
+        sanitize_block(&mut right[..n]);
+    }
+}
+
 impl PluginRack {
-    /// Non-blocking: `None` when empty or when a control operation holds the rack.
+    /// Lock-free check: `true` when at least one loaded plugin slot is enabled.
+    #[inline]
+    pub fn has_active_plugins(&self) -> bool {
+        self.active_count.load(Ordering::Acquire) > 0
+    }
+
+    /// Non-blocking: `None` when inactive/empty or when a control operation holds the rack.
     pub fn try_process(&self) -> Option<RackGuard<'_>> {
+        if !self.has_active_plugins() {
+            return None;
+        }
         let entries = self.entries.try_lock()?;
         if entries.is_empty() {
             return None;
         }
-        let max_block = self
-            .max_block
-            .load(std::sync::atomic::Ordering::Relaxed)
-            .max(1);
+        let max_block = self.max_block.load(Ordering::Relaxed).max(1);
         Some(RackGuard { entries, max_block })
+    }
+
+    /// Lock-free bypass when no plugins are enabled; otherwise acquires `try_lock` strictly
+    /// around `channel_id`'s enabled slots (never blocks the audio thread).
+    pub fn try_process_channel(&self, channel_id: ChannelId, left: &mut [f32], right: &mut [f32]) {
+        if !self.has_active_plugins() {
+            return;
+        }
+        let Some(mut entries) = self.entries.try_lock() else {
+            return;
+        };
+        let max_block = self.max_block.load(Ordering::Relaxed).max(1);
+        process_channel_entries(&mut entries, max_block, channel_id, left, right);
     }
 
     pub fn len(&self) -> usize {
@@ -138,42 +187,79 @@ impl PluginRack {
 impl RackGuard<'_> {
     /// Runs `channel_id`'s enabled slots in chain order (chunked to `max_block`).
     pub fn process(&mut self, channel_id: ChannelId, left: &mut [f32], right: &mut [f32]) {
-        let n = left.len().min(right.len());
-        for entry in self
-            .entries
-            .iter_mut()
-            .filter(|e| e.channel_id == channel_id && e.slot.enabled)
-        {
-            let mut start = 0;
-            while start < n {
-                let end = (start + self.max_block).min(n);
-                entry
-                    .instance
-                    .process(&mut left[start..end], &mut right[start..end]);
-                start = end;
+        process_channel_entries(&mut self.entries, self.max_block, channel_id, left, right);
+    }
+}
+
+struct AppliedSlot {
+    channel_id: ChannelId,
+    slot: PluginSlotState,
+    /// Shared with the live `RackEntry` when loaded; `None` for unloaded bypassed/skipped slots.
+    enabled: Option<Arc<AtomicBool>>,
+}
+
+fn slots_exact_match(state: &MixerState, applied: &[AppliedSlot]) -> bool {
+    let mut iter = applied.iter();
+    for ch in &state.channels {
+        for slot in &ch.plugins {
+            match iter.next() {
+                Some(a) if a.channel_id == ch.id && a.slot == *slot => {}
+                _ => return false,
             }
-            sanitize_block(&mut left[..n]);
-            sanitize_block(&mut right[..n]);
         }
     }
+    iter.next().is_none()
+}
+
+fn slot_matches_except_enabled(a: &PluginSlotState, b: &PluginSlotState) -> bool {
+    let PluginSlotState {
+        slot_id,
+        plugin_id,
+        name,
+        format,
+        path,
+        enabled: _,
+        parameters,
+    } = a;
+    *slot_id == b.slot_id
+        && *plugin_id == b.plugin_id
+        && *name == b.name
+        && *format == b.format
+        && *path == b.path
+        && *parameters == b.parameters
+}
+
+/// True when only `enabled` flags changed and every newly-enabled slot is already loaded.
+fn can_toggle_atomically(state: &MixerState, applied: &[AppliedSlot]) -> bool {
+    let mut iter = applied.iter();
+    for ch in &state.channels {
+        for slot in &ch.plugins {
+            match iter.next() {
+                Some(a)
+                    if a.channel_id == ch.id
+                        && slot_matches_except_enabled(&a.slot, slot)
+                        && (!slot.enabled || a.enabled.is_some()) => {}
+                _ => return false,
+            }
+        }
+    }
+    iter.next().is_none()
 }
 
 /// Owns the plugin rack, reconciles it with `MixerState`, and drives editor windows.
 pub struct PluginHostManager {
     rack: Arc<PluginRack>,
     format: Mutex<(u32, u32)>,
-    /// Last applied (channel, slot) list; skips work when unchanged.
-    applied: Mutex<Vec<(ChannelId, PluginSlotState)>>,
+    /// Last applied slots plus their atomic bypass flags; avoids allocations and rack locking on fast paths.
+    applied: Mutex<Vec<AppliedSlot>>,
     editors: OnceLock<std::result::Result<editor_window::EditorThread, String>>,
 }
 
 impl PluginHostManager {
     pub fn new(sample_rate: u32, max_block: u32) -> Self {
         let rack = Arc::new(PluginRack::default());
-        rack.max_block.store(
-            max_block.max(1) as usize,
-            std::sync::atomic::Ordering::Relaxed,
-        );
+        rack.max_block
+            .store(max_block.max(1) as usize, Ordering::Relaxed);
         Self {
             rack,
             format: Mutex::new((sample_rate.max(1), max_block.max(1))),
@@ -196,34 +282,111 @@ impl PluginHostManager {
         self.rack.len()
     }
 
-    /// Loads new slots, drops removed ones and applies enable/param/order changes.
-    /// All new instances load before the rack changes: on error nothing is modified.
+    /// Loads new enabled slots, drops removed ones and applies enable/param/order changes.
+    /// Zero allocations when plugin slots are unchanged; zero rack-lock contention when only
+    /// `enabled` flags toggle on loaded instances. On error nothing is modified.
     pub fn sync_state(&self, state: &MixerState) -> Result<()> {
+        self.sync_state_inner(state, false).map(|_| ())
+    }
+
+    /// Like [`Self::sync_state`], but loads each slot independently so one failing plugin
+    /// logs a warning and is skipped instead of aborting the rest of the mixer restore.
+    /// Returns `(channel_id, slot_id, error)` for any slot that failed to load.
+    pub fn sync_state_resilient(&self, state: &MixerState) -> Vec<(ChannelId, Uuid, String)> {
+        self.sync_state_inner(state, true).unwrap_or_default()
+    }
+
+    fn sync_state_inner(
+        &self,
+        state: &MixerState,
+        resilient: bool,
+    ) -> Result<Vec<(ChannelId, Uuid, String)>> {
+        let mut applied = self.applied.lock();
+        if slots_exact_match(state, &applied) {
+            return Ok(Vec::new());
+        }
+        if can_toggle_atomically(state, &applied) {
+            let mut active = 0usize;
+            let mut idx = 0usize;
+            for ch in &state.channels {
+                for slot in &ch.plugins {
+                    let entry = &mut applied[idx];
+                    entry.slot.enabled = slot.enabled;
+                    if let Some(flag) = &entry.enabled {
+                        flag.store(slot.enabled, Ordering::Release);
+                        if slot.enabled {
+                            active += 1;
+                        }
+                    }
+                    idx += 1;
+                }
+            }
+            self.rack.active_count.store(active, Ordering::Release);
+            return Ok(Vec::new());
+        }
+
         let desired: Vec<(ChannelId, PluginSlotState)> = state
             .channels
             .iter()
             .flat_map(|ch| ch.plugins.iter().map(move |s| (ch.id, s.clone())))
             .collect();
-        let mut applied = self.applied.lock();
-        if *applied == desired {
-            return Ok(());
-        }
         let (sr, block) = *self.format.lock();
 
-        let loaded: Vec<Uuid> = applied.iter().map(|(_, s)| s.slot_id).collect();
+        let loaded_ids: Vec<Uuid> = applied
+            .iter()
+            .filter(|a| a.enabled.is_some())
+            .map(|a| a.slot.slot_id)
+            .collect();
         let mut fresh = Vec::new();
-        for (channel_id, slot) in desired.iter().filter(|(_, s)| !loaded.contains(&s.slot_id)) {
-            let mut instance = load_plugin(slot.format, &slot.path, &slot.plugin_id, sr, block)?;
-            for p in &slot.parameters {
-                instance.set_parameter(p.id, p.normalized);
+        let mut failures = Vec::new();
+        for (channel_id, slot) in desired
+            .iter()
+            .filter(|(_, s)| s.enabled && !loaded_ids.contains(&s.slot_id))
+        {
+            // Load on the dedicated STA plugin GUI thread so JUCE / VST3 / VST2 plugins
+            // register their message manager and COM objects on the exact thread that hosts editors.
+            let fmt = slot.format;
+            let path = slot.path.clone();
+            let plugin_id = slot.plugin_id.clone();
+            let params = slot.parameters.clone();
+            let load_res = match self.editor_thread() {
+                Ok(gui) => match gui.run_on_gui(move || {
+                    let mut instance = load_plugin(fmt, &path, &plugin_id, sr, block)?;
+                    for p in &params {
+                        instance.set_parameter(p.id, p.normalized);
+                    }
+                    Ok(instance)
+                }) {
+                    Ok(inner) => inner,
+                    Err(err) => Err(err),
+                },
+                Err(err) => Err(err),
+            };
+            match load_res {
+                Ok(instance) => {
+                    fresh.push(RackEntry {
+                        channel_id: *channel_id,
+                        slot: slot.clone(),
+                        enabled: Arc::new(AtomicBool::new(slot.enabled)),
+                        instance,
+                    });
+                }
+                Err(err) if resilient => {
+                    warn!(
+                        channel_id = %channel_id,
+                        slot_id = %slot.slot_id,
+                        plugin = %slot.name,
+                        path = %slot.path,
+                        "skipping failing plugin slot during restore: {err}"
+                    );
+                    failures.push((*channel_id, slot.slot_id, err.to_string()));
+                }
+                Err(err) => return Err(err),
             }
-            fresh.push(RackEntry {
-                channel_id: *channel_id,
-                slot: slot.clone(),
-                instance,
-            });
         }
 
+        let mut next_applied = Vec::with_capacity(desired.len());
+        let mut active = 0usize;
         let removed: Vec<RackEntry> = {
             let mut entries = self.rack.entries.lock();
             let mut pool: Vec<RackEntry> = entries.drain(..).chain(fresh).collect();
@@ -237,32 +400,85 @@ impl PluginHostManager {
                         }
                     }
                     e.channel_id = *channel_id;
+                    e.enabled.store(slot.enabled, Ordering::Release);
+                    let flag = Arc::clone(&e.enabled);
                     e.slot = slot.clone();
+                    if slot.enabled {
+                        active += 1;
+                    }
                     entries.push(e);
+                    next_applied.push(AppliedSlot {
+                        channel_id: *channel_id,
+                        slot: slot.clone(),
+                        enabled: Some(flag),
+                    });
+                } else {
+                    next_applied.push(AppliedSlot {
+                        channel_id: *channel_id,
+                        slot: slot.clone(),
+                        enabled: None,
+                    });
                 }
             }
+            self.rack.active_count.store(active, Ordering::Release);
             pool
         };
         for e in &removed {
             let _ = self.close_plugin_editor(e.slot.slot_id);
         }
-        drop(removed);
-        *applied = desired;
-        Ok(())
+        if !removed.is_empty() {
+            if let Some(Ok(gui)) = self.editors.get() {
+                let _ = gui.run_on_gui(move || drop(removed));
+            } else {
+                drop(removed);
+            }
+        }
+        *applied = next_applied;
+        Ok(failures)
     }
 
     /// Re-activates every instance for a new engine format (control rate).
     pub fn set_format(&self, sample_rate: u32, max_block: u32) -> Result<()> {
         let fmt = (sample_rate.max(1), max_block.max(1));
         *self.format.lock() = fmt;
-        let mut entries = self.rack.entries.lock();
-        self.rack
-            .max_block
-            .store(fmt.1 as usize, std::sync::atomic::Ordering::Relaxed);
-        for e in entries.iter_mut() {
-            e.instance.set_format(fmt.0, fmt.1)?;
-        }
-        Ok(())
+        self.rack.max_block.store(fmt.1 as usize, Ordering::Relaxed);
+        let mut parked: Vec<RackEntry> = {
+            let mut entries = self.rack.entries.lock();
+            if entries.is_empty() {
+                return Ok(());
+            }
+            self.rack.active_count.store(0, Ordering::Release);
+            std::mem::take(&mut *entries)
+        };
+        let (reconfigured, outcome) = if let Some(Ok(gui)) = self.editors.get() {
+            let (sr, blk) = fmt;
+            gui.run_on_gui(move || {
+                let mut res = Ok(());
+                for e in &mut parked {
+                    if let Err(err) = e.instance.set_format(sr, blk) {
+                        res = Err(err);
+                        break;
+                    }
+                }
+                (parked, res)
+            })?
+        } else {
+            let mut res = Ok(());
+            for e in &mut parked {
+                if let Err(err) = e.instance.set_format(fmt.0, fmt.1) {
+                    res = Err(err);
+                    break;
+                }
+            }
+            (parked, res)
+        };
+        let active = reconfigured
+            .iter()
+            .filter(|e| e.enabled.load(Ordering::Acquire))
+            .count();
+        *self.rack.entries.lock() = reconfigured;
+        self.rack.active_count.store(active, Ordering::Release);
+        outcome
     }
 
     /// Current parameter values of a live slot.
@@ -309,17 +525,18 @@ impl PluginHostManager {
 
 impl Drop for PluginHostManager {
     fn drop(&mut self) {
-        let ids: Vec<Uuid> = self
-            .rack
-            .entries
-            .lock()
-            .iter()
-            .map(|e| e.slot.slot_id)
-            .collect();
-        for id in ids {
-            let _ = self.close_plugin_editor(id);
+        let entries: Vec<RackEntry> = {
+            self.rack.active_count.store(0, Ordering::Release);
+            std::mem::take(&mut *self.rack.entries.lock())
+        };
+        for e in &entries {
+            let _ = self.close_plugin_editor(e.slot.slot_id);
         }
-        self.rack.entries.lock().clear();
+        if !entries.is_empty() {
+            if let Some(Ok(gui)) = self.editors.get() {
+                let _ = gui.run_on_gui(move || drop(entries));
+            }
+        }
     }
 }
 
@@ -333,4 +550,120 @@ pub(crate) fn c_buf_to_string(buf: &[u8]) -> String {
 pub(crate) fn utf16_buf_to_string(buf: &[u16]) -> String {
     let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
     String::from_utf16_lossy(&buf[..end]).trim().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct GainPlugin(f32);
+
+    impl PluginInstance for GainPlugin {
+        fn name(&self) -> &str {
+            "Gain"
+        }
+        fn process(&mut self, left: &mut [f32], right: &mut [f32]) {
+            for s in left.iter_mut().chain(right.iter_mut()) {
+                *s *= self.0;
+            }
+        }
+        fn set_format(&mut self, _sample_rate: u32, _max_block: u32) -> Result<()> {
+            Ok(())
+        }
+        fn parameters(&mut self) -> Vec<PluginParamValue> {
+            Vec::new()
+        }
+        fn set_parameter(&mut self, _index: u32, _normalized: f32) {}
+        fn editor(&mut self) -> Option<Box<dyn PluginEditor>> {
+            None
+        }
+    }
+
+    fn slot(name: &str, path: &str, enabled: bool) -> PluginSlotState {
+        PluginSlotState {
+            slot_id: Uuid::new_v4(),
+            plugin_id: format!("vst3:{name}"),
+            name: name.into(),
+            format: PluginFormat::Vst3,
+            path: path.into(),
+            enabled,
+            parameters: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn atomic_toggle_and_unchanged_sync_avoid_rack_lock_contention() {
+        let host = PluginHostManager::new(48_000, 256);
+        let mut state = MixerState::default_studio();
+        let ch_id = state.channels[0].id;
+        let other_id = state.channels[1].id;
+        let s = slot("Gain", "synthetic://gain", true);
+        let flag = Arc::new(AtomicBool::new(true));
+
+        host.rack.entries.lock().push(RackEntry {
+            channel_id: ch_id,
+            slot: s.clone(),
+            enabled: Arc::clone(&flag),
+            instance: Box::new(GainPlugin(0.5)),
+        });
+        host.rack.active_count.store(1, Ordering::Release);
+        host.applied.lock().push(AppliedSlot {
+            channel_id: ch_id,
+            slot: s.clone(),
+            enabled: Some(Arc::clone(&flag)),
+        });
+        state.channels[0].plugins.push(s);
+
+        assert!(host.rack.has_active_plugins());
+        let (mut l, mut r) = ([1.0f32; 4], [1.0f32; 4]);
+        host.rack.try_process_channel(other_id, &mut l, &mut r);
+        assert_eq!(l, [1.0; 4]);
+        host.rack.try_process_channel(ch_id, &mut l, &mut r);
+        assert_eq!(l, [0.5; 4]);
+
+        // Hold the rack mutex on this thread: both unchanged sync and enabled-only toggle
+        // must complete without locking `rack.entries` (otherwise this would deadlock).
+        let _audio_lock = host.rack.entries.lock();
+        state.channels[0].monitor_gain_db = -3.0;
+        host.sync_state(&state).expect("unchanged fast path");
+
+        state.channels[0].plugins[0].enabled = false;
+        host.sync_state(&state).expect("atomic disable fast path");
+        assert!(!flag.load(Ordering::Acquire));
+        assert!(!host.rack.has_active_plugins());
+
+        // With active_count == 0, `try_process_channel` is completely lock-free too.
+        let (mut l2, mut r2) = ([1.0f32; 4], [1.0f32; 4]);
+        host.rack.try_process_channel(ch_id, &mut l2, &mut r2);
+        assert_eq!(l2, [1.0; 4]);
+
+        state.channels[0].plugins[0].enabled = true;
+        host.sync_state(&state).expect("atomic re-enable fast path");
+        assert!(flag.load(Ordering::Acquire));
+        assert!(host.rack.has_active_plugins());
+    }
+
+    #[test]
+    fn disabled_unloaded_slots_skip_dll_load_and_resilient_sync_skips_bad_slots() {
+        let host = PluginHostManager::new(48_000, 256);
+        let mut state = MixerState::default_studio();
+        // Safe-Mode bypassed slot must not touch the missing binary.
+        state.channels[0]
+            .plugins
+            .push(slot("SafeBypass", "Z:/missing/SafeBypass.vst3", false));
+        host.sync_state(&state)
+            .expect("disabled unloaded slot skips DLL load");
+        assert!(!host.rack.has_active_plugins());
+        assert_eq!(host.instance_count(), 0);
+
+        // Resilient restore logs and skips failing enabled slots without aborting.
+        state.channels[0]
+            .plugins
+            .push(slot("Broken", "Z:/missing/Broken.vst3", true));
+        let failed = host.sync_state_resilient(&state);
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].0, state.channels[0].id);
+        assert_eq!(failed[0].1, state.channels[0].plugins[1].slot_id);
+        assert!(!host.rack.has_active_plugins());
+    }
 }

@@ -1,6 +1,6 @@
-//! Plug-and-play 3-step Setup Wizard with Dual-Output (Headset/IEM + Speakers),
-//! Audiophile Mode, physical-first device sorting, Focusrite Ch 1 (XLR) toggle,
-//! Workspace Mode (Simple/Pro + opt-in Voicemeeter), and frosted scroll-lock.
+//! Seamless-transition 4-step Setup Wizard: Wave Link / Voicemeeter / Fresh path presets
+//! (with 1-click Voicemeeter `.xml` import), physical-first Dual Output + Audiophile Mode,
+//! XLR input channel + voice preset, Easy Discord / OBS MicFX on one VB-Cable, and a review step.
 
 use std::rc::Rc;
 use std::time::Duration;
@@ -13,14 +13,16 @@ use gpui::{
 
 use crate::audio::app_routing::{classify_virtual_sink, detect_virtual_sink_summary};
 use crate::domain::models::{
-    AudioDeviceInfo, AudioDirection, BananaBus, ChannelKind, InputChannelMode, MixerState,
-    VoicePreset,
+    AudioDeviceInfo, AudioDirection, BananaBus, ChannelId, ChannelKind, CustomMixPatch,
+    DualOutputMode, InputChannelMode, MixId, MixKind, MixerState, VoicePreset,
 };
-use crate::system::settings::UserSettings;
+use crate::domain::service::MixerService;
+use crate::system::settings::{MixerLayout, ThemeId, UserSettings};
+use crate::system::state_store::{default_state_path, flush_mixer_state};
 use crate::ui::components::controls::{button, primary_button, segmented, switch, ViewAction};
 use crate::ui::design::icons::{
-    brand_mark, icon, AUDIOPHILE_WAVE, CHECK, HEADPHONES, IEM_EARPHONE, MICROPHONE, SLIDERS,
-    SPEAKERS_DUAL, WAVE,
+    brand_mark, icon, AUDIOPHILE_WAVE, BROADCAST, CHECK, FOLDER, GLOBE, HEADPHONES, IEM_EARPHONE,
+    MICROPHONE, REFRESH, SLIDERS, SPARKLES, SPEAKERS_DUAL, WAVE,
 };
 use crate::ui::design::theme::{alpha, modal_shadows, opaque, specular_top_rim, Palette};
 use crate::ui::design::tokens::{RADIUS_CARD, RADIUS_CONTROL, RADIUS_PILL};
@@ -28,6 +30,27 @@ use crate::ui::design::typography::{TEXT_CAPTION, TEXT_CONTROL, TEXT_PAGE_TITLE}
 use crate::ui::model::{device_display_name, UiMode};
 use crate::ui::overlays::popovers::ToastKind;
 use crate::ui::state::{clamp_scroll_y, MixerView};
+
+/// Index of the final Review step.
+const LAST_STEP: usize = 3;
+
+/// Name of the auto-created Discord / OBS mic mix.
+pub(crate) const MICFX_MIX_NAME: &str = "MicFX";
+
+/// XLR input extraction choices shown in Step 2.
+pub(crate) const XLR_MODES: [(&str, InputChannelMode); 3] = [
+    ("Mono Left (Ch 1)", InputChannelMode::MonoLeft),
+    ("Mono Right (Ch 2)", InputChannelMode::MonoRight),
+    ("Stereo", InputChannelMode::Stereo),
+];
+
+/// 1-click voice presets shown in Step 2.
+pub(crate) const VOICE_PRESETS: [(&str, VoicePreset); 4] = [
+    ("Natural", VoicePreset::Natural),
+    ("Podcast", VoicePreset::PodcastWarm),
+    ("Broadcast", VoicePreset::Broadcast),
+    ("Quiet Room", VoicePreset::QuietRoom),
+];
 
 /// True when an endpoint is a virtual loopback / software cable rather than physical DAC/headphones/speakers.
 pub(crate) fn is_virtual_endpoint(dev: &AudioDeviceInfo) -> bool {
@@ -54,19 +77,107 @@ pub(crate) fn partition_physical_and_virtual(
     (physical, virtuals)
 }
 
+/// Finds (or creates) the `MicFX` virtual mix on `sink_id` and routes ONLY `mic_id` into it,
+/// unrouting every other channel so Discord / OBS never hear game or music echo.
+pub(crate) fn setup_micfx_mix(
+    service: &MixerService,
+    mic_id: ChannelId,
+    sink_id: &str,
+) -> crate::Result<MixId> {
+    let existing = service
+        .state_snapshot()
+        .custom_mixes
+        .into_iter()
+        .find(|m| m.name.eq_ignore_ascii_case(MICFX_MIX_NAME));
+    let mix_id = match existing {
+        Some(mix) => {
+            if mix.output_device_id.as_deref() != Some(sink_id) || mix.kind != MixKind::Virtual {
+                service.update_mix(
+                    mix.id,
+                    CustomMixPatch {
+                        kind: Some(MixKind::Virtual),
+                        output_device_id: Some(sink_id.to_owned()),
+                        ..Default::default()
+                    },
+                )?;
+            }
+            mix.id
+        }
+        None => {
+            service
+                .create_mix(MICFX_MIX_NAME, MixKind::Virtual, Some(sink_id.to_owned()))?
+                .id
+        }
+    };
+    for ch in service.state_snapshot().channels {
+        if ch.id == mic_id {
+            service.set_channel_mix_send(ch.id, mix_id, None, Some(false), Some(true))?;
+        } else if ch
+            .custom_sends
+            .iter()
+            .any(|s| s.mix_id == mix_id && s.routed)
+        {
+            service.set_channel_mix_send(ch.id, mix_id, None, None, Some(false))?;
+        }
+    }
+    Ok(mix_id)
+}
+
+/// Where the user is coming from; picking one applies that path's preset defaults.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TransitionPath {
+    WaveLink,
+    Voicemeeter,
+    #[default]
+    Fresh,
+}
+
+impl TransitionPath {
+    pub const ALL: [Self; 3] = [Self::WaveLink, Self::Voicemeeter, Self::Fresh];
+
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::WaveLink => "Coming from Wave Link",
+            Self::Voicemeeter => "Coming from Voicemeeter",
+            Self::Fresh => "Fresh Setup",
+        }
+    }
+
+    const fn blurb(self) -> &'static str {
+        match self {
+            Self::WaveLink => "Matrix mixer, Wave Charcoal theme and Easy Discord MicFX.",
+            Self::Voicemeeter => "Banana / Potato: Pro buses A1–B2 and 1-click .xml import.",
+            Self::Fresh => "Pick Simple or Pro and your favorite mixer layout.",
+        }
+    }
+
+    /// Theme applied on finish (Wave Link users land on the familiar Wave Charcoal).
+    pub const fn theme(self) -> Option<ThemeId> {
+        match self {
+            Self::WaveLink => Some(ThemeId::WaveCharcoal),
+            Self::Voicemeeter | Self::Fresh => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OnboardingState {
     pub step: usize,
+    pub path: TransitionPath,
+    pub mixer_layout: MixerLayout,
     pub dual_output: bool,
     pub picking_secondary: bool,
     pub output_device_id: Option<String>,
     pub secondary_output_device_id: Option<String>,
+    pub dual_output_mode: DualOutputMode,
     pub audiophile_mode: bool,
     pub mic_device_id: Option<String>,
-    pub mic_xlr_ch1_only: bool,
+    pub mic_input_mode: InputChannelMode,
     pub ui_mode: UiMode,
     pub voicemeeter_mode: bool,
     pub voice_preset: VoicePreset,
+    /// Auto-create the `MicFX` mix when a two-way loopback cable is detected.
+    pub setup_micfx: bool,
 }
 
 impl OnboardingState {
@@ -127,20 +238,41 @@ impl OnboardingState {
                 .or_else(|| inputs.first())
                 .map(|d| d.id.clone())
         });
-        let mic_xlr_ch1_only = mic_ch.is_none_or(|c| c.input_mode == InputChannelMode::MonoLeft);
 
         Self {
             step: 0,
+            path: TransitionPath::Fresh,
+            mixer_layout: settings.effective_mixer_layout(),
             dual_output,
             picking_secondary: false,
             output_device_id,
             secondary_output_device_id,
+            dual_output_mode: settings.dual_output_mode,
             audiophile_mode: settings.audiophile_mode,
             mic_device_id,
-            mic_xlr_ch1_only,
+            mic_input_mode: mic_ch.map_or(InputChannelMode::MonoLeft, |c| c.input_mode),
             ui_mode,
             voicemeeter_mode: settings.voicemeeter_mode,
-            voice_preset: VoicePreset::Natural,
+            voice_preset: mic_ch.map_or(VoicePreset::Natural, |c| c.simple_fx.preset),
+            setup_micfx: true,
+        }
+    }
+
+    /// Applies a transition path's preset defaults; Simple / Pro and layout stay editable after.
+    pub fn select_path(&mut self, path: TransitionPath) {
+        self.path = path;
+        match path {
+            TransitionPath::WaveLink => {
+                self.mixer_layout = MixerLayout::Matrix;
+                self.ui_mode = UiMode::Simple;
+                self.voicemeeter_mode = false;
+                self.setup_micfx = true;
+            }
+            TransitionPath::Voicemeeter => {
+                self.ui_mode = UiMode::Pro;
+                self.voicemeeter_mode = true;
+            }
+            TransitionPath::Fresh => self.voicemeeter_mode = false,
         }
     }
 }
@@ -167,22 +299,38 @@ impl MixerView {
         cx.notify();
     }
 
+    fn update_wizard(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut OnboardingState)) {
+        if let Some(w) = &mut self.onboarding {
+            f(w);
+            cx.notify();
+        }
+    }
+
     pub(crate) fn finish_onboarding(&mut self, cx: &mut Context<Self>) {
         let Some(wiz) = self.onboarding.take() else {
             return;
         };
         self.settings.onboarding_completed = true;
-        self.set_bus_device(BananaBus::A1, wiz.output_device_id.clone(), cx);
 
+        if let Some(theme) = wiz.path.theme() {
+            self.set_theme(theme, cx);
+        }
+        self.set_mixer_layout(wiz.mixer_layout, cx);
+        self.set_ui_mode(wiz.ui_mode, cx);
+        self.set_voicemeeter_mode(wiz.voicemeeter_mode, cx);
+
+        self.set_bus_device(BananaBus::A1, wiz.output_device_id.clone(), cx);
         if wiz.dual_output {
             let sec = wiz
                 .secondary_output_device_id
                 .filter(|id| Some(id) != wiz.output_device_id.as_ref());
             self.set_secondary_speakers_device(sec, cx);
+            self.set_dual_output_mode(wiz.dual_output_mode, cx);
         } else {
             self.set_secondary_speakers_device(None, cx);
         }
 
+        let mut micfx_hint = None;
         let mic_id = self
             .state
             .channels
@@ -192,22 +340,36 @@ impl MixerView {
             .map(|c| c.id);
         if let Some(id) = mic_id {
             self.set_channel_input(id, wiz.mic_device_id, cx);
-            let mode = if wiz.mic_xlr_ch1_only {
-                InputChannelMode::MonoLeft
-            } else {
-                InputChannelMode::Stereo
-            };
-            self.set_channel_input_mode(id, mode, cx);
+            self.set_channel_input_mode(id, wiz.mic_input_mode, cx);
+            if self
+                .channel(id)
+                .is_some_and(|c| c.simple_fx.preset != wiz.voice_preset)
+            {
+                self.apply_voice_preset(id, wiz.voice_preset, cx);
+            }
+            let summary = detect_virtual_sink_summary(&self.devices);
+            if let (true, Some((sink, _))) = (wiz.setup_micfx, &summary.recommended_discord_output)
+            {
+                let res = setup_micfx_mix(&self.service, id, &sink.id);
+                if self.commit(res, cx).is_some() {
+                    micfx_hint = summary.discord_capture_hint();
+                }
+            }
         }
 
-        self.set_ui_mode(wiz.ui_mode, cx);
-        self.set_voicemeeter_mode(wiz.voicemeeter_mode, cx);
         if wiz.audiophile_mode != self.settings.audiophile_mode {
             self.set_audiophile_mode(wiz.audiophile_mode, cx);
         } else {
             self.save_user_settings();
         }
-        self.push_toast("You're all set — happy mixing.", ToastKind::Success, cx);
+        flush_mixer_state(&self.service, &default_state_path());
+        let msg = match micfx_hint {
+            Some(hint) => {
+                format!("You're all set — in Discord / OBS pick \"{hint}\" as your Input Device.")
+            }
+            None => "You're all set — happy mixing.".to_owned(),
+        };
+        self.push_toast(msg, ToastKind::Success, cx);
     }
 
     pub(crate) fn render_onboarding(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
@@ -219,21 +381,26 @@ impl MixerView {
             0 => (
                 WAVE,
                 "Welcome to AudLink",
-                "Pick your headphones / IEMs, optional desktop speakers, and playback fidelity.",
+                "Coming from Wave Link or Voicemeeter? Pick your path and AudLink sets up the rest.",
             ),
             1 => (
+                HEADPHONES,
+                "Listening & Dual Output",
+                "Pick your headphones / IEMs, optional desktop speakers and playback fidelity.",
+            ),
+            2 => (
                 MICROPHONE,
-                "Microphone & XLR Interface",
-                "Select your mic and silence unused Ch 2 Hi-Z static on 2-channel interfaces.",
+                "Microphone & Discord MicFX",
+                "Choose your mic, XLR input and voice preset, then send it to Discord or OBS.",
             ),
             _ => (
-                SLIDERS,
-                "Workspace Mode",
-                "Choose a clean everyday mixer or unlock Pro studio metering and routing.",
+                CHECK,
+                "Review & Start Mixing",
+                "Everything at a glance. Change any of it later in Settings or Routing.",
             ),
         };
 
-        let dots = (0..3).fold(div().flex().items_center().gap(px(6.0)), |row, idx| {
+        let dots = (0..=LAST_STEP).fold(div().flex().items_center().gap(px(6.0)), |row, idx| {
             let current = idx == wiz.step;
             row.child(
                 div()
@@ -290,9 +457,10 @@ impl MixerView {
             .child(dots);
 
         let body = match wiz.step {
-            0 => self.wizard_step_listening(wiz, &p, cx).into_any_element(),
-            1 => self.wizard_step_microphone(wiz, &p, cx).into_any_element(),
-            _ => self.wizard_step_workspace(wiz, &p, cx).into_any_element(),
+            0 => self.wizard_step_path(wiz, &p, cx).into_any_element(),
+            1 => self.wizard_step_listening(wiz, &p, cx).into_any_element(),
+            2 => self.wizard_step_microphone(wiz, &p, cx).into_any_element(),
+            _ => self.wizard_step_review(wiz, &p).into_any_element(),
         };
 
         let step = wiz.step;
@@ -326,22 +494,16 @@ impl MixerView {
                     .when(step > 0, |d| {
                         d.child(button("wiz-back", None, "Back", &p).h(px(32.0)).on_click(
                             cx.listener(|v, _, _, cx| {
-                                if let Some(w) = &mut v.onboarding {
-                                    w.step = w.step.saturating_sub(1);
-                                    v.reset_wizard_scroll();
-                                    cx.notify();
-                                }
+                                v.reset_wizard_scroll();
+                                v.update_wizard(cx, |w| w.step = w.step.saturating_sub(1));
                             }),
                         ))
                     })
-                    .child(if step < 2 {
+                    .child(if step < LAST_STEP {
                         primary_button("wiz-next", "Continue", &p).on_click(cx.listener(
                             |v, _, _, cx| {
-                                if let Some(w) = &mut v.onboarding {
-                                    w.step = (w.step + 1).min(2);
-                                    v.reset_wizard_scroll();
-                                    cx.notify();
-                                }
+                                v.reset_wizard_scroll();
+                                v.update_wizard(cx, |w| w.step = (w.step + 1).min(LAST_STEP));
                             },
                         ))
                     } else {
@@ -374,8 +536,8 @@ impl MixerView {
                         .child(
                             div()
                                 .id("onboarding-card")
-                                .w(px(600.0))
-                                .max_h(px(640.0))
+                                .w(px(640.0))
+                                .max_h(px(660.0))
                                 .overflow_hidden()
                                 .rounded(px(14.0))
                                 .bg(opaque(p.bg_surface))
@@ -416,7 +578,131 @@ impl MixerView {
         )
     }
 
-    /// Step 1: Single Output vs Headset/IEM + Speakers, physical-first list, Audiophile Mode card.
+    /// Step 0: Wave Link / Voicemeeter / Fresh path cards plus that path's quick options.
+    fn wizard_step_path(&self, wiz: &OnboardingState, p: &Palette, cx: &mut Context<Self>) -> Div {
+        let mut cards = div().flex_none().flex().gap(px(10.0));
+        for path in TransitionPath::ALL {
+            cards = cards.child(
+                choice_card(
+                    ElementId::Name(format!("wiz-path-{path:?}").into()),
+                    path.title(),
+                    path.blurb(),
+                    wiz.path == path,
+                    p,
+                )
+                .on_click(cx.listener(move |v, _, _, cx| {
+                    v.update_wizard(cx, |w| w.select_path(path));
+                })),
+            );
+        }
+
+        let mode_act = |mode: UiMode| -> ViewAction {
+            Rc::new(move |v, cx| v.update_wizard(cx, |w| w.ui_mode = mode))
+        };
+        let workspace_row = labeled_row(
+            "Workspace",
+            Some("Simple keeps it clean; Pro adds dB readouts, Solo, EQ and plugins."),
+            segmented(
+                "wiz-ui-mode",
+                vec![
+                    (
+                        "Simple".into(),
+                        wiz.ui_mode == UiMode::Simple,
+                        mode_act(UiMode::Simple),
+                    ),
+                    (
+                        "Pro".into(),
+                        wiz.ui_mode == UiMode::Pro,
+                        mode_act(UiMode::Pro),
+                    ),
+                ],
+                p,
+                cx,
+            ),
+            p,
+        );
+
+        let mut options = div().flex_none().flex().flex_col().gap(px(10.0));
+        match wiz.path {
+            TransitionPath::WaveLink => {
+                options = options.child(workspace_row).child(note(
+                    SPARKLES,
+                    "Familiar on day one: Matrix mixer + Wave Charcoal theme, and your mic is auto-wired to Discord / OBS when a loopback cable is present.",
+                    p,
+                ));
+            }
+            TransitionPath::Voicemeeter => {
+                let mut imports = div().flex().flex_wrap().gap(px(8.0));
+                for (idx, path) in self.detected_voicemeeter_xmls.iter().enumerate() {
+                    let name = path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("Voicemeeter.xml")
+                        .to_owned();
+                    let import_path = path.clone();
+                    imports = imports.child(
+                        button(
+                            ElementId::Name(format!("wiz-vm-import-{idx}").into()),
+                            Some(SPARKLES),
+                            format!("Import {name}"),
+                            p,
+                        )
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            v.import_voicemeeter_file(import_path.clone(), cx);
+                        })),
+                    );
+                }
+                imports = imports.child(
+                    button("wiz-vm-browse", Some(FOLDER), "Browse Voicemeeter .xml…", p)
+                        .on_click(cx.listener(|v, _, _, cx| v.pick_and_import_voicemeeter_xml(cx))),
+                );
+                options = options
+                    .child(note(
+                        SLIDERS,
+                        "Pro workspace with A1–A3 / B1–B2 buses. Import your Banana / Potato settings now — your current mix is backed up first.",
+                        p,
+                    ))
+                    .child(imports);
+            }
+            TransitionPath::Fresh => {
+                let layout_act = |layout: MixerLayout| -> ViewAction {
+                    Rc::new(move |v, cx| v.update_wizard(cx, |w| w.mixer_layout = layout))
+                };
+                options = options.child(workspace_row).child(labeled_row(
+                    "Mixer Layout",
+                    Some("Matrix shows every channel against every mix; Vertical uses classic strips."),
+                    segmented(
+                        "wiz-layout",
+                        vec![
+                            (
+                                "Matrix".into(),
+                                wiz.mixer_layout == MixerLayout::Matrix,
+                                layout_act(MixerLayout::Matrix),
+                            ),
+                            (
+                                "Vertical".into(),
+                                wiz.mixer_layout == MixerLayout::Vertical,
+                                layout_act(MixerLayout::Vertical),
+                            ),
+                        ],
+                        p,
+                        cx,
+                    ),
+                    p,
+                ));
+            }
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(14.0))
+            .child(cards)
+            .child(options)
+    }
+
+    /// Step 1: Single Output vs Headset/IEM + Speakers (IEM | Speakers | Both), physical-first list,
+    /// Audiophile Mode card.
     fn wizard_step_listening(
         &self,
         wiz: &OnboardingState,
@@ -440,20 +726,10 @@ impl MixerView {
             }
         });
 
-        let mode_row = div()
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(10.0))
-            .child(
-                div()
-                    .text_size(px(TEXT_CONTROL))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(p.text_secondary)
-                    .child("Output Setup"),
-            )
-            .child(segmented(
+        let mode_row = labeled_row(
+            "Output Setup",
+            None,
+            segmented(
                 "wiz-out-mode",
                 vec![
                     ("Single Output".into(), !wiz.dual_output, single_act),
@@ -461,7 +737,42 @@ impl MixerView {
                 ],
                 p,
                 cx,
-            ));
+            ),
+            p,
+        );
+
+        let listen_act = |mode: DualOutputMode| -> ViewAction {
+            Rc::new(move |v, cx| v.update_wizard(cx, |w| w.dual_output_mode = mode))
+        };
+        let listen_row = wiz.dual_output.then(|| {
+            labeled_row(
+                "Listen On",
+                Some("Switch anytime with Ctrl+Shift+O or in Settings."),
+                segmented(
+                    "wiz-dual-mode",
+                    vec![
+                        (
+                            "IEM".into(),
+                            wiz.dual_output_mode == DualOutputMode::Primary,
+                            listen_act(DualOutputMode::Primary),
+                        ),
+                        (
+                            "Speakers".into(),
+                            wiz.dual_output_mode == DualOutputMode::Secondary,
+                            listen_act(DualOutputMode::Secondary),
+                        ),
+                        (
+                            "Both".into(),
+                            wiz.dual_output_mode == DualOutputMode::Both,
+                            listen_act(DualOutputMode::Both),
+                        ),
+                    ],
+                    p,
+                    cx,
+                ),
+                p,
+            )
+        });
 
         // When Dual Output is active, show 2 clickable slot summary pills (Primary Headset/IEM | Secondary Speakers)
         let dual_slots = wiz.dual_output.then(|| {
@@ -578,7 +889,7 @@ impl MixerView {
         let mut list = div()
             .id("wiz-out-list")
             .w_full()
-            .max_h(px(250.0))
+            .max_h(px(if wiz.dual_output { 190.0 } else { 250.0 }))
             .overflow_y_scroll()
             .track_scroll(&self.wizard_scroll)
             .on_scroll(cx.listener(|view, _, _, cx| {
@@ -740,11 +1051,12 @@ impl MixerView {
             .gap(px(10.0))
             .child(mode_row)
             .children(dual_slots)
+            .children(listen_row)
             .child(list)
             .child(audiophile_card)
     }
 
-    /// Step 2: Physical Microphone selection + Focusrite Ch 1 (XLR Only) static-removal toggle.
+    /// Step 2: physical-first mic, XLR input channel, voice preset and Easy Discord / OBS MicFX.
     fn wizard_step_microphone(
         &self,
         wiz: &OnboardingState,
@@ -757,7 +1069,7 @@ impl MixerView {
         let mut mic_list = div()
             .id("wiz-mic-list")
             .w_full()
-            .max_h(px(240.0))
+            .max_h(px(170.0))
             .overflow_y_scroll()
             .track_scroll(&self.wizard_scroll)
             .on_scroll(cx.listener(|view, _, _, cx| {
@@ -838,237 +1150,359 @@ impl MixerView {
             }
         }
 
-        let xlr_card = div()
-            .flex_none()
-            .p(px(12.0))
-            .rounded(px(RADIUS_CARD))
-            .bg(if wiz.mic_xlr_ch1_only {
-                alpha(p.accent, 0.10)
-            } else {
-                p.bg_elevated
-            })
-            .border_1()
-            .border_color(if wiz.mic_xlr_ch1_only {
-                alpha(p.accent, 0.45)
-            } else {
-                p.border_subtle
-            })
-            .flex()
-            .items_center()
-            .gap(px(10.0))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .child(
-                        div()
-                            .text_size(px(TEXT_CONTROL))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.text_primary)
-                            .child("Ch 1 (XLR Only) — Remove Ch 2 Hi-Z Static"),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(TEXT_CAPTION))
-                            .text_color(p.text_secondary)
-                            .child("Recommended for Focusrite Scarlett & 2-ch USB interfaces: centers your XLR mic and mutes unplugged Ch 2 instrument noise."),
-                    ),
-            )
-            .child(switch(
-                "wiz-xlr-ch1-sw",
-                wiz.mic_xlr_ch1_only,
-                p.accent,
+        let xlr_act = |mode: InputChannelMode| -> ViewAction {
+            Rc::new(move |v, cx| v.update_wizard(cx, |w| w.mic_input_mode = mode))
+        };
+        let xlr_row = labeled_row(
+            "XLR Input",
+            Some("Mono Left / Right keeps a 2-ch interface's unused input silent."),
+            segmented(
+                "wiz-xlr-mode",
+                XLR_MODES
+                    .into_iter()
+                    .map(|(label, mode)| (label.into(), wiz.mic_input_mode == mode, xlr_act(mode)))
+                    .collect(),
                 p,
                 cx,
-                |v, cx| {
-                    if let Some(w) = &mut v.onboarding {
-                        w.mic_xlr_ch1_only = !w.mic_xlr_ch1_only;
-                        cx.notify();
-                    }
-                },
-            ));
-
-        let sink_summary = detect_virtual_sink_summary(&self.devices);
-        let has_virtual_sink = sink_summary.recommended_discord_output.is_some();
-        let (sink_color, sink_text) = match &sink_summary.recommended_discord_output {
-            Some((_, provider)) => {
-                let hint = sink_summary
-                    .discord_capture_hint()
-                    .unwrap_or_else(|| provider.label().to_owned());
-                (
-                    p.success,
-                    format!(
-                        "Discord MicFX ready ({}) — route Stream Mix in Routing & pick \"{hint}\" in Discord.",
-                        provider.label()
-                    ),
-                )
-            }
-            None => (
-                p.text_muted,
-                "Zero-Driver mode active · Optional: get free WHQL VB-Cable in Routing for Discord MicFX."
-                    .to_owned(),
             ),
+            p,
+        );
+
+        let preset_act = |preset: VoicePreset| -> ViewAction {
+            Rc::new(move |v, cx| v.update_wizard(cx, |w| w.voice_preset = preset))
         };
-        let sink_badge = div()
-            .flex_none()
-            .px(px(10.0))
-            .py(px(7.0))
-            .rounded(px(RADIUS_CONTROL))
-            .bg(p.bg_inset)
-            .border_1()
-            .border_color(if has_virtual_sink {
-                alpha(p.success, 0.35)
-            } else {
-                p.bg_subtle
-            })
-            .flex()
-            .items_center()
-            .gap(px(8.0))
-            .child(
-                div()
-                    .size(px(6.0))
-                    .flex_none()
-                    .rounded(px(RADIUS_PILL))
-                    .bg(sink_color),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .text_size(px(TEXT_CAPTION))
-                    .text_color(p.text_secondary)
-                    .child(sink_text),
-            );
+        let preset_row = labeled_row(
+            "Voice Preset",
+            None,
+            segmented(
+                "wiz-voice-preset",
+                VOICE_PRESETS
+                    .into_iter()
+                    .map(|(label, preset)| {
+                        (label.into(), wiz.voice_preset == preset, preset_act(preset))
+                    })
+                    .collect(),
+                p,
+                cx,
+            ),
+            p,
+        );
 
         div()
             .flex()
             .flex_col()
             .gap(px(12.0))
             .child(mic_list)
-            .child(xlr_card)
-            .child(sink_badge)
+            .child(xlr_row)
+            .child(preset_row)
+            .child(labeled_row(
+                "Mic VST Chain",
+                Some("Bring plugins over from Cantabile, Wave Link or Light Host."),
+                button(
+                    "wiz-import-vst-chain",
+                    Some(FOLDER),
+                    "Import Mic VST Chain…",
+                    p,
+                )
+                .on_click(cx.listener(|view, _, _, cx| {
+                    if let Some(id) = view.mic_or_first_channel_id() {
+                        view.pick_and_import_vst_chain(id, cx);
+                    }
+                })),
+                p,
+            ))
+            .child(self.wizard_micfx_card(wiz, p, cx))
     }
 
-    /// Step 3: Workspace Mode (Simple Recommended vs Pro) + explicit opt-in Voicemeeter A1–B2 box.
-    fn wizard_step_workspace(
-        &self,
-        wiz: &OnboardingState,
-        p: &Palette,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let mode_cards = div()
-            .flex()
-            .gap(px(10.0))
-            .child(
-                choice_card(
-                    "wiz-mode-simple",
-                    "Simple (Recommended)",
-                    "Clean plain-English faders for My Mix & Stream Mix with % levels and 1-click voice presets.",
-                    wiz.ui_mode == UiMode::Simple,
-                    p,
-                )
-                .on_click(cx.listener(|v, _, _, cx| {
-                    if let Some(w) = &mut v.onboarding {
-                        w.ui_mode = UiMode::Simple;
-                        cx.notify();
-                    }
-                })),
-            )
-            .child(
-                choice_card(
-                    "wiz-mode-pro",
-                    "Pro",
-                    "Unlocks dB readouts, Solo, Mono, Focusrite XLR input routing, 8-band Visual EQ, and VST plugins.",
-                    wiz.ui_mode == UiMode::Pro,
-                    p,
-                )
-                .on_click(cx.listener(|v, _, _, cx| {
-                    if let Some(w) = &mut v.onboarding {
-                        w.ui_mode = UiMode::Pro;
-                        cx.notify();
-                    }
-                })),
-            );
-
-        let vm_opt_in = div()
-            .id("wiz-vm-optin")
+    /// Easy Discord / OBS MicFX: opt-in wiring when a two-way cable exists, otherwise a
+    /// 1-click VB-Cable download + in-wizard Refresh Devices.
+    fn wizard_micfx_card(&self, wiz: &OnboardingState, p: &Palette, cx: &mut Context<Self>) -> Div {
+        let summary = detect_virtual_sink_summary(&self.devices);
+        let card = div()
+            .flex_none()
             .p(px(12.0))
             .rounded(px(RADIUS_CARD))
-            .bg(if wiz.voicemeeter_mode {
-                alpha(p.warn, 0.12)
-            } else {
-                p.bg_elevated
-            })
+            .bg(p.bg_elevated)
             .border_1()
-            .border_color(if wiz.voicemeeter_mode {
-                alpha(p.warn, 0.45)
-            } else {
-                p.border_subtle
-            })
+            .border_color(p.border_subtle)
             .flex()
-            .items_center()
-            .gap(px(12.0))
-            .cursor_pointer()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(|v, _, _, cx| {
-                if let Some(w) = &mut v.onboarding {
-                    w.voicemeeter_mode = !w.voicemeeter_mode;
-                    cx.notify();
-                }
-            }))
-            .child(
-                div()
-                    .size(px(18.0))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(5.0))
-                    .bg(if wiz.voicemeeter_mode {
-                        p.warn
-                    } else {
-                        p.bg_inset
+            .flex_col()
+            .gap(px(6.0));
+        let title = |text: &'static str| {
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(icon(BROADCAST, 15.0, p.accent))
+                .child(
+                    div()
+                        .text_size(px(TEXT_CONTROL))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.text_primary)
+                        .child(text),
+                )
+        };
+        let caption = |text: String| {
+            div()
+                .text_size(px(TEXT_CAPTION))
+                .text_color(p.text_secondary)
+                .child(text)
+        };
+
+        match &summary.recommended_discord_output {
+            Some((sink, _)) => {
+                let hint = summary
+                    .discord_capture_hint()
+                    .unwrap_or_else(|| sink.name.clone());
+                card.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.0))
+                        .child(title("Auto-create MicFX mix for Discord / OBS"))
+                        .child(switch(
+                            "wiz-micfx-sw",
+                            wiz.setup_micfx,
+                            p.accent,
+                            p,
+                            cx,
+                            |v, cx| v.update_wizard(cx, |w| w.setup_micfx = !w.setup_micfx),
+                        )),
+                )
+                .when(wiz.setup_micfx, |d| {
+                    d.child(caption(format!("1. AudLink MicFX → {}", sink.name)))
+                        .child(caption(format!("2. Discord Input Device → {hint}")))
+                })
+                .child(
+                    div()
+                        .text_size(px(TEXT_CAPTION))
+                        .text_color(p.text_muted)
+                        .child("1 VB-Cable is all you need — playback apps use Windows Process Loopback. Only your mic goes to MicFX, so friends never hear echo."),
+                )
+            }
+            None => {
+                let elgato = self.devices.iter().any(|d| d.is_elgato_virtual);
+                card.child(title("Easy Discord / OBS MicFX"))
+                    .child(caption(
+                        "No two-way loopback cable found yet. Install the free VB-Cable, then click Refresh Devices — 1 VB-Cable is all you need."
+                            .to_owned(),
+                    ))
+                    .when(elgato, |d| {
+                        d.child(caption(
+                            "Elgato Virtual Audio endpoints are one-way without Wave Link running, so they can't carry MicFX."
+                                .to_owned(),
+                        ))
                     })
-                    .border_1()
-                    .border_color(if wiz.voicemeeter_mode {
-                        p.warn
-                    } else {
-                        p.border_subtle
-                    })
-                    .when(wiz.voicemeeter_mode, |d| d.child(icon(CHECK, 12.0, p.white))),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
                     .child(
                         div()
-                            .text_size(px(TEXT_CONTROL))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.text_primary)
-                            .child("Voicemeeter A1–B2 Bus Routing (Opt-In)"),
+                            .pt(px(2.0))
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(8.0))
+                            .child(
+                                button(
+                                    "wiz-get-vbcable",
+                                    Some(GLOBE),
+                                    "Get Free VB-Cable (0% CPU, WHQL)",
+                                    p,
+                                )
+                                .on_click(cx.listener(|v, _, _, cx| v.open_vb_cable_page(cx))),
+                            )
+                            .child(
+                                button("wiz-refresh-dev", Some(REFRESH), "Refresh Devices", p)
+                                    .on_click(cx.listener(|v, _, _, cx| v.refresh_devices(cx))),
+                            ),
                     )
-                    .child(
-                        div()
-                            .text_size(px(TEXT_CAPTION))
-                            .text_color(p.text_secondary)
-                            .child("Optional power-user matrix: shows A1–A3 / B1–B2 bus switches on channels and independent A2/A3/B2 outputs."),
-                    ),
+            }
+        }
+    }
+
+    /// Step 3: one-glance summary of every choice before `Start Mixing`.
+    fn wizard_step_review(&self, wiz: &OnboardingState, p: &Palette) -> Div {
+        let outputs = self.devices_in(AudioDirection::Output);
+        let inputs = self.devices_in(AudioDirection::Input);
+
+        let workspace = if wiz.ui_mode == UiMode::Pro {
+            "Pro"
+        } else {
+            "Simple"
+        };
+        let path = match wiz.path {
+            TransitionPath::WaveLink => {
+                format!("Wave Link · {workspace} · Matrix · Wave Charcoal theme")
+            }
+            TransitionPath::Voicemeeter => format!("Voicemeeter · {workspace} · A1–B2 buses"),
+            TransitionPath::Fresh => format!(
+                "Fresh · {workspace} · {}",
+                if wiz.mixer_layout == MixerLayout::Matrix {
+                    "Matrix"
+                } else {
+                    "Vertical"
+                }
+            ),
+        };
+
+        let primary =
+            device_display_name(wiz.output_device_id.as_deref(), &outputs, "System Default");
+        let mut out = if wiz.dual_output {
+            let secondary = device_display_name(
+                wiz.secondary_output_device_id.as_deref(),
+                &outputs,
+                "No speakers picked",
             );
+            let listen = match wiz.dual_output_mode {
+                DualOutputMode::Primary => "IEM",
+                DualOutputMode::Secondary => "Speakers",
+                DualOutputMode::Both => "Both",
+            };
+            format!("{primary} + {secondary} · listening on {listen}")
+        } else {
+            primary
+        };
+        if wiz.audiophile_mode {
+            out.push_str(" · Audiophile");
+        }
+
+        let mic = format!(
+            "{} · {} · {}",
+            device_display_name(wiz.mic_device_id.as_deref(), &inputs, "System Default"),
+            XLR_MODES
+                .iter()
+                .find(|(_, m)| *m == wiz.mic_input_mode)
+                .map_or("Mono Sum", |(l, _)| *l),
+            VOICE_PRESETS
+                .iter()
+                .find(|(_, v)| *v == wiz.voice_preset)
+                .map_or("Custom", |(l, _)| *l),
+        );
+
+        let summary = detect_virtual_sink_summary(&self.devices);
+        let micfx = match (&summary.recommended_discord_output, wiz.setup_micfx) {
+            (Some((sink, _)), true) => format!(
+                "MicFX → {} · Discord input: {}",
+                sink.name,
+                summary
+                    .discord_capture_hint()
+                    .unwrap_or_else(|| sink.name.clone())
+            ),
+            (Some(_), false) => "Off — set it up anytime from Routing".to_owned(),
+            (None, _) => "Not set up — no loopback cable (get VB-Cable from Routing)".to_owned(),
+        };
 
         div()
             .flex()
             .flex_col()
-            .gap(px(12.0))
-            .child(mode_cards)
-            .child(vm_opt_in)
+            .gap(px(8.0))
+            .child(review_row(WAVE, "Transition Path", path, p))
+            .child(review_row(SPEAKERS_DUAL, "Outputs", out, p))
+            .child(review_row(MICROPHONE, "Microphone", mic, p))
+            .child(review_row(BROADCAST, "Discord MicFX", micfx, p))
     }
+}
+
+/// Bold label (+ optional caption) on the left, a control on the right.
+fn labeled_row(
+    label: &'static str,
+    caption: Option<&'static str>,
+    control: impl IntoElement,
+    p: &Palette,
+) -> Div {
+    div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(12.0))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex()
+                .flex_col()
+                .gap(px(1.0))
+                .child(
+                    div()
+                        .text_size(px(TEXT_CONTROL))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.text_secondary)
+                        .child(label),
+                )
+                .when_some(caption, |d, c| {
+                    d.child(div().text_size(px(10.5)).text_color(p.text_muted).child(c))
+                }),
+        )
+        .child(control)
+}
+
+/// Tinted one-line explainer with a leading glyph.
+fn note(glyph: IconName, text: &'static str, p: &Palette) -> Div {
+    div()
+        .flex_none()
+        .px(px(12.0))
+        .py(px(9.0))
+        .rounded(px(RADIUS_CONTROL))
+        .bg(alpha(p.accent, 0.08))
+        .flex()
+        .items_center()
+        .gap(px(10.0))
+        .child(icon(glyph, 15.0, p.accent))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .text_size(px(TEXT_CAPTION))
+                .text_color(p.text_secondary)
+                .child(text),
+        )
+}
+
+/// Review summary line: glyph badge, label, chosen value.
+fn review_row(glyph: IconName, label: &'static str, value: String, p: &Palette) -> Div {
+    div()
+        .flex_none()
+        .px(px(12.0))
+        .py(px(10.0))
+        .rounded(px(RADIUS_CARD))
+        .bg(p.bg_elevated)
+        .border_1()
+        .border_color(p.border_subtle)
+        .flex()
+        .items_center()
+        .gap(px(12.0))
+        .child(
+            div()
+                .size(px(30.0))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(RADIUS_CONTROL))
+                .bg(alpha(p.accent, 0.14))
+                .child(icon(glyph, 15.0, p.accent)),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex()
+                .flex_col()
+                .gap(px(1.0))
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.text_muted)
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .text_size(px(TEXT_CONTROL))
+                        .text_color(p.text_primary)
+                        .child(value),
+                ),
+        )
 }
 
 fn section_label(text: &'static str, p: &Palette) -> Div {
@@ -1275,7 +1709,7 @@ mod tests {
         assert_eq!(wiz.output_device_id.as_deref(), Some("out-2"));
         assert_eq!(wiz.secondary_output_device_id.as_deref(), Some("out-1"));
         assert_eq!(wiz.mic_device_id.as_deref(), Some("in-1"));
-        assert!(wiz.mic_xlr_ch1_only);
+        assert_eq!(wiz.mic_input_mode, InputChannelMode::MonoLeft);
         assert!(!wiz.voicemeeter_mode);
         assert!(!wiz.audiophile_mode);
         assert_eq!(wiz.ui_mode, UiMode::Simple);
@@ -1293,5 +1727,134 @@ mod tests {
             virt.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(),
             vec!["virt-1", "virt-vb", "virt-vm", "virt-sonar"]
         );
+    }
+
+    fn output(id: &str, name: &str, elgato: bool) -> AudioDeviceInfo {
+        AudioDeviceInfo {
+            id: id.into(),
+            name: name.into(),
+            direction: AudioDirection::Output,
+            is_default: false,
+            is_elgato_virtual: elgato,
+            sample_rate: 48_000,
+            channels: 2,
+        }
+    }
+
+    #[test]
+    fn transition_paths_apply_wave_link_and_voicemeeter_presets() {
+        let mut settings = UserSettings::default();
+        settings.set_mixer_layout(MixerLayout::Vertical);
+        let state = MixerState::default_studio();
+        let mut wiz = OnboardingState::new(&[], &state, UiMode::Pro, &settings);
+        assert_eq!(wiz.path, TransitionPath::Fresh);
+        assert_eq!(wiz.mixer_layout, MixerLayout::Vertical);
+
+        wiz.setup_micfx = false;
+        wiz.select_path(TransitionPath::WaveLink);
+        assert_eq!(wiz.mixer_layout, MixerLayout::Matrix);
+        assert_eq!(wiz.ui_mode, UiMode::Simple);
+        assert!(!wiz.voicemeeter_mode);
+        assert!(wiz.setup_micfx);
+        assert_eq!(wiz.path.theme(), Some(ThemeId::WaveCharcoal));
+
+        wiz.select_path(TransitionPath::Voicemeeter);
+        assert_eq!(wiz.ui_mode, UiMode::Pro);
+        assert!(wiz.voicemeeter_mode);
+        assert_eq!(wiz.path.theme(), None);
+
+        // Fresh keeps the user's Simple / Pro choice but drops Voicemeeter buses.
+        wiz.select_path(TransitionPath::Fresh);
+        assert_eq!(wiz.ui_mode, UiMode::Pro);
+        assert!(!wiz.voicemeeter_mode);
+        assert_eq!(wiz.path.theme(), None);
+    }
+
+    #[test]
+    fn xlr_input_mode_follows_the_mic_channel_and_offers_ch2() {
+        let settings = UserSettings::default();
+        let mut state = MixerState::default_studio();
+        let wiz = OnboardingState::new(&[], &state, UiMode::Simple, &settings);
+        assert_eq!(wiz.mic_input_mode, InputChannelMode::MonoLeft);
+
+        let mic = state
+            .channels
+            .iter_mut()
+            .find(|c| c.kind == ChannelKind::Mic)
+            .unwrap();
+        mic.input_mode = InputChannelMode::MonoRight;
+        let wiz = OnboardingState::new(&[], &state, UiMode::Simple, &settings);
+        assert_eq!(wiz.mic_input_mode, InputChannelMode::MonoRight);
+
+        let modes: Vec<_> = XLR_MODES.iter().map(|(_, m)| *m).collect();
+        assert_eq!(
+            modes,
+            vec![
+                InputChannelMode::MonoLeft,
+                InputChannelMode::MonoRight,
+                InputChannelMode::Stereo
+            ]
+        );
+    }
+
+    #[test]
+    fn micfx_routes_only_the_mic_into_a_virtual_mix_on_the_two_way_cable() {
+        use crate::audio::MockAudioBackend;
+        use crate::storage::InMemoryProfileRepository;
+        use std::sync::Arc;
+
+        // Elgato endpoints are one-way: no MicFX target without a real loopback cable.
+        let elgato_only = [output(
+            "wl",
+            "Wave Link Stream (Elgato Virtual Audio)",
+            true,
+        )];
+        assert!(detect_virtual_sink_summary(&elgato_only)
+            .recommended_discord_output
+            .is_none());
+        let devices = [
+            output("wl", "Wave Link Stream (Elgato Virtual Audio)", true),
+            output("virt-vb", "CABLE Input (VB-Audio Virtual Cable)", false),
+        ];
+        let (sink, _) = detect_virtual_sink_summary(&devices)
+            .recommended_discord_output
+            .unwrap();
+        assert_eq!(sink.id, "virt-vb");
+
+        let svc = MixerService::new(
+            MixerState::default_studio(),
+            Arc::new(MockAudioBackend::new()),
+            Arc::new(InMemoryProfileRepository::with_default_profiles()),
+        )
+        .unwrap();
+        let channels = svc.state_snapshot().channels;
+        let mic_id = channels
+            .iter()
+            .find(|c| c.kind == ChannelKind::Mic)
+            .unwrap()
+            .id;
+        let other_id = channels.iter().find(|c| c.id != mic_id).unwrap().id;
+
+        // A stale hardware "micfx" mix with game audio routed in gets reused and cleaned up.
+        let stale = svc.create_mix("micfx", MixKind::Hardware, None).unwrap();
+        svc.set_channel_mix_send(other_id, stale.id, None, None, Some(true))
+            .unwrap();
+
+        for _ in 0..2 {
+            let mix_id = setup_micfx_mix(&svc, mic_id, &sink.id).unwrap();
+            assert_eq!(mix_id, stale.id);
+            let state = svc.state_snapshot();
+            assert_eq!(state.custom_mixes.len(), 1);
+            let mix = &state.custom_mixes[0];
+            assert_eq!(mix.kind, MixKind::Virtual);
+            assert_eq!(mix.output_device_id.as_deref(), Some("virt-vb"));
+            for ch in &state.channels {
+                let routed = ch
+                    .custom_sends
+                    .iter()
+                    .any(|s| s.mix_id == mix_id && s.routed && !s.muted);
+                assert_eq!(routed, ch.id == mic_id, "{}", ch.name);
+            }
+        }
     }
 }

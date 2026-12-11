@@ -463,7 +463,21 @@ impl PluginEditor for Vst2Editor {
     fn open(&mut self, parent: isize) -> bool {
         // SAFETY: ctx lives as long as the plugin.
         unsafe { (*self.ctx).editor_hwnd.store(parent, Ordering::Release) };
-        dispatch(self.effect, EFF_EDIT_OPEN, 0, 0, parent as *mut c_void, 0.0) != 0
+        let res = dispatch(self.effect, EFF_EDIT_OPEN, 0, 0, parent as *mut c_void, 0.0);
+        if res != 0 {
+            return true;
+        }
+        // Many VST 2.4 plugins (including ReaPlugs and JUCE VST2 builds) return 0 from
+        // `effEditOpen` even when they successfully attached a child HWND or exposed an ERect.
+        #[cfg(windows)]
+        let has_child = unsafe {
+            use windows::Win32::Foundation::HWND;
+            use windows::Win32::UI::WindowsAndMessaging::{GetWindow, GW_CHILD};
+            GetWindow(HWND(parent as *mut _), GW_CHILD).is_ok_and(|c| !c.0.is_null())
+        };
+        #[cfg(not(windows))]
+        let has_child = false;
+        has_child || self.size().is_some()
     }
 
     fn idle(&mut self) {

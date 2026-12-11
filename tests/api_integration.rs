@@ -1023,3 +1023,161 @@ async fn audio_apps_channel_source_and_custom_mix_routes() {
         spatial_bad.text
     );
 }
+
+#[tokio::test]
+async fn audition_custom_mix_and_anti_feedback_routes() {
+    let service = default_service();
+    let mic_id = service
+        .list_channels()
+        .into_iter()
+        .find(|c| c.kind == ChannelKind::Mic)
+        .expect("default studio has a Mic channel")
+        .id;
+    let router = build_router(service);
+
+    // Create a custom mix and audition it via PUT /api/v1/master/audition.
+    let mix = call(
+        router.clone(),
+        Method::POST,
+        "/api/v1/mixes",
+        Some(r#"{"name":"Karaoke Speakers","kind":"hardware"}"#),
+    )
+    .await;
+    assert_eq!(mix.status, StatusCode::CREATED, "{}", mix.text);
+    let mix_id = mix.json["id"].as_str().unwrap().to_owned();
+
+    let audition_custom = call(
+        router.clone(),
+        Method::PUT,
+        "/api/v1/master/audition",
+        Some(&format!(r#"{{"custom_mix_id":"{mix_id}"}}"#)),
+    )
+    .await;
+    assert_eq!(
+        audition_custom.status,
+        StatusCode::OK,
+        "{}",
+        audition_custom.text
+    );
+    assert_eq!(
+        audition_custom.json["audition_custom_mix_id"].as_str(),
+        Some(mix_id.as_str())
+    );
+
+    // Switching back to a built-in bus clears `audition_custom_mix_id`.
+    let audition_mon = call(
+        router.clone(),
+        Method::PUT,
+        "/api/v1/master/audition",
+        Some(r#"{"bus":"monitor"}"#),
+    )
+    .await;
+    assert_eq!(audition_mon.status, StatusCode::OK, "{}", audition_mon.text);
+    assert!(audition_mon.json["audition_custom_mix_id"].is_null());
+
+    // PUT /api/v1/channels/{id}/anti-feedback updates valid config and rejects invalid shift.
+    let af_ok = call(
+        router.clone(),
+        Method::PUT,
+        &format!("/api/v1/channels/{mic_id}/anti-feedback"),
+        Some(r#"{"enabled":true,"strength":0.85,"freq_shift_hz":4.5,"echo_cancel":true,"low_latency_mic":true}"#),
+    )
+    .await;
+    assert_eq!(af_ok.status, StatusCode::OK, "{}", af_ok.text);
+    assert_eq!(af_ok.json["dsp_chain"]["anti_feedback"]["enabled"], true);
+    assert_eq!(
+        af_ok.json["dsp_chain"]["anti_feedback"]["low_latency_mic"],
+        true
+    );
+
+    let af_bad = call(
+        router,
+        Method::PUT,
+        &format!("/api/v1/channels/{mic_id}/anti-feedback"),
+        Some(r#"{"enabled":true,"strength":0.85,"freq_shift_hz":42.0}"#),
+    )
+    .await;
+    assert_eq!(af_bad.status, StatusCode::BAD_REQUEST, "{}", af_bad.text);
+}
+
+#[tokio::test]
+async fn pro_channel_controls_and_dynamic_recorder_source_routes() {
+    let service = default_service();
+    let mic_id = service
+        .list_channels()
+        .into_iter()
+        .find(|c| c.kind == ChannelKind::Mic)
+        .expect("default studio has a Mic channel")
+        .id;
+    let router = build_router(service);
+
+    // Valid Pro trim, phase invert, and stereo pan patch succeeds.
+    let pro_ok = call(
+        router.clone(),
+        Method::PATCH,
+        &format!("/api/v1/channels/{mic_id}"),
+        Some(r#"{"input_gain_db":6.0,"phase_invert":true,"pan":-0.35}"#),
+    )
+    .await;
+    assert_eq!(pro_ok.status, StatusCode::OK, "{}", pro_ok.text);
+    assert!(approx(pro_ok.json["input_gain_db"].as_f64().unwrap(), 6.0));
+    assert_eq!(pro_ok.json["phase_invert"], true);
+    assert!(approx(pro_ok.json["pan"].as_f64().unwrap(), -0.35));
+
+    // Out-of-range Pro trim or pan is rejected with 400.
+    let bad_trim = call(
+        router.clone(),
+        Method::PATCH,
+        &format!("/api/v1/channels/{mic_id}"),
+        Some(r#"{"input_gain_db":30.0}"#),
+    )
+    .await;
+    assert_eq!(
+        bad_trim.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        bad_trim.text
+    );
+
+    let bad_pan = call(
+        router.clone(),
+        Method::PATCH,
+        &format!("/api/v1/channels/{mic_id}"),
+        Some(r#"{"pan":1.5}"#),
+    )
+    .await;
+    assert_eq!(bad_pan.status, StatusCode::BAD_REQUEST, "{}", bad_pan.text);
+
+    // Create a custom virtual mix and record from it in 24-bit PCM.
+    let mix = call(
+        router.clone(),
+        Method::POST,
+        "/api/v1/mixes",
+        Some(r#"{"name":"MicFX","kind":"virtual"}"#),
+    )
+    .await;
+    assert_eq!(mix.status, StatusCode::CREATED, "{}", mix.text);
+    let mix_id = mix.json["id"].as_str().unwrap().to_owned();
+
+    let rec_start = call(
+        router.clone(),
+        Method::POST,
+        "/api/v1/recorder/start",
+        Some(&format!(
+            r#"{{"source":{{"kind":"custom","id":"{mix_id}"}},"bit_depth":"pcm24"}}"#
+        )),
+    )
+    .await;
+    assert_eq!(rec_start.status, StatusCode::OK, "{}", rec_start.text);
+    assert_eq!(rec_start.json["is_recording"], true);
+    assert_eq!(rec_start.json["source"]["kind"], "custom");
+    assert_eq!(
+        rec_start.json["source"]["id"].as_str(),
+        Some(mix_id.as_str())
+    );
+    assert_eq!(rec_start.json["bit_depth"], "pcm24");
+
+    let rec_stop = call(router, Method::POST, "/api/v1/recorder/stop", None).await;
+    assert_eq!(rec_stop.status, StatusCode::OK, "{}", rec_stop.text);
+    assert_eq!(rec_stop.json["is_recording"], false);
+}

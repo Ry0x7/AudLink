@@ -9,23 +9,28 @@ use tokio::sync::{broadcast, watch};
 use uuid::Uuid;
 
 use crate::domain::models::{
-    infer_channel_kind_for_app, AudioAppInfo, AudioDeviceInfo, AudioDirection, AudioEngineConfig,
-    AudioEngineStatus, AudioSource, AuditionMode, BananaBus, BusPatch, ChannelConfig, ChannelId,
-    ChannelKind, ChannelMixSend, ChannelPatch, ChannelState, CustomMixPatch, CustomMixState,
-    DspChainConfig, DualOutputMode, InputChannelMode, IntellipanConfig, MasterBusState,
-    MeterSnapshot, MixId, MixKind, MixerEvent, MixerState, OutputBus, PluginDescriptor,
-    PluginParamValue, PluginSlotState, Profile, ProfileSummary, RecorderStatus, SimpleFxConfig,
-    SoundPad, SpatialConfig, SpatialPreset, VoicePreset, MAX_CHANNELS, MAX_CHANNEL_PLUGINS,
+    infer_channel_kind_for_app, AntiFeedbackConfig, AudioAppInfo, AudioDeviceInfo, AudioDirection,
+    AudioEngineConfig, AudioEngineStatus, AudioSource, AuditionMode, AuditionTarget, BananaBus,
+    BusPatch, ChannelConfig, ChannelId, ChannelKind, ChannelMixSend, ChannelPatch, ChannelState,
+    CustomMixPatch, CustomMixState, DspChainConfig, DualOutputMode, InputChannelMode,
+    IntellipanConfig, MasterBusState, MeterSnapshot, MixColumnId, MixId, MixKind, MixerEvent,
+    MixerSnapshot, MixerState, OutputBus, PluginDescriptor, PluginParamValue, PluginSlotState,
+    Profile, ProfileSummary, RecorderStatus, RecordingSource, SimpleFxConfig, SoundPad,
+    SpatialConfig, SpatialPreset, VoicePreset, WavBitDepth, MAX_CHANNELS, MAX_CHANNEL_PLUGINS,
     MAX_CUSTOM_MIXES, MAX_GAIN_DB, MAX_NAME_LEN, MAX_PLUGIN_PARAMS, MIN_GAIN_DB,
 };
 use crate::domain::ports::{AudioBackend, ProfileRepository};
 use crate::domain::presets::{apply_simple_comp_gate, apply_voice_preset};
 use crate::domain::validation::{
-    validate_audio_source, validate_bus_patch, validate_channel_config, validate_channel_patch,
-    validate_color_accent, validate_custom_mix_patch, validate_dsp_chain, validate_engine_config,
-    validate_gain_db, validate_ident, validate_intellipan, validate_mixer_snapshot, validate_name,
-    validate_plugin_slot, validate_profile_name, validate_range, validate_simple_fx,
-    validate_sound_pad, validate_spatial,
+    validate_anti_feedback, validate_audio_source, validate_bus_patch, validate_channel_config,
+    validate_channel_patch, validate_color_accent, validate_custom_mix_patch, validate_dsp_chain,
+    validate_engine_config, validate_gain_db, validate_ident, validate_intellipan,
+    validate_mixer_snapshot, validate_name, validate_plugin_slot, validate_profile_name,
+    validate_range, validate_simple_fx, validate_sound_pad, validate_spatial,
+};
+use crate::domain::voicemeeter_import::{parse_voicemeeter_xml, VoicemeeterImportSummary};
+use crate::domain::vst_chain_import::{
+    match_imported_plugins_to_catalog, parse_vst_chain, VstChainImportSummary,
 };
 use crate::error::{AudLinkError, Result};
 
@@ -269,6 +274,15 @@ impl MixerService {
             }
             if let Some(input_mode) = patch.input_mode {
                 ch.input_mode = input_mode;
+            }
+            if let Some(trim_db) = patch.input_gain_db {
+                ch.input_gain_db = trim_db;
+            }
+            if let Some(inv) = patch.phase_invert {
+                ch.phase_invert = inv;
+            }
+            if let Some(pan) = patch.pan {
+                ch.pan = pan;
             }
             if let Some(linked) = patch.linked_faders {
                 ch.linked_faders = linked;
@@ -556,6 +570,7 @@ impl MixerService {
             state.channels = defaults.channels;
             state.master = defaults.master;
             state.custom_mixes = defaults.custom_mixes;
+            state.mix_order = defaults.mix_order;
             state.active_profile = None;
             normalize_state(state);
             Ok(state.clone())
@@ -568,7 +583,42 @@ impl MixerService {
     }
 
     pub fn start_recording(&self, source_bus: OutputBus) -> Result<RecorderStatus> {
-        self.audio.start_recording(source_bus)
+        self.start_recording_source(source_bus.into(), WavBitDepth::Pcm16)
+    }
+
+    pub fn start_recording_source(
+        &self,
+        source: RecordingSource,
+        bit_depth: WavBitDepth,
+    ) -> Result<RecorderStatus> {
+        if let RecordingSource::Custom { id } = source {
+            let exists = self.state.read().custom_mixes.iter().any(|m| m.id == id);
+            if !exists {
+                return Err(AudLinkError::NotFound {
+                    entity: "custom_mix",
+                    id: id.to_string(),
+                });
+            }
+        }
+        self.audio.start_recording_source(source, bit_depth)
+    }
+
+    /// Detaches any isolated per-app channels pointing at `device_id`, e.g. right after switching
+    /// Windows Default Playback to a dedicated System virtual sink so isolated apps never bleed.
+    pub fn clear_isolated_apps_on_device(&self, device_id: &str) -> Result<()> {
+        let id = device_id.trim();
+        if id.is_empty() {
+            return Ok(());
+        }
+        let mut detached = Vec::new();
+        let _ = self.mutate_state(|state| {
+            detached = detach_isolated_apps_from_device(state, id);
+            Ok(())
+        })?;
+        for src in &detached {
+            self.release_isolated_source(src);
+        }
+        Ok(())
     }
 
     pub fn stop_recording(&self) -> Result<RecorderStatus> {
@@ -727,6 +777,22 @@ impl MixerService {
         self.set_channel_spatial(id, preset.to_spatial_config())
     }
 
+    /// Updates a channel's live speaker anti-feedback and karaoke shield settings.
+    pub fn set_channel_anti_feedback(
+        &self,
+        id: ChannelId,
+        config: AntiFeedbackConfig,
+    ) -> Result<ChannelState> {
+        validate_anti_feedback(&config)?;
+        self.mutate_channel(id, |ch| {
+            ch.dsp_chain.anti_feedback = config;
+            if config.enabled {
+                ch.dsp_chain.dsp_bypass = false;
+            }
+            Ok(())
+        })
+    }
+
     pub fn delete_channel(&self, id: ChannelId) -> Result<()> {
         let (removed_source, revision) = self.mutate_state(|state| {
             let idx = state
@@ -797,7 +863,8 @@ impl MixerService {
     pub fn update_banana_bus(&self, bus: BananaBus, patch: BusPatch) -> Result<MasterBusState> {
         validate_bus_patch(&patch)?;
 
-        let (master, revision) = self.mutate_state(|state| {
+        let mut released_isolated: Vec<AudioSource> = Vec::new();
+        let ((master, state_after), revision) = self.mutate_state(|state| {
             let target = state.master.bus_mut(bus);
             if let Some(gain_db) = patch.gain_db {
                 target.gain_db = gain_db;
@@ -813,14 +880,19 @@ impl MixerService {
                 } else {
                     Some(trimmed.to_owned())
                 };
+                if !trimmed.is_empty() {
+                    released_isolated = detach_isolated_apps_from_device(state, trimmed);
+                }
             }
             if let Some(audition) = patch.monitor_output_mix {
                 state.master.monitor_output_mix = audition;
                 state.master.audition_mode = audition.into();
+                state.master.audition_custom_mix_id = None;
             }
             if let Some(mode) = patch.audition_mode {
                 state.master.audition_mode = mode;
                 state.master.monitor_output_mix = mode.to_output_bus();
+                state.master.audition_custom_mix_id = None;
             }
             if let Some(dual) = patch.dual_output_mode {
                 state.master.dual_output_mode = dual;
@@ -828,12 +900,23 @@ impl MixerService {
             if let Some(mirror) = patch.dual_output_mirror_audition {
                 state.master.dual_output_mirror_audition = mirror;
             }
-            Ok(state.master.clone())
+            let detached_state = (!released_isolated.is_empty()).then(|| state.clone());
+            Ok((state.master.clone(), detached_state))
         })?;
 
+        for src in &released_isolated {
+            self.release_isolated_source(src);
+        }
+        if let Some(mut next_state) = state_after {
+            next_state.revision = revision;
+            self.emit(MixerEvent::StateUpdated {
+                revision,
+                state: Box::new(next_state),
+            });
+        }
         self.emit(MixerEvent::MasterUpdated {
             revision,
-            master: master.clone(),
+            master: Box::new(master.clone()),
         });
         Ok(master)
     }
@@ -843,7 +926,7 @@ impl MixerService {
     }
 
     /// Selects which mix is auditioned (`Monitor`, `Stream`, or non-doubling `Both`),
-    /// keeping legacy `monitor_output_mix` in sync.
+    /// keeping legacy `monitor_output_mix` in sync and clearing any custom-mix audition target.
     pub fn set_audition_mode(&self, mode: AuditionMode) -> Result<MasterBusState> {
         self.update_bus(
             OutputBus::Monitor,
@@ -852,6 +935,32 @@ impl MixerService {
                 ..Default::default()
             },
         )
+    }
+
+    /// Selects a dynamic custom mix as the active "Listening to" target.
+    pub fn set_audition_custom_mix(&self, mix_id: MixId) -> Result<MasterBusState> {
+        let (master, revision) = self.mutate_state(|state| {
+            if !state.custom_mixes.iter().any(|m| m.id == mix_id) {
+                return Err(AudLinkError::not_found("mix", mix_id.to_string()));
+            }
+            state.master.audition_custom_mix_id = Some(mix_id);
+            Ok(state.master.clone())
+        })?;
+        self.emit(MixerEvent::MasterUpdated {
+            revision,
+            master: Box::new(master.clone()),
+        });
+        Ok(master)
+    }
+
+    /// Selects any listening target: `Monitor`, `Stream`, `Both`, or `Custom { id }`.
+    pub fn set_audition_target(&self, target: AuditionTarget) -> Result<MasterBusState> {
+        match target {
+            AuditionTarget::Monitor => self.set_audition_mode(AuditionMode::Monitor),
+            AuditionTarget::Stream => self.set_audition_mode(AuditionMode::Stream),
+            AuditionTarget::Both => self.set_audition_mode(AuditionMode::Both),
+            AuditionTarget::Custom { id } => self.set_audition_custom_mix(id),
+        }
     }
 
     /// Selects active physical output(s) when Dual Output mirroring is enabled (`Primary`, `Secondary`, `Both`).
@@ -944,6 +1053,7 @@ impl MixerService {
             state.master = profile.snapshot.master;
             state.engine = profile.snapshot.engine;
             state.custom_mixes = profile.snapshot.custom_mixes;
+            state.mix_order = profile.snapshot.mix_order;
             state.active_profile = Some(profile.name.clone());
             normalize_state(state);
             Ok(state.clone())
@@ -971,6 +1081,99 @@ impl MixerService {
             guard.active_profile = None;
         }
         Ok(())
+    }
+
+    /// Non-destructively imports a Voicemeeter / Banana / Potato `.xml` profile:
+    /// backs up the current live mix as `"Before Voicemeeter Import"` (once), saves the imported
+    /// mix as a new profile, activates it on the live audio engine, and broadcasts updates.
+    pub fn import_voicemeeter_xml(
+        &self,
+        xml: &str,
+        profile_name: &str,
+    ) -> Result<VoicemeeterImportSummary> {
+        const BACKUP_PROFILE: &str = "Before Voicemeeter Import";
+
+        let devices = self.audio.list_devices()?;
+        let parsed = parse_voicemeeter_xml(xml, &devices)?;
+
+        let (engine, live_snapshot, old_isolated) = {
+            let guard = self.state.read();
+            let isolated: Vec<AudioSource> = guard
+                .channels
+                .iter()
+                .filter(|c| c.source.is_isolated())
+                .map(|c| c.source.clone())
+                .collect();
+            (guard.engine, guard.to_snapshot(), isolated)
+        };
+
+        let candidate_snapshot = MixerSnapshot {
+            channels: parsed.channels.clone(),
+            master: parsed.master.clone(),
+            engine,
+            custom_mixes: parsed.custom_mixes.clone(),
+            mix_order: Vec::new(),
+        };
+        validate_mixer_snapshot(&candidate_snapshot)?;
+
+        let existing_profiles = self.profiles.list_profiles()?;
+        let has_backup = existing_profiles
+            .iter()
+            .any(|p| p.name.eq_ignore_ascii_case(BACKUP_PROFILE));
+        let mut taken: Vec<String> = existing_profiles.into_iter().map(|p| p.name).collect();
+        if !has_backup {
+            self.profiles.save_profile(Profile {
+                name: BACKUP_PROFILE.to_owned(),
+                updated_at_ms: unix_timestamp_ms(),
+                snapshot: live_snapshot,
+            })?;
+            taken.push(BACKUP_PROFILE.to_owned());
+        }
+
+        let base_name = sanitize_profile_base_name(profile_name);
+        let deduped = unique_channel_name(&base_name, taken.iter().map(String::as_str));
+        let final_name = validate_profile_name(&deduped)?;
+
+        let (next_state, revision) = self.mutate_state(|state| {
+            state.channels = parsed.channels;
+            state.master = parsed.master;
+            state.custom_mixes = parsed.custom_mixes;
+            state.mix_order.clear();
+            state.selected_spectrum_channel = None;
+            state.active_profile = Some(final_name.clone());
+            normalize_state(state);
+            Ok(state.clone())
+        })?;
+
+        for src in &old_isolated {
+            self.release_isolated_source(src);
+        }
+
+        self.profiles.save_profile(Profile {
+            name: final_name.clone(),
+            updated_at_ms: unix_timestamp_ms(),
+            snapshot: next_state.to_snapshot(),
+        })?;
+
+        self.emit(MixerEvent::ProfileActivated {
+            revision,
+            name: final_name.clone(),
+        });
+        self.emit(MixerEvent::StateUpdated {
+            revision,
+            state: Box::new(next_state),
+        });
+
+        Ok(VoicemeeterImportSummary {
+            profile_name: final_name,
+            strips_imported: parsed.strips_imported,
+            buses_imported: parsed.buses_imported,
+            matched_devices: parsed.matched_devices,
+            unmatched_devices: parsed.unmatched_devices,
+            mic_dsp_imported: parsed.mic_dsp_imported,
+            auto_wired_mic_output: parsed.auto_wired_mic_output,
+            patch_insert_strips: parsed.patch_insert_strips,
+        })
     }
 
     pub fn list_audio_apps(&self) -> Result<Vec<AudioAppInfo>> {
@@ -1020,6 +1223,89 @@ impl MixerService {
         })
     }
 
+    /// Renames a built-in mix column (`My Mix` / `Stream Mix`) to a trimmed label (`<= 40` chars).
+    pub fn rename_builtin_mix(&self, bus: OutputBus, name: String) -> Result<MixerState> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(AudLinkError::validation("name", "must not be empty"));
+        }
+        if trimmed.chars().count() > 40 {
+            return Err(AudLinkError::validation(
+                "name",
+                "must be at most 40 characters",
+            ));
+        }
+        if trimmed.chars().any(char::is_control) {
+            return Err(AudLinkError::validation(
+                "name",
+                "must not contain control characters",
+            ));
+        }
+        let label = trimmed.to_owned();
+        let (mut next, revision) = self.mutate_state(|state| {
+            match bus {
+                OutputBus::Monitor => state.master.monitor_label = Some(label),
+                OutputBus::Stream => state.master.stream_label = Some(label),
+            }
+            Ok(state.clone())
+        })?;
+        next.revision = revision;
+        self.emit(MixerEvent::MasterUpdated {
+            revision,
+            master: Box::new(next.master.clone()),
+        });
+        Ok(next)
+    }
+
+    /// Shows or hides a built-in mix column (`Monitor` / `Stream`).
+    /// Rejects hiding when doing so would leave zero visible mixes across built-in + custom mixes.
+    pub fn set_builtin_mix_visible(&self, bus: OutputBus, visible: bool) -> Result<MixerState> {
+        let (mut next, revision) = self.mutate_state(|state| {
+            match bus {
+                OutputBus::Monitor => state.master.hide_monitor_mix = !visible,
+                OutputBus::Stream => state.master.hide_stream_mix = !visible,
+            }
+            if state.visible_mix_count() == 0 {
+                return Err(AudLinkError::validation(
+                    "mix",
+                    "at least one mix must remain visible",
+                ));
+            }
+            // If we just hid the currently auditioned built-in mix, move listening to the first visible mix.
+            if !visible && state.master.audition_custom_mix_id.is_none() {
+                let hid_active = matches!(
+                    (bus, state.master.effective_audition_mode()),
+                    (OutputBus::Monitor, AuditionMode::Monitor)
+                        | (OutputBus::Stream, AuditionMode::Stream)
+                );
+                if hid_active {
+                    if let Some(first) = state.ordered_visible_mix_columns().into_iter().next() {
+                        match first {
+                            MixColumnId::Monitor => {
+                                state.master.audition_mode = AuditionMode::Monitor;
+                                state.master.monitor_output_mix = OutputBus::Monitor;
+                            }
+                            MixColumnId::Stream => {
+                                state.master.audition_mode = AuditionMode::Stream;
+                                state.master.monitor_output_mix = OutputBus::Stream;
+                            }
+                            MixColumnId::Custom { id } => {
+                                state.master.audition_custom_mix_id = Some(id);
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(state.clone())
+        })?;
+        next.revision = revision;
+        self.emit(MixerEvent::MasterUpdated {
+            revision,
+            master: Box::new(next.master.clone()),
+        });
+        Ok(next)
+    }
+
     pub fn list_mixes(&self) -> Vec<CustomMixState> {
         self.state.read().custom_mixes.clone()
     }
@@ -1059,7 +1345,8 @@ impl MixerService {
 
     pub fn update_mix(&self, id: MixId, patch: CustomMixPatch) -> Result<CustomMixState> {
         validate_custom_mix_patch(&patch)?;
-        self.mutate_and_broadcast(|state| {
+        let mut released_isolated: Vec<AudioSource> = Vec::new();
+        let updated = self.mutate_and_broadcast(|state| {
             let mix = state
                 .custom_mixes
                 .iter_mut()
@@ -1071,10 +1358,12 @@ impl MixerService {
             if let Some(kind) = patch.kind {
                 mix.kind = kind;
             }
-            if let Some(device_id) = patch.output_device_id {
+            let assigned_device = patch.output_device_id.map(|device_id| {
                 let trimmed = device_id.trim();
-                mix.output_device_id = (!trimmed.is_empty()).then(|| trimmed.to_owned());
-            }
+                let next = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+                mix.output_device_id = next.clone();
+                next
+            });
             if let Some(gain_db) = patch.gain_db {
                 mix.gain_db = gain_db;
             }
@@ -1084,8 +1373,16 @@ impl MixerService {
             if let Some(color) = patch.color_accent {
                 mix.color_accent = validate_color_accent("color_accent", &color)?;
             }
-            Ok(mix.clone())
-        })
+            let mix_out = mix.clone();
+            if let Some(Some(dev_id)) = assigned_device {
+                released_isolated = detach_isolated_apps_from_device(state, &dev_id);
+            }
+            Ok(mix_out)
+        })?;
+        for src in &released_isolated {
+            self.release_isolated_source(src);
+        }
+        Ok(updated)
     }
 
     /// Deletes a custom mix and every channel send that pointed at it.
@@ -1096,10 +1393,44 @@ impl MixerService {
             if state.custom_mixes.len() == before {
                 return Err(AudLinkError::not_found("mix", id.to_string()));
             }
+            if state.visible_mix_count() == 0 {
+                return Err(AudLinkError::validation(
+                    "mix",
+                    "at least one mix must remain visible",
+                ));
+            }
             for ch in &mut state.channels {
                 ch.custom_sends.retain(|s| s.mix_id != id);
             }
+            state.mix_order.retain(|m| *m != MixColumnId::Custom { id });
+            if state.master.audition_custom_mix_id == Some(id) {
+                state.master.audition_custom_mix_id = None;
+            }
             Ok(())
+        })
+    }
+
+    /// Persists a custom display order for mixes (built-in Monitor/Stream + custom mixes).
+    pub fn reorder_mixes(&self, ordered: Vec<MixColumnId>) -> Result<Vec<MixColumnId>> {
+        self.mutate_and_broadcast(|state| {
+            let valid_customs: HashSet<MixId> = state.custom_mixes.iter().map(|m| m.id).collect();
+            let mut seen = HashSet::with_capacity(ordered.len());
+            for col in &ordered {
+                if !seen.insert(*col) {
+                    return Err(AudLinkError::validation(
+                        "mix_order",
+                        "contains duplicate mix ids",
+                    ));
+                }
+                if let MixColumnId::Custom { id } = col {
+                    if !valid_customs.contains(id) {
+                        return Err(AudLinkError::not_found("mix", id.to_string()));
+                    }
+                }
+            }
+            state.mix_order = ordered;
+            normalize_state(state);
+            Ok(state.ordered_visible_mix_columns())
         })
     }
 
@@ -1166,6 +1497,37 @@ impl MixerService {
             }
             ch.plugins.push(slot);
             Ok(())
+        })
+    }
+
+    /// Parses a Cantabile / Wave Link / Light Host / generic plugin-chain export and appends
+    /// every plugin found in `catalog` onto the channel's FX chain (skipping loaded ones).
+    pub fn import_vst_chain(
+        &self,
+        channel_id: ChannelId,
+        content: &str,
+        file_name_hint: Option<&str>,
+        catalog: &[PluginDescriptor],
+    ) -> Result<VstChainImportSummary> {
+        let parsed = parse_vst_chain(content, file_name_hint)?;
+        let mut matched_plugins = Vec::new();
+        let mut unmatched_plugins = Vec::new();
+        let channel = self.mutate_channel(channel_id, |ch| {
+            let (slots, unmatched) =
+                match_imported_plugins_to_catalog(&parsed.specs, catalog, &ch.plugins);
+            for slot in &slots {
+                validate_plugin_slot(slot)?;
+            }
+            matched_plugins = slots.iter().map(|s| s.name.clone()).collect();
+            unmatched_plugins = unmatched;
+            ch.plugins.extend(slots);
+            Ok(())
+        })?;
+        Ok(VstChainImportSummary {
+            source_host: parsed.source_host,
+            channel_name: channel.name,
+            matched_plugins,
+            unmatched_plugins,
         })
     }
 
@@ -1290,35 +1652,45 @@ impl MixerService {
         let _ = self.events.send(event);
     }
 
-    fn used_device_ids_snapshot(&self, exclude_channel: Option<ChannelId>) -> Vec<String> {
+    /// Splits currently-used endpoints into `(blocked_ids, app_used_ids)`:
+    /// - `blocked_ids`: output buses (`A1`–`B2`), custom mixes (`MicFX`), and non-app channels
+    ///   (`LoopbackDevice` / `InputDevice`) — NEVER eligible for per-app quarantine.
+    /// - `app_used_ids`: virtual sinks currently assigned to other `Application` channels —
+    ///   avoided first so dedicated sinks win, but safely shareable as a silent quarantine
+    ///   fallback when all dedicated sinks are taken (because apps capture via per-process loopback).
+    fn isolation_device_ids_snapshot(
+        &self,
+        exclude_channel: Option<ChannelId>,
+    ) -> (Vec<String>, Vec<String>) {
         let guard = self.state.read();
-        let mut used = Vec::new();
+        let mut blocked = Vec::new();
+        let mut app_used = Vec::new();
         for ch in &guard.channels {
             if Some(ch.id) == exclude_channel {
                 continue;
             }
             if let Some(id) = ch.source.device_id() {
-                used.push(id.to_owned());
+                blocked.push(id.to_owned());
             }
             if let AudioSource::Application {
                 isolated_device_id: Some(id),
                 ..
             } = &ch.source
             {
-                used.push(id.clone());
+                app_used.push(id.clone());
             }
         }
         for bus in BananaBus::ALL {
             if let Some(id) = &guard.master.bus(bus).output_device_id {
-                used.push(id.clone());
+                blocked.push(id.clone());
             }
         }
         for mix in &guard.custom_mixes {
             if let Some(id) = &mix.output_device_id {
-                used.push(id.clone());
+                blocked.push(id.clone());
             }
         }
-        used
+        (blocked, app_used)
     }
 
     fn resolve_app_pid(&self, process_name: &str, pid: Option<u32>) -> Option<u32> {
@@ -1357,11 +1729,14 @@ impl MixerService {
                 isolated_device_name: None,
             };
         };
-        let used = self.used_device_ids_snapshot(exclude_channel);
-        match self
-            .audio
-            .isolate_app_to_virtual_endpoint(resolved_pid, &process_name, kind, &used)
-        {
+        let (blocked, app_used) = self.isolation_device_ids_snapshot(exclude_channel);
+        match self.audio.isolate_app_to_virtual_endpoint_with_fallback(
+            resolved_pid,
+            &process_name,
+            kind,
+            &blocked,
+            &app_used,
+        ) {
             Ok(Some((dev_id, dev_name))) => AudioSource::Application {
                 process_name,
                 pid: Some(resolved_pid),
@@ -1390,6 +1765,35 @@ impl MixerService {
             }
         }
     }
+}
+
+/// Detaches any isolated `AudioSource::Application` channels that pointed at `device_id`
+/// so assigning an output bus or custom mix (such as `MicFX`) to a virtual sink never
+/// causes an app channel to share that sink with AudLink's own mic/mix output.
+fn detach_isolated_apps_from_device(state: &mut MixerState, device_id: &str) -> Vec<AudioSource> {
+    let mut released = Vec::new();
+    for ch in &mut state.channels {
+        let collides = matches!(
+            &ch.source,
+            AudioSource::Application {
+                isolated_device_id: Some(id),
+                ..
+            } if id == device_id
+        );
+        if collides {
+            released.push(ch.source.clone());
+            if let AudioSource::Application {
+                isolated_device_id,
+                isolated_device_name,
+                ..
+            } = &mut ch.source
+            {
+                *isolated_device_id = None;
+                *isolated_device_name = None;
+            }
+        }
+    }
+    released
 }
 
 fn process_stem_key(name: &str) -> String {
@@ -1422,6 +1826,24 @@ fn clean_app_channel_name(display_name: &str, process_name: &str) -> String {
         "App".to_owned()
     } else {
         clean.trim().to_owned()
+    }
+}
+
+fn sanitize_profile_base_name(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, '/' | '\\'))
+        .collect::<String>()
+        .replace("..", "")
+        .trim()
+        .chars()
+        .take(MAX_NAME_LEN)
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() || trimmed == "." {
+        "Voicemeeter Import".to_owned()
+    } else {
+        trimmed.to_owned()
     }
 }
 
@@ -1502,6 +1924,14 @@ fn plugin_index(ch: &ChannelState, slot_id: Uuid) -> Result<usize> {
 
 fn normalize_state(state: &mut MixerState) {
     let mix_ids: HashSet<MixId> = state.custom_mixes.iter().map(|m| m.id).collect();
+    let mut seen_mix_cols = HashSet::with_capacity(state.mix_order.len());
+    state.mix_order.retain(|col| {
+        let exists = match col {
+            MixColumnId::Monitor | MixColumnId::Stream => true,
+            MixColumnId::Custom { id } => mix_ids.contains(id),
+        };
+        exists && seen_mix_cols.insert(*col)
+    });
     for (idx, ch) in state.channels.iter_mut().enumerate() {
         ch.order = idx;
         ch.sync_linear_gains();
@@ -1511,6 +1941,11 @@ fn normalize_state(state: &mut MixerState) {
     }
     for bus in BananaBus::ALL {
         state.master.bus_mut(bus).sync_linear_gain();
+    }
+    if let Some(id) = state.master.audition_custom_mix_id {
+        if !mix_ids.contains(&id) {
+            state.master.audition_custom_mix_id = None;
+        }
     }
 }
 
@@ -1605,6 +2040,9 @@ mod tests {
                 sample_rate: 48_000,
                 buffer_frames: 256,
                 xrun_count: 0,
+                exclusive_active: false,
+                output_format: "32-bit Float Shared".into(),
+                virtual_mic_isolated: false,
             }
         }
 
@@ -2178,6 +2616,62 @@ mod tests {
     }
 
     #[test]
+    fn import_vst_chain_appends_onto_mic_caps_rack_and_reports_unmatched() {
+        use crate::domain::models::{PluginDescriptor, PluginFormat};
+        let (svc, _) = make_service(MixerState::default_studio());
+        let mic = svc
+            .list_channels()
+            .into_iter()
+            .find(|c| c.kind == ChannelKind::Mic)
+            .expect("studio mic");
+        let catalog: Vec<PluginDescriptor> = (0..=MAX_CHANNEL_PLUGINS)
+            .map(|i| PluginDescriptor {
+                id: format!("com.test.fx{i}"),
+                name: format!("Vocal FX {i}"),
+                vendor: "Test".into(),
+                format: PluginFormat::Vst3,
+                path: format!("C:/vst/VocalFX{i}.vst3"),
+            })
+            .collect();
+
+        let chain = r#"{"rackSlots": [
+            {"name": "Vocal FX 0", "fileName": "D:\\old\\VocalFX0.vst3", "bypassed": true},
+            {"name": "Vocal FX 1", "fileName": "C:\\vst\\VocalFX1.vst3"},
+            {"name": "Missing Deesser", "fileName": "C:\\vst\\Deess.vst3"}
+        ]}"#;
+        let summary = svc
+            .import_vst_chain(mic.id, chain, Some("Vocals.cantabileRack"), &catalog)
+            .unwrap();
+        assert_eq!(summary.source_host, "Cantabile");
+        assert_eq!(summary.channel_name, mic.name);
+        assert_eq!(summary.matched_plugins, ["Vocal FX 0", "Vocal FX 1"]);
+        assert_eq!(summary.unmatched_plugins, ["Missing Deesser"]);
+        let plugins = svc.get_channel(mic.id).unwrap().plugins;
+        assert_eq!(plugins.len(), mic.plugins.len() + 2);
+        assert!(!plugins[plugins.len() - 2].enabled, "bypass carries over");
+
+        // Re-importing the full catalog skips loaded plugins and stops at the rack cap.
+        let all: Vec<String> = catalog
+            .iter()
+            .map(|d| format!(r#"{{"name": "{}"}}"#, d.name))
+            .collect();
+        let summary = svc
+            .import_vst_chain(mic.id, &format!("[{}]", all.join(",")), None, &catalog)
+            .unwrap();
+        assert_eq!(
+            svc.get_channel(mic.id).unwrap().plugins.len(),
+            MAX_CHANNEL_PLUGINS
+        );
+        assert!(summary
+            .unmatched_plugins
+            .iter()
+            .all(|n| n.ends_with("(rack full)")));
+        assert!(svc
+            .import_vst_chain(mic.id, "not a chain", None, &catalog)
+            .is_err());
+    }
+
+    #[test]
     fn default_studio_echo_guards_input_mode_and_selected_spectrum() {
         let (svc, _) = make_service(MixerState::default_studio());
         let channels = svc.list_channels();
@@ -2318,5 +2812,357 @@ mod tests {
             ..custom
         };
         assert!(svc.set_channel_spatial(ch_id, bad_rate).is_err());
+    }
+
+    #[test]
+    fn rename_and_hide_builtin_mixes_enforce_limits_and_last_visible_guard() {
+        let (svc, _) = make_service(MixerState::default_studio());
+        let mut rx = svc.subscribe_events();
+
+        // Defaults fall back cleanly when labels are unset.
+        let init = svc.state_snapshot();
+        assert_eq!(init.master.monitor_display_name(), "My Mix");
+        assert_eq!(init.master.stream_display_name(), "Stream Mix");
+        assert_eq!(init.visible_mix_count(), 2);
+
+        // Valid rename trims whitespace, persists on MasterBusState, and emits MasterUpdated.
+        let renamed = svc
+            .rename_builtin_mix(OutputBus::Monitor, "  IEM Audio  ".into())
+            .unwrap();
+        assert_eq!(renamed.master.monitor_display_name(), "IEM Audio");
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            MixerEvent::MasterUpdated { .. }
+        ));
+
+        let renamed_stream = svc
+            .rename_builtin_mix(OutputBus::Stream, "Speaker".into())
+            .unwrap();
+        assert_eq!(renamed_stream.master.stream_display_name(), "Speaker");
+
+        // Empty, control-char, or >40 char names are rejected.
+        assert!(svc
+            .rename_builtin_mix(OutputBus::Monitor, "   ".into())
+            .is_err());
+        assert!(svc
+            .rename_builtin_mix(OutputBus::Monitor, "a".repeat(41))
+            .is_err());
+        assert!(svc
+            .rename_builtin_mix(OutputBus::Monitor, "Bad\nName".into())
+            .is_err());
+
+        // Hiding Monitor succeeds while Stream is still visible; hiding Stream too is rejected.
+        let hidden = svc
+            .set_builtin_mix_visible(OutputBus::Monitor, false)
+            .unwrap();
+        assert!(hidden.master.hide_monitor_mix);
+        assert_eq!(hidden.visible_mix_count(), 1);
+        assert!(svc
+            .set_builtin_mix_visible(OutputBus::Stream, false)
+            .is_err());
+
+        // Adding a custom mix allows hiding Stream too, while guarding the last custom mix.
+        let custom = svc.create_mix("Mic", MixKind::Hardware, None).unwrap();
+        let both_hidden = svc
+            .set_builtin_mix_visible(OutputBus::Stream, false)
+            .unwrap();
+        assert!(both_hidden.master.hide_monitor_mix && both_hidden.master.hide_stream_mix);
+        assert_eq!(both_hidden.visible_mix_count(), 1);
+        assert!(svc.delete_mix(custom.id).is_err());
+
+        // Restoring a built-in mix restores visibility and allows deleting the custom mix.
+        let restored = svc
+            .set_builtin_mix_visible(OutputBus::Monitor, true)
+            .unwrap();
+        assert!(!restored.master.hide_monitor_mix);
+        assert_eq!(restored.visible_mix_count(), 2);
+        svc.delete_mix(custom.id).unwrap();
+    }
+
+    #[test]
+    fn import_voicemeeter_xml_backs_up_live_mix_saves_profile_and_deduplicates() {
+        let (svc, _) = make_service(MixerState::default_studio());
+        let original_channels = svc.list_channels();
+        let mut rx = svc.subscribe_events();
+
+        let xml = r#"<?xml version="1.0" encoding="utf-8"?>
+        <VBAudioVoicemeeterSettings>
+          <VoiceMeeterDeviceConfiguration>
+            <OutputDev index='1' name="WDM: Headphones" />
+            <InputDev index='1' name="MME: Missing Studio Mic" />
+          </VoiceMeeterDeviceConfiguration>
+          <VoiceMeeterParameters>
+            <Strip index='1' name="Studio Mic" dblevel='-3.0' busa1='0' busb1='1' />
+            <Strip index='4' name="VAIO" dblevel='0.0' busa1='1' busb1='1' />
+            <Bus index='1' dblevel='-1.0' mute='0' />
+            <Bus index='4' dblevel='0.0' mute='0' />
+          </VoiceMeeterParameters>
+        </VBAudioVoicemeeterSettings>"#;
+
+        let summary = svc.import_voicemeeter_xml(xml, "").unwrap();
+        assert_eq!(summary.profile_name, "Voicemeeter Import");
+        assert_eq!(summary.strips_imported, 2);
+        assert_eq!(summary.buses_imported, 2);
+        assert_eq!(summary.matched_devices, 1);
+        assert_eq!(summary.unmatched_devices, vec!["Missing Studio Mic"]);
+
+        // Live state updated and active profile switched.
+        let live = svc.state_snapshot();
+        assert_eq!(live.active_profile.as_deref(), Some("Voicemeeter Import"));
+        assert_eq!(live.channels.len(), 2);
+        assert_eq!(live.channels[0].name, "Studio Mic");
+        assert_eq!(
+            live.master.monitor.output_device_id.as_deref(),
+            Some("dev-1")
+        );
+        assert_eq!(live.master.monitor.gain_db, -1.0);
+        assert!(!live.master.dual_output_mirror_audition);
+
+        // Both ProfileActivated and StateUpdated were broadcast.
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            MixerEvent::ProfileActivated { ref name, .. } if name == "Voicemeeter Import"
+        ));
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            MixerEvent::StateUpdated { .. }
+        ));
+
+        // Second import keeps the original backup intact and deduplicates the new profile name.
+        let summary2 = svc
+            .import_voicemeeter_xml(xml, "Voicemeeter Import")
+            .unwrap();
+        assert_eq!(summary2.profile_name, "Voicemeeter Import 2");
+        let names: Vec<String> = svc
+            .list_profiles()
+            .unwrap()
+            .into_iter()
+            .map(|p| p.name)
+            .collect();
+        assert!(names.contains(&"Before Voicemeeter Import".to_owned()));
+        assert!(names.contains(&"Voicemeeter Import".to_owned()));
+        assert!(names.contains(&"Voicemeeter Import 2".to_owned()));
+
+        // Restoring the backup brings back the original pre-import studio mix.
+        let restored = svc.activate_profile("Before Voicemeeter Import").unwrap();
+        assert_eq!(restored.channels.len(), original_channels.len());
+    }
+
+    #[test]
+    fn import_voicemeeter_potato_xml_persists_custom_mixes_and_sends() {
+        let (svc, _) = make_service(MixerState::default_studio());
+
+        let xml = r#"<?xml version="1.0" encoding="utf-8"?>
+        <VBAudioVoicemeeterSettings>
+          <VoiceMeeterDeviceConfiguration>
+            <OutputDev index='4' name="WDM: Headphones" />
+          </VoiceMeeterDeviceConfiguration>
+          <VoiceMeeterParameters>
+            <Strip index='1' name="Mic" dblevel='-2.0' mute='0' busa1='0' busa4='1' busb1='1' busb3='1' />
+            <Strip index='6' dblevel='0.0' mute='0' busa1='1' busa5='1' busb1='1' />
+            <Bus index='1' dblevel='0.0' mute='0' />
+            <Bus index='4' dblevel='-3.0' mute='0' />
+            <Bus index='5' dblevel='-6.0' mute='1' />
+            <Bus index='6' dblevel='-1.0' mute='0' />
+            <Bus index='8' dblevel='-4.0' mute='0' />
+          </VoiceMeeterParameters>
+        </VBAudioVoicemeeterSettings>"#;
+
+        let summary = svc.import_voicemeeter_xml(xml, "Potato Studio").unwrap();
+        assert_eq!(summary.profile_name, "Potato Studio");
+        assert_eq!(summary.strips_imported, 2);
+        assert_eq!(summary.buses_imported, 5);
+        assert_eq!(summary.matched_devices, 1);
+
+        let live = svc.state_snapshot();
+        assert_eq!(live.custom_mixes.len(), 3);
+        let a4 = &live.custom_mixes[0];
+        let a5 = &live.custom_mixes[1];
+        let b3 = &live.custom_mixes[2];
+        assert_eq!((a4.name.as_str(), a4.kind), ("A4", MixKind::Hardware));
+        assert_eq!(a4.output_device_id.as_deref(), Some("dev-1"));
+        assert_eq!(a4.gain_db, -3.0);
+        assert_eq!((a5.name.as_str(), a5.muted), ("A5", true));
+        assert_eq!(
+            (b3.name.as_str(), b3.kind, b3.gain_db),
+            ("B3", MixKind::Virtual, -4.0)
+        );
+        assert_eq!(live.channels[0].custom_sends.len(), 3);
+        assert!(live.channels[0].custom_sends[0].routed);
+        assert!(!live.channels[0].custom_sends[1].routed);
+        assert!(live.channels[0].custom_sends[2].routed);
+
+        // Switching to backup and back restores Potato's custom_mixes and sends intact.
+        svc.activate_profile("Before Voicemeeter Import").unwrap();
+        assert!(svc.state_snapshot().custom_mixes.is_empty());
+        let reloaded = svc.activate_profile("Potato Studio").unwrap();
+        assert_eq!(reloaded.custom_mixes, live.custom_mixes);
+        assert_eq!(
+            reloaded.channels[0].custom_sends,
+            live.channels[0].custom_sends
+        );
+    }
+
+    #[test]
+    fn reorder_mixes_persists_through_profiles_and_handles_add_hide_delete() {
+        let (svc, _) = make_service(MixerState::default_studio());
+        let mix_a = svc.create_mix("VOD", MixKind::Virtual, None).unwrap();
+        let mix_b = svc.create_mix("Speakers", MixKind::Hardware, None).unwrap();
+        let col_a = MixColumnId::Custom { id: mix_a.id };
+        let col_b = MixColumnId::Custom { id: mix_b.id };
+
+        // Default order: Monitor, Stream, custom mixes in creation order.
+        assert_eq!(
+            svc.state_snapshot().ordered_visible_mix_columns(),
+            vec![MixColumnId::Monitor, MixColumnId::Stream, col_a, col_b]
+        );
+
+        // Reorder mixes freely across built-ins and customs.
+        let desired = vec![col_b, MixColumnId::Stream, col_a, MixColumnId::Monitor];
+        let applied = svc.reorder_mixes(desired.clone()).unwrap();
+        assert_eq!(applied, desired);
+        assert_eq!(svc.state_snapshot().ordered_visible_mix_columns(), desired);
+
+        // Reject duplicates and unknown custom mix ids.
+        assert!(svc
+            .reorder_mixes(vec![MixColumnId::Monitor, MixColumnId::Monitor])
+            .is_err());
+        assert!(svc
+            .reorder_mixes(vec![MixColumnId::Custom { id: Uuid::new_v4() }])
+            .is_err());
+
+        // Survives snapshot + profile save/reset/activate round-trip.
+        svc.save_profile("Custom Order").unwrap();
+        svc.reset_to_default_studio().unwrap();
+        assert_eq!(
+            svc.state_snapshot().ordered_visible_mix_columns(),
+            vec![MixColumnId::Monitor, MixColumnId::Stream]
+        );
+        let restored = svc.activate_profile("Custom Order").unwrap();
+        assert_eq!(restored.ordered_visible_mix_columns(), desired);
+
+        // Newly added mix appends at end; hidden built-in is skipped; deleted mix is pruned.
+        let mix_c = svc.create_mix("Chat", MixKind::Virtual, None).unwrap();
+        let col_c = MixColumnId::Custom { id: mix_c.id };
+        assert_eq!(
+            svc.state_snapshot().ordered_visible_mix_columns(),
+            vec![
+                col_b,
+                MixColumnId::Stream,
+                col_a,
+                MixColumnId::Monitor,
+                col_c
+            ]
+        );
+
+        svc.set_builtin_mix_visible(OutputBus::Stream, false)
+            .unwrap();
+        assert_eq!(
+            svc.state_snapshot().ordered_visible_mix_columns(),
+            vec![col_b, col_a, MixColumnId::Monitor, col_c]
+        );
+
+        svc.delete_mix(mix_a.id).unwrap();
+        assert_eq!(
+            svc.state_snapshot().ordered_visible_mix_columns(),
+            vec![col_b, MixColumnId::Monitor, col_c]
+        );
+
+        // Restoring the hidden built-in keeps its recorded slot.
+        svc.set_builtin_mix_visible(OutputBus::Stream, true)
+            .unwrap();
+        assert_eq!(
+            svc.state_snapshot().ordered_visible_mix_columns(),
+            vec![col_b, MixColumnId::Stream, MixColumnId::Monitor, col_c]
+        );
+    }
+
+    #[test]
+    fn audition_custom_mix_anti_feedback_and_sink_collision_detachment() {
+        let (svc, backend) = make_service(MixerState::empty());
+        backend.virtual_sinks.write().push((
+            "vb-cable".into(),
+            "CABLE Input (VB-Audio Virtual Cable)".into(),
+        ));
+
+        // Create an app channel isolated onto vb-cable.
+        let spotify = svc
+            .create_app_channel(AudioAppInfo {
+                pid: 4242,
+                process_name: "Spotify.exe".into(),
+                display_name: "Spotify".into(),
+                has_active_audio_session: true,
+            })
+            .unwrap();
+        assert!(matches!(
+            &spotify.source,
+            AudioSource::Application {
+                isolated_device_id: Some(id),
+                ..
+            } if id == "vb-cable"
+        ));
+
+        // Create custom mixes and audition one via `set_audition_custom_mix`.
+        let mix = svc.create_mix("MicFX", MixKind::Virtual, None).unwrap();
+        let master = svc.set_audition_custom_mix(mix.id).unwrap();
+        assert_eq!(master.audition_custom_mix_id, Some(mix.id));
+        assert_eq!(
+            master.effective_audition_target(&svc.list_mixes()),
+            AuditionTarget::Custom { id: mix.id }
+        );
+
+        // Assigning MicFX to vb-cable must detach Spotify from vb-cable so Spotify never captures MicFX.
+        svc.update_mix(
+            mix.id,
+            CustomMixPatch {
+                output_device_id: Some("vb-cable".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let spotify_after = svc.get_channel(spotify.id).unwrap();
+        assert!(
+            !spotify_after.source.is_isolated(),
+            "colliding isolated app must be detached when a mix claims its virtual sink"
+        );
+
+        // Deleting the auditioned custom mix clears `audition_custom_mix_id`.
+        svc.delete_mix(mix.id).unwrap();
+        assert_eq!(svc.state_snapshot().master.audition_custom_mix_id, None);
+
+        // Anti-feedback validation + persistence.
+        let mic = svc
+            .create_channel(ChannelConfig {
+                name: "Karaoke Mic".into(),
+                kind: ChannelKind::Mic,
+                input_device_id: None,
+                color_accent: None,
+                source: Some(AudioSource::DefaultInput),
+            })
+            .unwrap();
+        let updated = svc
+            .set_channel_anti_feedback(
+                mic.id,
+                AntiFeedbackConfig {
+                    enabled: true,
+                    strength: 0.85,
+                    freq_shift_hz: 4.5,
+                    echo_cancel: true,
+                    low_latency_mic: true,
+                },
+            )
+            .unwrap();
+        assert!(updated.dsp_chain.anti_feedback.enabled);
+        assert!(!updated.dsp_chain.dsp_bypass);
+        assert!(svc
+            .set_channel_anti_feedback(
+                mic.id,
+                AntiFeedbackConfig {
+                    enabled: true,
+                    strength: 1.5,
+                    ..Default::default()
+                },
+            )
+            .is_err());
     }
 }

@@ -8,19 +8,20 @@ use gpui::{
     div, prelude::*, px, Context, Div, FontWeight, Hsla, MouseButton, Window, WindowControlArea,
 };
 
-use crate::ui::components::controls::{button, segmented, ViewAction};
+use crate::ui::components::controls::{button_raw, segmented, ViewAction};
 use crate::ui::design::icons::{
-    brand_mark, icon, ARROW_DOWN, EYE, HELP_CIRCLE, MINI_WINDOW, MOON, PLUS, SUN, WIN_CLOSE,
+    brand_mark, icon, ARROW_DOWN, EYE, HELP_CIRCLE, MENU, MINI_WINDOW, MOON, PLUS, SUN, WIN_CLOSE,
     WIN_MAX, WIN_MIN, WIN_RESTORE,
 };
 use crate::ui::design::theme::alpha;
 use crate::ui::design::tokens::{
-    CONTROL_MD_PX, RADIUS_CONTROL, RADIUS_PILL, SPACE_1, SPACE_2, SPACE_3, SPACE_4,
+    CONTROL_MD_PX, RADIUS_CONTROL, RADIUS_PILL, SIDEBAR_COLLAPSED_PX, SPACE_1, SPACE_2, SPACE_3,
     TITLEBAR_HEIGHT_PX,
 };
-use crate::ui::design::typography::{TEXT_CAPTION, TEXT_SECTION};
+use crate::ui::design::typography::{tabular_nums, MONO_FONT_FAMILY, TEXT_CAPTION, TEXT_SECTION};
 use crate::ui::model::{NavPage, UiMode};
 use crate::ui::overlays::popovers::PopoverKind;
+use crate::ui::pages::settings::SettingsTab;
 use crate::ui::state::{MixerView, UpdateStatus};
 
 impl MixerView {
@@ -34,7 +35,7 @@ impl MixerView {
             .flex()
             .items_center()
             .gap(px(SPACE_3))
-            .pl(px(SPACE_4))
+            .pl(px(SPACE_1))
             .pr(px(SPACE_2))
             .h_full()
             .window_control_area(WindowControlArea::Drag)
@@ -63,6 +64,62 @@ impl MixerView {
             cx,
         );
 
+        let pro_telemetry = pro.then(|| {
+            let sr_khz = f64::from(self.engine_status.sample_rate) / 1000.0;
+            let lat_ms = f64::from(self.engine_status.buffer_frames) * 1000.0
+                / f64::from(self.engine_status.sample_rate.max(1));
+            let fmt_tag = if self.engine_status.exclusive_active {
+                "EXCL"
+            } else {
+                "SHRD"
+            };
+            let xruns = self.engine_status.xrun_count;
+            let status_color = if xruns > 0 {
+                p.warn
+            } else if self.engine_status.exclusive_active {
+                p.success
+            } else {
+                p.text_secondary
+            };
+            div()
+                .id("tb-pro-telemetry")
+                .flex_none()
+                .h(px(26.0))
+                .px(px(9.0))
+                .ml(px(8.0))
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .rounded(px(RADIUS_PILL))
+                .bg(p.bg_elevated)
+                .border_1()
+                .border_color(if xruns > 0 {
+                    alpha(p.warn, 0.45)
+                } else {
+                    p.border_subtle
+                })
+                .text_size(px(10.5))
+                .font_family(MONO_FONT_FAMILY)
+                .font_features(tabular_nums())
+                .text_color(status_color)
+                .cursor_pointer()
+                .hover(|s| s.bg(p.bg_hover).border_color(p.border_default))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(|view, _, _, cx| {
+                    view.settings_tab = SettingsTab::Audio;
+                    view.navigate(NavPage::Settings, cx);
+                }))
+                .child(format!(
+                    "{sr_khz:.1}k · {lat_ms:.1}ms · {fmt_tag} · {xruns} XR"
+                ))
+        });
+
+        let center_cluster = div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .child(mode)
+            .children(pro_telemetry);
         let theme_icon = if self.is_dark() { SUN } else { MOON };
         // 34px square toolbar hit target with an 18px stroke icon and a matte hover plate.
         let tool_btn = |id: &'static str, name: IconName| {
@@ -92,7 +149,7 @@ impl MixerView {
             )
             .when(self.active_page == NavPage::Mixer, |d| {
                 d.child(Self::popover_opener(
-                    button("tb-add", Some(PLUS), "Add Channel", &p)
+                    button_raw("tb-add", Some(PLUS), "Add Channel", &p)
                         .h(px(CONTROL_MD_PX))
                         .mx(px(SPACE_1)),
                     PopoverKind::Add,
@@ -100,7 +157,7 @@ impl MixerView {
                 ))
                 .when(hidden > 0, |d| {
                     d.child(Self::popover_opener(
-                        button("tb-hidden", Some(EYE), format!("Hidden ({hidden})"), &p)
+                        button_raw("tb-hidden", Some(EYE), format!("Hidden ({hidden})"), &p)
                             .h(px(CONTROL_MD_PX))
                             .mr(px(SPACE_1)),
                         PopoverKind::Hidden,
@@ -124,7 +181,7 @@ impl MixerView {
                             .gap(px(5.0))
                             .rounded(px(RADIUS_PILL))
                             .bg(p.accent_subtle)
-                            .text_color(p.accent)
+                            .text_color(p.text_accent)
                             .text_size(px(TEXT_CAPTION))
                             .font_weight(FontWeight::SEMIBOLD)
                             .cursor_pointer()
@@ -133,7 +190,7 @@ impl MixerView {
                             .on_click(
                                 cx.listener(|view, _, _, cx| view.navigate(NavPage::Settings, cx)),
                             )
-                            .child(icon(ARROW_DOWN, 14.0, p.accent))
+                            .child(icon(ARROW_DOWN, 14.0, p.text_accent))
                             .child(format!("Update v{version}")),
                     )
                 },
@@ -212,8 +269,21 @@ impl MixerView {
             .bg(p.bg_sidebar)
             .border_b_1()
             .border_color(p.border_subtle)
-            .child(side().child(brand).child(drag_spacer()))
-            .child(mode)
+            .child(
+                side()
+                    // Rail toggle sits outside the drag region (HTCAPTION would eat its clicks)
+                    // and centers over the 56px icon rail.
+                    .child(
+                        tool_btn("tb-rail", MENU)
+                            .ml(px((SIDEBAR_COLLAPSED_PX - CONTROL_MD_PX) / 2.0))
+                            .on_click(
+                                cx.listener(|view, _, window, cx| view.toggle_sidebar(window, cx)),
+                            ),
+                    )
+                    .child(brand)
+                    .child(drag_spacer()),
+            )
+            .child(center_cluster)
             .child(
                 side()
                     .justify_end()

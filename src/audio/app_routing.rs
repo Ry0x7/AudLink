@@ -72,6 +72,9 @@ pub struct VirtualSinkSummary {
     /// Best virtual output sink to route `Stream Mix (B1)` into so Discord/OBS can capture
     /// the matching virtual microphone input.
     pub recommended_discord_output: Option<(AudioDeviceInfo, VirtualSinkProvider)>,
+    /// Best virtual sink to make Windows Default Playback so `System` endpoint loopback
+    /// hears only un-isolated apps (may already be the default).
+    pub recommended_system_output: Option<(AudioDeviceInfo, VirtualSinkProvider)>,
 }
 
 impl VirtualSinkSummary {
@@ -116,14 +119,14 @@ impl VirtualSinkSummary {
     }
 }
 
-/// Classifies a WASAPI endpoint into a known WHQL-signed virtual audio sink provider,
+/// Classifies a device friendly name into a known WHQL-signed virtual audio sink provider,
 /// or `None` for physical DACs, headphones, speakers, and microphones.
-pub fn classify_virtual_sink(device: &AudioDeviceInfo) -> Option<VirtualSinkProvider> {
-    let lower = device.name.to_ascii_lowercase();
+pub fn classify_virtual_sink_name(name: &str) -> Option<VirtualSinkProvider> {
+    let lower = name.to_ascii_lowercase();
     if lower.contains("audlink") {
         return Some(VirtualSinkProvider::AudLinkVad);
     }
-    if device.is_elgato_virtual || elgato::is_elgato_virtual(&device.name) {
+    if elgato::is_elgato_virtual(name) {
         return Some(VirtualSinkProvider::ElgatoWaveLink);
     }
     if [
@@ -142,6 +145,8 @@ pub fn classify_virtual_sink(device: &AudioDeviceInfo) -> Option<VirtualSinkProv
         "vb-audio virtual cable",
         "vb-audio cable",
         "cable input",
+        "cable in 16ch",
+        "cable in 16",
         "cable-a input",
         "cable-b input",
         "cable-c input",
@@ -167,6 +172,20 @@ pub fn classify_virtual_sink(device: &AudioDeviceInfo) -> Option<VirtualSinkProv
     None
 }
 
+/// Classifies a WASAPI endpoint into a known WHQL-signed virtual audio sink provider,
+/// or `None` for physical DACs, headphones, speakers, and microphones.
+pub fn classify_virtual_sink(device: &AudioDeviceInfo) -> Option<VirtualSinkProvider> {
+    if device.is_elgato_virtual {
+        return Some(VirtualSinkProvider::ElgatoWaveLink);
+    }
+    classify_virtual_sink_name(&device.name)
+}
+
+/// True when `device` is a virtual audio endpoint (cable / virtual sink) rather than physical hardware.
+pub fn is_virtual_endpoint(device: &AudioDeviceInfo) -> bool {
+    classify_virtual_sink(device).is_some()
+}
+
 fn replace_input_with_output(name: &str) -> Option<String> {
     // `to_ascii_lowercase` preserves UTF-8 byte offsets 1:1.
     let pos = name.to_ascii_lowercase().find(" input")?;
@@ -180,14 +199,23 @@ fn replace_input_with_output(name: &str) -> Option<String> {
 /// True when an output device is a virtual app input sink across supported WHQL virtual audio
 /// providers, excluding physical speakers, Windows default playback, and output mix/mic endpoints.
 fn is_virtual_app_sink(device: &AudioDeviceInfo) -> bool {
-    if device.direction != AudioDirection::Output || device.is_default {
+    !device.is_default && is_virtual_output_sink(device)
+}
+
+/// Virtual render sink that is not an output mix, mic, or headphone endpoint (may be default).
+fn is_virtual_output_sink(device: &AudioDeviceInfo) -> bool {
+    if device.direction != AudioDirection::Output {
         return false;
     }
-    if classify_virtual_sink(device).is_none() {
+    let Some(provider) = classify_virtual_sink(device) else {
         return false;
-    }
+    };
     let lower = device.name.to_ascii_lowercase();
-    // Never steal output mixes or microphone endpoints as per-app isolation sinks.
+    if inferred_sink_kind(&lower, provider) == Some(ChannelKind::Mic) {
+        return false;
+    }
+    // Never steal output mixes or microphone endpoints (including "Mic (Elgato Virtual Audio)")
+    // as per-app isolation sinks.
     let excluded = [
         "wave link stream",
         "wave link monitor",
@@ -203,10 +231,14 @@ fn is_virtual_app_sink(device: &AudioDeviceInfo) -> bool {
         "microphone",
         "wave mic",
         "xlr mic",
+        "micfx",
         "headphones",
         "cable output",
     ];
-    !excluded.iter().any(|bad| lower.contains(bad))
+    let has_mic_word = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| tok == "mic");
+    !has_mic_word && !excluded.iter().any(|bad| lower.contains(bad))
 }
 
 fn inferred_sink_kind(lower: &str, provider: VirtualSinkProvider) -> Option<ChannelKind> {
@@ -270,6 +302,10 @@ fn score_virtual_sink(device: &AudioDeviceInfo, app_stem: &str, desired_kind: Ch
             _ => 75,
         };
     }
+    // Dedicated `System` sinks (any provider) are the last resort for other apps.
+    if device_kind == Some(ChannelKind::System) {
+        return 10;
+    }
     // Next: any free AudLink VAD endpoint.
     if is_audlink {
         return 60;
@@ -282,9 +318,72 @@ fn score_virtual_sink(device: &AudioDeviceInfo, app_stem: &str, desired_kind: Ch
         VirtualSinkProvider::VbCable => 35,
         VirtualSinkProvider::VirtualAudioCable => 32,
         VirtualSinkProvider::Voicemeeter => 30,
-        _ if device_kind == Some(ChannelKind::System) => 10,
         _ => 25,
     }
+}
+
+/// Scores a virtual sink as Windows Default Playback for System Audio isolation; `None` for
+/// mics, output mixes, and voice/game sinks that must stay isolated from System.
+fn score_system_output(
+    device: &AudioDeviceInfo,
+    provider: VirtualSinkProvider,
+    discord_output_id: Option<&str>,
+) -> Option<u32> {
+    if !is_virtual_output_sink(device) {
+        return None;
+    }
+    let lower = device.name.to_ascii_lowercase();
+    let never = [
+        "mic",
+        "stream mix",
+        "monitor mix",
+        "cable output",
+        "headphones",
+    ];
+    if never.iter().any(|bad| lower.contains(bad)) {
+        return None;
+    }
+    let kind = inferred_sink_kind(&lower, provider);
+    Some(match provider {
+        VirtualSinkProvider::AudLinkVad if kind == Some(ChannelKind::System) => 110,
+        VirtualSinkProvider::ElgatoWaveLink if kind == Some(ChannelKind::System) => 100,
+        VirtualSinkProvider::Voicemeeter
+            if lower.contains("voicemeeter input") || lower.contains("voicemeeter vaio") =>
+        {
+            85
+        }
+        VirtualSinkProvider::VbCable
+            if lower.contains("cable input") || lower.contains("vb-audio virtual cable") =>
+        {
+            // A cable carrying the processed MicFX must lose to any dedicated System sink.
+            if discord_output_id == Some(device.id.as_str()) {
+                30
+            } else {
+                60
+            }
+        }
+        VirtualSinkProvider::AudLinkVad
+        | VirtualSinkProvider::ElgatoWaveLink
+        | VirtualSinkProvider::VirtualAudioCable
+        | VirtualSinkProvider::SteelSeriesSonar => {
+            let role = ["discord", "voice", "chat", "game", "valorant"];
+            if role.iter().any(|k| lower.contains(k))
+                || matches!(
+                    kind,
+                    Some(ChannelKind::VoiceChat | ChannelKind::Game | ChannelKind::Mic)
+                )
+            {
+                return None;
+            }
+            // Generic/Aux sinks beat ones named for another app or role (Music, Spotify...).
+            if matches!(kind, None | Some(ChannelKind::Aux)) {
+                40
+            } else {
+                20
+            }
+        }
+        VirtualSinkProvider::VbCable | VirtualSinkProvider::Voicemeeter => return None,
+    })
 }
 
 fn score_discord_output(device: &AudioDeviceInfo, provider: VirtualSinkProvider) -> Option<u32> {
@@ -322,13 +421,6 @@ fn score_discord_output(device: &AudioDeviceInfo, provider: VirtualSinkProvider)
                 90
             }
         }
-        VirtualSinkProvider::ElgatoWaveLink => {
-            if lower.contains("wave link stream") {
-                85
-            } else {
-                50
-            }
-        }
         VirtualSinkProvider::Voicemeeter => {
             if lower.contains("voicemeeter input") || lower.contains("voicemeeter vaio") {
                 75
@@ -337,12 +429,10 @@ fn score_discord_output(device: &AudioDeviceInfo, provider: VirtualSinkProvider)
             }
         }
         VirtualSinkProvider::VirtualAudioCable => 70,
-        VirtualSinkProvider::SteelSeriesSonar => {
-            if lower.contains("sonar - stream") {
-                45
-            } else {
-                30
-            }
+        // One-way proprietary sinks work for per-app WASAPI loopback isolation, but do not loop
+        // Render -> Capture for Discord/OBS without their companion app running.
+        VirtualSinkProvider::ElgatoWaveLink | VirtualSinkProvider::SteelSeriesSonar => {
+            return None;
         }
     };
     Some(if device.is_default {
@@ -372,9 +462,24 @@ pub fn detect_virtual_sink_summary(devices: &[AudioDeviceInfo]) -> VirtualSinkSu
         .max_by(|(idx_a, sa, _, _), (idx_b, sb, _, _)| sa.cmp(sb).then_with(|| idx_b.cmp(idx_a)))
         .map(|(_, _, d, p)| (d.clone(), p));
 
+    let discord_id = recommended_discord_output
+        .as_ref()
+        .map(|(d, _)| d.id.as_str());
+    let recommended_system_output = devices
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, d)| {
+            let provider = classify_virtual_sink(d)?;
+            let score = score_system_output(d, provider, discord_id)?;
+            Some((idx, score, d, provider))
+        })
+        .max_by(|(idx_a, sa, _, _), (idx_b, sb, _, _)| sa.cmp(sb).then_with(|| idx_b.cmp(idx_a)))
+        .map(|(_, _, d, p)| (d.clone(), p));
+
     VirtualSinkSummary {
         available_sinks,
         recommended_discord_output,
+        recommended_system_output,
     }
 }
 
@@ -410,7 +515,32 @@ pub fn pick_virtual_sink_for_app(
         .map(|(_, d)| d.clone())
 }
 
-/// Persists `device_id` as the default render endpoint (`eConsole` and `eCommunications`)
+/// Selects the best virtual playback endpoint for isolating `app_name` (`channel_kind`):
+///
+/// 1. First picks the highest-scoring **unused** virtual app sink (excluding both `blocked_device_ids`
+///    and `app_used_device_ids`) so apps stay on dedicated sinks whenever free lanes exist.
+/// 2. If every virtual app sink is already occupied by another isolated app, falls back to sharing
+///    one of those app quarantine sinks (still strictly excluding `blocked_device_ids`: Windows
+///    default, all output mixes `A1`–`B2` / `MicFX`, and any `LoopbackDevice` channel). Because
+///    AudLink captures app channels via strict per-process `PROCESS_LOOPBACK`, sharing a silent
+///    quarantine sink keeps unlimited apps off `System` with zero cross-bleed.
+pub fn pick_virtual_sink_for_app_with_fallback(
+    devices: &[AudioDeviceInfo],
+    blocked_device_ids: &[String],
+    app_used_device_ids: &[String],
+    app_name: &str,
+    channel_kind: ChannelKind,
+) -> Option<AudioDeviceInfo> {
+    let mut all_used = Vec::with_capacity(blocked_device_ids.len() + app_used_device_ids.len());
+    all_used.extend_from_slice(blocked_device_ids);
+    all_used.extend_from_slice(app_used_device_ids);
+    if let Some(dedicated) = pick_virtual_sink_for_app(devices, &all_used, app_name, channel_kind) {
+        return Some(dedicated);
+    }
+    pick_virtual_sink_for_app(devices, blocked_device_ids, app_name, channel_kind)
+}
+
+/// Persists `device_id` as the default render endpoint (`eConsole`, `eMultimedia`, `eCommunications`)
 /// for process `pid`. Runs on an isolated COM MTA worker thread.
 pub fn set_app_output_endpoint(pid: u32, device_id: &str) -> Result<()> {
     if pid == 0 {
@@ -426,6 +556,28 @@ pub fn set_app_output_endpoint(pid: u32, device_id: &str) -> Result<()> {
     apply_app_output_endpoint(pid, formatted)
 }
 
+/// Persists `device_id` for every valid PID in an app's process tree (e.g. parent + child audio
+/// engine like `spotifast.exe` + `soloist.exe`) using a single COM MTA factory activation.
+pub fn set_app_tree_output_endpoint(pids: &[u32], device_id: &str) -> Result<usize> {
+    let mut clean: Vec<u32> = Vec::with_capacity(pids.len());
+    for &p in pids {
+        if p != 0 && !clean.contains(&p) {
+            clean.push(p);
+        }
+    }
+    if clean.is_empty() {
+        return Err(AudLinkError::validation(
+            "pid",
+            "must include at least one non-zero process id",
+        ));
+    }
+    let formatted = format_policy_device_id(device_id);
+    if formatted.is_empty() {
+        return Err(AudLinkError::validation("device_id", "must not be empty"));
+    }
+    apply_app_tree_output_endpoint(clean, formatted)
+}
+
 /// Clears the persisted render endpoint override for process `pid`, returning it to
 /// Windows' default playback device. Runs on an isolated COM MTA worker thread.
 pub fn reset_app_output_endpoint(pid: u32) -> Result<()> {
@@ -438,8 +590,30 @@ pub fn reset_app_output_endpoint(pid: u32) -> Result<()> {
     apply_app_output_endpoint(pid, String::new())
 }
 
+/// Clears persisted render endpoint overrides for every valid PID in an app's process tree.
+pub fn reset_app_tree_output_endpoint(pids: &[u32]) -> Result<()> {
+    let mut clean: Vec<u32> = Vec::with_capacity(pids.len());
+    for &p in pids {
+        if p != 0 && !clean.contains(&p) {
+            clean.push(p);
+        }
+    }
+    if clean.is_empty() {
+        return Ok(());
+    }
+    let _ = apply_app_tree_output_endpoint(clean, String::new())?;
+    Ok(())
+}
+
 #[cfg(not(windows))]
 fn apply_app_output_endpoint(_pid: u32, _policy_device_id: String) -> Result<()> {
+    Err(AudLinkError::AudioBackend(
+        "per-app audio endpoint routing is only supported on Windows".to_owned(),
+    ))
+}
+
+#[cfg(not(windows))]
+fn apply_app_tree_output_endpoint(_pids: Vec<u32>, _policy_device_id: String) -> Result<usize> {
     Err(AudLinkError::AudioBackend(
         "per-app audio endpoint routing is only supported on Windows".to_owned(),
     ))
@@ -456,6 +630,48 @@ fn apply_app_output_endpoint(pid: u32, policy_device_id: String) -> Result<()> {
             "failed to run AudioPolicyConfig on MTA helper thread".to_owned(),
         )),
     }
+}
+
+#[cfg(windows)]
+fn apply_app_tree_output_endpoint(pids: Vec<u32>, policy_device_id: String) -> Result<usize> {
+    let outcome = super::wasapi_backend::run_in_mta_thread(move || {
+        win_policy::set_persisted_render_endpoints(&pids, &policy_device_id)
+    });
+    match outcome {
+        Some(res) => res,
+        None => Err(AudLinkError::AudioBackend(
+            "failed to run AudioPolicyConfig on MTA helper thread".to_owned(),
+        )),
+    }
+}
+
+/// Makes `device_id` (raw MMDevice endpoint id) the Windows default playback device for
+/// every role. Explicit user action only; runs on an isolated COM MTA worker thread.
+pub fn set_default_playback_endpoint(device_id: &str) -> Result<()> {
+    let id = device_id.trim();
+    if id.is_empty() {
+        return Err(AudLinkError::validation("device_id", "must not be empty"));
+    }
+    apply_default_playback_endpoint(id.to_owned())
+}
+
+#[cfg(not(windows))]
+fn apply_default_playback_endpoint(_device_id: String) -> Result<()> {
+    Err(AudLinkError::AudioBackend(
+        "switching the default playback device is only supported on Windows".to_owned(),
+    ))
+}
+
+#[cfg(windows)]
+fn apply_default_playback_endpoint(device_id: String) -> Result<()> {
+    super::wasapi_backend::run_in_mta_thread(move || {
+        win_policy::set_default_render_endpoint(&device_id)
+    })
+    .unwrap_or_else(|| {
+        Err(AudLinkError::AudioBackend(
+            "failed to run IPolicyConfig on MTA helper thread".to_owned(),
+        ))
+    })
 }
 
 /// Reads the persisted render endpoint (`eConsole`) for `pid`, if any (Windows-only probe).
@@ -556,32 +772,119 @@ mod win_policy {
     }
 
     pub(super) fn set_persisted_render_endpoint(pid: u32, policy_device_id: &str) -> Result<()> {
+        let _ = set_persisted_render_endpoints(&[pid], policy_device_id)?;
+        Ok(())
+    }
+
+    pub(super) fn set_persisted_render_endpoints(
+        pids: &[u32],
+        policy_device_id: &str,
+    ) -> Result<usize> {
         let (factory, set_slot, _) = activate_policy_factory()?;
         let device_hstr = if policy_device_id.is_empty() {
             HSTRING::new()
         } else {
             HSTRING::from(policy_device_id)
         };
+        let mut applied = 0usize;
+        let mut first_err: Option<AudLinkError> = None;
         // SAFETY: `factory` is a valid COM object implementing the matched
         // `IAudioPolicyConfigFactory` variant whose vtable `set_slot` is
         // `SetPersistedDefaultAudioEndpoint(u32, EDataFlow, ERole, HSTRING)`.
-        // `device_hstr` stays alive across both calls.
+        // `device_hstr` stays alive across every call.
         unsafe {
             let this = factory.as_raw();
             let vtbl = *(this as *const *const *const c_void);
             let set_fn: SetPersistedFn = std::mem::transmute(*vtbl.add(set_slot));
             let raw_hstr: *mut c_void = std::mem::transmute_copy(&device_hstr);
-            for role in [E_CONSOLE, E_MULTIMEDIA, E_COMMUNICATIONS] {
-                let hr = set_fn(this, pid, E_RENDER, role, raw_hstr);
-                if hr.is_err() {
-                    return Err(AudLinkError::AudioBackend(format!(
-                        "SetPersistedDefaultAudioEndpoint failed for pid {pid} role {role} (HRESULT 0x{:08X})",
-                        hr.0 as u32
-                    )));
+            for &pid in pids {
+                let mut pid_ok = true;
+                for role in [E_CONSOLE, E_MULTIMEDIA, E_COMMUNICATIONS] {
+                    let hr = set_fn(this, pid, E_RENDER, role, raw_hstr);
+                    if hr.is_err() {
+                        pid_ok = false;
+                        if first_err.is_none() {
+                            first_err = Some(AudLinkError::AudioBackend(format!(
+                                "SetPersistedDefaultAudioEndpoint failed for pid {pid} role {role} (HRESULT 0x{:08X})",
+                                hr.0 as u32
+                            )));
+                        }
+                        break;
+                    }
+                }
+                if pid_ok {
+                    applied += 1;
                 }
             }
         }
-        Ok(())
+        if applied > 0 {
+            Ok(applied)
+        } else {
+            Err(first_err.unwrap_or_else(|| {
+                AudLinkError::AudioBackend("no target process ids provided".to_owned())
+            }))
+        }
+    }
+
+    /// Undocumented `PolicyConfigClient` coclass (used by Windows' own Sound control panel).
+    const CLSID_POLICY_CONFIG_CLIENT: GUID =
+        GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9);
+    /// `IPolicyConfig` (Win7+): `IUnknown` 0..2, `GetMixFormat` 3, `GetDeviceFormat` 4,
+    /// `ResetDeviceFormat` 5, `SetDeviceFormat` 6, `Get/SetProcessingPeriod` 7..8,
+    /// `Get/SetShareMode` 9..10, `Get/SetPropertyValue` 11..12, `SetDefaultEndpoint` 13.
+    const IID_POLICY_CONFIG: GUID = GUID::from_u128(0xf8679f50_850a_41cf_9c72_430f290290c8);
+    /// `IPolicyConfigVista`: same table without `ResetDeviceFormat` -> `SetDefaultEndpoint` 12.
+    const IID_POLICY_CONFIG_VISTA: GUID = GUID::from_u128(0x568b9108_44bf_40b4_9006_86afe5b5a620);
+    const DEFAULT_ENDPOINT_VARIANTS: [(GUID, usize); 2] =
+        [(IID_POLICY_CONFIG, 13), (IID_POLICY_CONFIG_VISTA, 12)];
+
+    type SetDefaultEndpointFn =
+        unsafe extern "system" fn(this: *mut c_void, device_id: *const u16, role: i32) -> HRESULT;
+
+    /// Sets the Windows default render endpoint for `eConsole`, `eMultimedia` and
+    /// `eCommunications`. Must run on an MTA worker (`run_in_mta_thread`).
+    pub(super) fn set_default_render_endpoint(device_id: &str) -> Result<()> {
+        use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
+
+        // SAFETY: called on a dedicated MTA worker thread that already initialized COM.
+        let client: IUnknown =
+            unsafe { CoCreateInstance(&CLSID_POLICY_CONFIG_CLIENT, None, CLSCTX_ALL) }.map_err(
+                |e| AudLinkError::AudioBackend(format!("PolicyConfigClient unavailable: {e}")),
+            )?;
+        let wide: Vec<u16> = device_id.encode_utf16().chain(Some(0)).collect();
+        let mut last_hr = HRESULT(0);
+        for (iid, slot) in DEFAULT_ENDPOINT_VARIANTS {
+            let mut raw: *mut c_void = std::ptr::null_mut();
+            // SAFETY: `raw` is a valid out-pointer; on success it holds an owned reference.
+            let hr = unsafe { client.query(&iid, &mut raw) };
+            if hr.is_err() || raw.is_null() {
+                last_hr = hr;
+                continue;
+            }
+            // SAFETY: `raw` implements the matched `IPolicyConfig` variant whose vtable `slot`
+            // is `SetDefaultEndpoint(PCWSTR, ERole)`; `policy` releases it on drop and `wide`
+            // (NUL-terminated) outlives every call.
+            unsafe {
+                let policy = IUnknown::from_raw(raw);
+                let this = policy.as_raw();
+                let vtbl = *(this as *const *const *const c_void);
+                let set_fn: SetDefaultEndpointFn = std::mem::transmute(*vtbl.add(slot));
+                for role in [E_CONSOLE, E_MULTIMEDIA, E_COMMUNICATIONS] {
+                    let hr = set_fn(this, wide.as_ptr(), role);
+                    if hr.is_err() {
+                        return Err(AudLinkError::AudioBackend(format!(
+                            "SetDefaultEndpoint failed for role {role} (HRESULT 0x{:08X})",
+                            hr.0 as u32
+                        )));
+                    }
+                }
+            }
+            return Ok(());
+        }
+        Err(AudLinkError::AudioBackend(format!(
+            "IPolicyConfig unavailable (HRESULT 0x{:08X})",
+            last_hr.0 as u32
+        )))
     }
 
     pub(super) fn get_persisted_render_endpoint(pid: u32) -> Result<Option<String>> {
@@ -737,6 +1040,27 @@ mod tests {
             pick_virtual_sink_for_app(&devices, &all_used, "Spotify.exe", ChannelKind::Music)
                 .is_none()
         );
+
+        // With quarantine fallback: prefers dedicated unused sinks first, shares an existing app
+        // sink when all dedicated sinks are taken, and NEVER steals blocked output mixes/default.
+        let blocked = vec!["focusrite".to_owned(), "wl-stream".to_owned()];
+        let shared = pick_virtual_sink_for_app_with_fallback(
+            &devices,
+            &blocked,
+            &all_used,
+            "steam.exe",
+            ChannelKind::Game,
+        )
+        .expect("shares existing app quarantine sink");
+        assert_eq!(shared.id, "wl-game");
+        assert!(pick_virtual_sink_for_app_with_fallback(
+            &devices,
+            &all_used,
+            &[],
+            "steam.exe",
+            ChannelKind::Game,
+        )
+        .is_none());
     }
 
     #[test]
@@ -1053,7 +1377,8 @@ mod tests {
             vec![(VirtualSinkProvider::VbCable, 1)]
         );
 
-        // 2. Elgato Wave Link installed: recommends Wave Link Stream -> same capture hint.
+        // 2. Elgato Wave Link & SteelSeries Sonar are one-way without their companion app:
+        // usable for per-app isolation (`available_sinks`), never recommended for Discord/OBS loopback.
         let elgato = vec![
             dev(
                 "wl-music",
@@ -1072,17 +1397,28 @@ mod tests {
         ];
         let el_sum = detect_virtual_sink_summary(&elgato);
         assert_eq!(el_sum.available_sinks.len(), 1);
-        assert_eq!(
-            el_sum
-                .recommended_discord_output
-                .as_ref()
-                .map(|(d, p)| (d.id.as_str(), *p)),
-            Some(("wl-stream", VirtualSinkProvider::ElgatoWaveLink))
-        );
-        assert_eq!(
-            el_sum.discord_capture_hint().as_deref(),
-            Some("Wave Link Stream (Elgato Virtual Audio)")
-        );
+        assert_eq!(el_sum.recommended_discord_output, None);
+        assert_eq!(el_sum.discord_capture_hint(), None);
+
+        let sonar_only = vec![
+            dev(
+                "sonar-game",
+                "SteelSeries Sonar - Gaming (SteelSeries Sonar Virtual Audio Device)",
+                AudioDirection::Output,
+                false,
+                false,
+            ),
+            dev(
+                "sonar-stream",
+                "SteelSeries Sonar - Stream (SteelSeries Sonar Virtual Audio Device)",
+                AudioDirection::Output,
+                false,
+                false,
+            ),
+        ];
+        let sonar_sum = detect_virtual_sink_summary(&sonar_only);
+        assert_eq!(sonar_sum.available_sinks.len(), 1);
+        assert_eq!(sonar_sum.recommended_discord_output, None);
 
         // 3. Voicemeeter installed: recommends VoiceMeeter Input -> VoiceMeeter Output.
         let vm = vec![dev(
@@ -1150,6 +1486,212 @@ mod tests {
         assert!(none_sum.recommended_discord_output.is_none());
         assert!(none_sum.discord_capture_hint().is_none());
         assert!(none_sum.provider_counts().is_empty());
+    }
+
+    #[test]
+    fn recommends_dedicated_system_sink_even_when_already_default() {
+        let out = |id: &str, name: &str, is_default: bool, elgato: bool| {
+            dev(id, name, AudioDirection::Output, is_default, elgato)
+        };
+        let id_of = |s: &VirtualSinkSummary| {
+            s.recommended_system_output
+                .as_ref()
+                .map(|(d, p)| (d.id.clone(), *p))
+        };
+        let elgato = vec![
+            out("hp", "Headphones (USB Audio)", true, false),
+            out("el-discord", "Discord (Elgato Virtual Audio)", false, true),
+            out(
+                "el-stream",
+                "Wave Link Stream (Elgato Virtual Audio)",
+                false,
+                true,
+            ),
+            out("el-music", "Music (Elgato Virtual Audio)", false, true),
+            out("el-system", "System (Elgato Virtual Audio)", false, true),
+            out(
+                "vb-in",
+                "CABLE Input (VB-Audio Virtual Cable)",
+                false,
+                false,
+            ),
+        ];
+        let sum = detect_virtual_sink_summary(&elgato);
+        assert_eq!(
+            id_of(&sum),
+            Some(("el-system".into(), VirtualSinkProvider::ElgatoWaveLink))
+        );
+        // `provider_counts` stays driven by `available_sinks` + Discord output only.
+        assert_eq!(
+            sum.provider_counts(),
+            vec![
+                (VirtualSinkProvider::ElgatoWaveLink, 3),
+                (VirtualSinkProvider::VbCable, 1)
+            ]
+        );
+
+        // Still recognized after the user made it the Windows default.
+        let mut already = elgato.clone();
+        already[0].is_default = false;
+        already[4].is_default = true;
+        assert_eq!(
+            id_of(&detect_virtual_sink_summary(&already)).map(|(id, _)| id),
+            Some("el-system".into())
+        );
+
+        // AudLink VAD System beats Elgato System.
+        let mut with_vad = elgato.clone();
+        with_vad.push(out("al-system", "AudLink System", false, false));
+        assert_eq!(
+            id_of(&detect_virtual_sink_summary(&with_vad)).map(|(id, _)| id),
+            Some("al-system".into())
+        );
+    }
+
+    #[test]
+    fn system_sink_fallbacks_rank_voicemeeter_cable_and_never_voice_or_mic() {
+        let out = |id: &str, name: &str| dev(id, name, AudioDirection::Output, false, false);
+        let id_of = |devices: &[AudioDeviceInfo]| {
+            detect_virtual_sink_summary(devices)
+                .recommended_system_output
+                .map(|(d, _)| d.id)
+        };
+        let vm = out("vm-in", "VoiceMeeter Input (VB-Audio VoiceMeeter VAIO)");
+        let vb = out("vb-in", "CABLE Input (VB-Audio Virtual Cable)");
+        // Only VB-Cable (also the MicFX cable): penalized but still the only candidate.
+        assert_eq!(id_of(std::slice::from_ref(&vb)), Some("vb-in".into()));
+        // Voicemeeter (85) beats the MicFX-colliding cable (60 - 30).
+        assert_eq!(id_of(&[vb.clone(), vm.clone()]), Some("vm-in".into()));
+        // A generic Virtual Audio Cable line (40) beats the MicFX cable (30).
+        let vac = out("vac-1", "Line 1 (Virtual Audio Cable)");
+        assert_eq!(id_of(&[vb.clone(), vac]), Some("vac-1".into()));
+
+        // Voice/game/mic sinks, output mixes, and physical devices are never recommended.
+        let never = vec![
+            dev(
+                "el-discord",
+                "Discord (Elgato Virtual Audio)",
+                AudioDirection::Output,
+                false,
+                true,
+            ),
+            dev(
+                "el-game",
+                "Wave Link Game (Elgato Virtual Audio)",
+                AudioDirection::Output,
+                false,
+                true,
+            ),
+            out(
+                "sonar-gaming",
+                "SteelSeries Sonar - Gaming (SteelSeries Sonar Virtual Audio Device)",
+            ),
+            out("al-mic", "AudLink Mic"),
+            out("al-stream", "AudLink Stream Mix"),
+            out("vb-out", "CABLE Output (VB-Audio Virtual Cable)"),
+            out("hp", "Headphones (USB Audio)"),
+            dev(
+                "el-system-in",
+                "Wave Link System",
+                AudioDirection::Input,
+                false,
+                true,
+            ),
+        ];
+        assert_eq!(id_of(&never), None);
+    }
+
+    #[test]
+    fn system_kind_sinks_score_lowest_for_other_apps() {
+        let devices = vec![
+            dev(
+                "al-system",
+                "AudLink System",
+                AudioDirection::Output,
+                false,
+                false,
+            ),
+            dev(
+                "el-system",
+                "System (Elgato Virtual Audio)",
+                AudioDirection::Output,
+                false,
+                true,
+            ),
+            dev(
+                "vb-in",
+                "CABLE Input (VB-Audio Virtual Cable)",
+                AudioDirection::Output,
+                false,
+                false,
+            ),
+        ];
+        for (app, kind) in [
+            ("Discord.exe", ChannelKind::VoiceChat),
+            ("chrome.exe", ChannelKind::Browser),
+        ] {
+            assert_eq!(
+                pick_virtual_sink_for_app(&devices, &[], app, kind)
+                    .unwrap()
+                    .id,
+                "vb-in",
+                "{app} must not steal a dedicated System sink"
+            );
+        }
+    }
+
+    #[test]
+    fn default_playback_switch_rejects_empty_ids_without_touching_the_os() {
+        for id in ["", "   "] {
+            assert!(matches!(
+                set_default_playback_endpoint(id),
+                Err(AudLinkError::Validation { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn app_isolation_never_steals_virtual_mic_endpoints() {
+        let devices = vec![
+            dev(
+                "elgato-mic",
+                "Mic (Elgato Virtual Audio)",
+                AudioDirection::Output,
+                false,
+                true,
+            ),
+            dev(
+                "elgato-sys",
+                "System (Elgato Virtual Audio)",
+                AudioDirection::Output,
+                true,
+                true,
+            ),
+            dev(
+                "elgato-val",
+                "VALORANT (Elgato Virtual Audio)",
+                AudioDirection::Output,
+                false,
+                true,
+            ),
+        ];
+        let picked = pick_virtual_sink_for_app(&devices, &[], "brave.exe", ChannelKind::Browser)
+            .expect("should pick non-mic virtual sink");
+        assert_eq!(picked.id, "elgato-val");
+
+        // When only a virtual mic + default exist, refuse isolation rather than routing app audio into a mic.
+        let mic_only = vec![devices[0].clone(), devices[1].clone()];
+        assert!(
+            pick_virtual_sink_for_app_with_fallback(
+                &mic_only,
+                &[],
+                &[],
+                "brave.exe",
+                ChannelKind::Browser,
+            )
+            .is_none(),
+            "Mic (Elgato Virtual Audio) must never be chosen as an app isolation sink"
+        );
     }
 
     #[cfg(windows)]

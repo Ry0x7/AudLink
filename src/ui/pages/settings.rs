@@ -7,10 +7,10 @@ use gpui::{
     div, prelude::*, px, Context, Div, ElementId, FontWeight, IntoElement, MouseButton, Stateful,
 };
 
-use crate::domain::models::AudioDirection;
+use crate::domain::models::{AudioDirection, DualOutputMode};
 use crate::plugins::default_scan_dirs;
 use crate::system::hotkeys::format_hotkey_label;
-use crate::system::settings::{AccentColor, HotkeyAction, ThemeId, THEME_GROUPS};
+use crate::system::settings::{AccentColor, HotkeyAction, MixerLayout, ThemeId, THEME_GROUPS};
 use crate::system::state_store::{default_state_path, flush_mixer_state};
 use crate::system::updater::{
     check_for_update, current_install_mode, download_and_apply_update, UpdateCheckOutcome,
@@ -20,7 +20,8 @@ use crate::ui::components::controls::{
     ViewAction,
 };
 use crate::ui::design::icons::{
-    icon, CHECK, CHEVRON_DOWN, FOLDER, GEAR, LINK, PLUS, REFRESH, SPARKLES, SPEAKERS_DUAL, TRASH,
+    icon, CHECK, CHEVRON_DOWN, FOLDER, GEAR, LINK, PLUS, REFRESH, SHIELD_CHECK, SPARKLES,
+    SPEAKERS_DUAL, TRASH,
 };
 use crate::ui::design::theme::{alpha, ink_on, Palette};
 use crate::ui::design::tokens::{RADIUS_CARD, RADIUS_CONTROL, RADIUS_PILL};
@@ -29,19 +30,47 @@ use crate::ui::design::typography::{
 };
 use crate::ui::model::{device_display_name, UiMode};
 use crate::ui::overlays::popovers::{PopoverKind, ToastKind};
+use crate::ui::pages::{page_column, page_scaffold};
 use crate::ui::state::{MixerView, UpdateStatus};
 
 const SAMPLE_RATE_CHOICES: [(u32, &str); 3] =
     [(44_100, "44.1 kHz"), (48_000, "48 kHz"), (96_000, "96 kHz")];
 const BUFFER_FRAME_CHOICES: [u32; 3] = [128, 256, 512];
 
+/// Category filter tabs at the top of Settings for instant zero-scroll access.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum SettingsTab {
+    #[default]
+    All,
+    Appearance,
+    Audio,
+    PluginsAndImport,
+    Keybinds,
+    System,
+}
+
+impl SettingsTab {
+    const ALL: [(Self, &'static str); 6] = [
+        (Self::All, "All"),
+        (Self::Appearance, "Appearance"),
+        (Self::Audio, "Audio"),
+        (Self::PluginsAndImport, "Plugins & Import"),
+        (Self::Keybinds, "Keybinds"),
+        (Self::System, "System"),
+    ];
+
+    fn shows(self, section: Self) -> bool {
+        self == Self::All || self == section
+    }
+}
+
 fn settings_group(title: &'static str, p: &Palette) -> Div {
     div()
-        .p(px(16.0))
+        .p(px(20.0))
         .rounded(px(RADIUS_CARD))
         .bg(p.bg_surface)
         .border_1()
-        .border_color(p.border_default)
+        .border_color(p.border_subtle)
         .flex()
         .flex_col()
         .gap(px(12.0))
@@ -130,6 +159,30 @@ impl MixerView {
                     ),
             );
 
+        let tab = self.settings_tab;
+        let tab_bar = SettingsTab::ALL.into_iter().fold(
+            div().flex().flex_wrap().items_center().gap(px(6.0)),
+            |row, (choice, label)| {
+                row.child(
+                    toggle_pill(
+                        ElementId::Name(format!("set-tab-{choice:?}").into()),
+                        label,
+                        tab == choice,
+                        p.accent,
+                        &p,
+                    )
+                    .h(px(28.0))
+                    .px(px(12.0))
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        if view.settings_tab != choice {
+                            view.settings_tab = choice;
+                            cx.notify();
+                        }
+                    })),
+                )
+            },
+        );
+
         // 1. Windows Startup & System Tray
         let startup_card = settings_group("Windows Startup & System Tray", &p)
             .child(setting_row(
@@ -147,7 +200,7 @@ impl MixerView {
             ))
             .child(setting_row(
                 "Start minimized to tray",
-                "Launch silently in the notification area without opening the main window",
+                "Starts hidden to tray at Windows login; manual launches always open the window",
                 switch(
                     "set-start-min",
                     s.start_minimized,
@@ -194,7 +247,7 @@ impl MixerView {
                 &p,
             ));
 
-        // 2. Audio Engine
+        // 2. Audio Engine & Listening (Dual Output + Audiophile Mode)
         let mut sr_row = div().flex().items_center().gap(px(6.0));
         for (rate, label) in SAMPLE_RATE_CHOICES {
             sr_row = sr_row.child(
@@ -242,7 +295,83 @@ impl MixerView {
             || self.draft_buffer_frames != self.state.engine.buffer_frames
             || self.draft_exclusive_mode != self.state.engine.exclusive_mode;
 
-        let engine_card = settings_group("Audio Engine", &p)
+        let outputs = self.devices_in(AudioDirection::Output);
+        let secondary_configured = s
+            .secondary_speakers_device_id
+            .as_deref()
+            .is_some_and(|id| !id.trim().is_empty());
+        let secondary_distinct = self.has_secondary_speakers();
+        let secondary_name = device_display_name(
+            s.secondary_speakers_device_id.as_deref(),
+            &outputs,
+            "Disabled (Single Output)",
+        );
+        let primary_label = self.state.master.monitor_display_name().to_owned();
+        let compact_sec_label = |raw: &str| -> String {
+            let trimmed = raw
+                .strip_prefix("Speakers (")
+                .or_else(|| raw.strip_prefix("Headphones ("))
+                .and_then(|v| v.strip_suffix(')'))
+                .unwrap_or(raw)
+                .trim();
+            let mut chars = trimmed.chars();
+            let short: String = chars.by_ref().take(12).collect();
+            if chars.next().is_some() {
+                format!("{short}…")
+            } else if short.is_empty() {
+                "Speakers".to_owned()
+            } else {
+                short
+            }
+        };
+        let secondary_short = compact_sec_label(&secondary_name);
+        let secondary_picker = Self::popover_opener(
+            div()
+                .id("set-sec-speakers")
+                .w(px(230.0))
+                .h(px(28.0))
+                .px(px(10.0))
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .rounded(px(RADIUS_CONTROL))
+                .bg(p.bg_elevated)
+                .border_1()
+                .border_color(p.border_subtle)
+                .cursor_pointer()
+                .hover(|st| st.bg(p.bg_hover).border_color(p.border_default))
+                .child(icon(SPEAKERS_DUAL, 14.0, p.text_accent))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .text_size(px(TEXT_CONTROL))
+                        .text_color(p.text_primary)
+                        .child(secondary_name),
+                )
+                .child(icon(CHEVRON_DOWN, 11.0, p.text_secondary)),
+            PopoverKind::SecondarySpeakers,
+            cx,
+        );
+
+        let dual_mode = self.state.master.dual_output_mode;
+        let out_primary: ViewAction =
+            Rc::new(|v, cx| v.set_dual_output_mode(DualOutputMode::Primary, cx));
+        let out_secondary: ViewAction =
+            Rc::new(|v, cx| v.set_dual_output_mode(DualOutputMode::Secondary, cx));
+        let out_both: ViewAction =
+            Rc::new(|v, cx| v.set_dual_output_mode(DualOutputMode::Both, cx));
+
+        let active_latency_ms = f64::from(self.engine_status.buffer_frames) * 1000.0
+            / f64::from(self.engine_status.sample_rate.max(1));
+        let fmt_summary = if self.engine_status.output_format.is_empty() {
+            "32-bit Float Shared".to_owned()
+        } else {
+            self.engine_status.output_format.clone()
+        };
+
+        let audio_card = settings_group("Audio Engine & Listening", &p)
             .child(setting_row(
                 "Sample Rate",
                 format!("Active: {} Hz", self.engine_status.sample_rate),
@@ -251,13 +380,16 @@ impl MixerView {
             ))
             .child(setting_row(
                 "Buffer Size",
-                format!("Active: {} frames", self.engine_status.buffer_frames),
+                format!(
+                    "Active: {} frames ({active_latency_ms:.1} ms · {} XRuns)",
+                    self.engine_status.buffer_frames, self.engine_status.xrun_count
+                ),
                 buf_row,
                 &p,
             ))
             .child(setting_row(
                 "Exclusive Mode (WASAPI)",
-                "Lower latency direct hardware access; disables shared desktop playback on that endpoint",
+                "Direct hardware access (auto-negotiates 32f / 24-bit / 16-bit PCM); disables shared desktop playback on that endpoint",
                 switch(
                     "set-exclusive",
                     self.draft_exclusive_mode,
@@ -277,16 +409,43 @@ impl MixerView {
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap(px(10.0))
                     .child(
                         div()
-                            .text_size(px(TEXT_CAPTION))
-                            .font_family(MONO_FONT_FAMILY)
-                            .font_features(tabular_nums())
-                            .text_color(p.text_muted)
-                            .child(format!(
-                                "Backend: {} · Control API {}",
-                                self.engine_status.backend_name, self.config.bind_addr
-                            )),
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .text_size(px(TEXT_CAPTION))
+                                    .font_family(MONO_FONT_FAMILY)
+                                    .font_features(tabular_nums())
+                                    .text_color(p.text_muted)
+                                    .child(format!(
+                                        "Backend: {} ({fmt_summary}) · API {}",
+                                        self.engine_status.backend_name, self.config.bind_addr
+                                    )),
+                            )
+                            .when(self.engine_status.virtual_mic_isolated, |d| {
+                                d.child(
+                                    div()
+                                        .h(px(20.0))
+                                        .px(px(7.0))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .rounded(px(RADIUS_PILL))
+                                        .bg(alpha(p.success, 0.14))
+                                        .border_1()
+                                        .border_color(alpha(p.success, 0.35))
+                                        .text_size(px(10.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(p.success)
+                                        .child(icon(SHIELD_CHECK, 11.0, p.success))
+                                        .child("Virtual Mic Shielded (Exclusive)"),
+                                )
+                            }),
                     )
                     .child(
                         primary_button("set-apply-engine", "Apply Engine Settings", &p)
@@ -295,46 +454,8 @@ impl MixerView {
                                 cx.listener(|view, _, _, cx| view.apply_engine_settings(cx)),
                             ),
                     ),
-            );
-
-        // 2b. Listening, Dual Output & Audiophile Mode
-        let outputs = self.devices_in(AudioDirection::Output);
-        let secondary_name = device_display_name(
-            s.secondary_speakers_device_id.as_deref(),
-            &outputs,
-            "Disabled (Single Output)",
-        );
-        let secondary_picker = Self::popover_opener(
-            div()
-                .id("set-sec-speakers")
-                .w(px(230.0))
-                .h(px(28.0))
-                .px(px(10.0))
-                .flex()
-                .items_center()
-                .gap(px(6.0))
-                .rounded(px(RADIUS_CONTROL))
-                .bg(p.bg_elevated)
-                .border_1()
-                .border_color(p.border_subtle)
-                .cursor_pointer()
-                .hover(|st| st.bg(p.bg_hover))
-                .child(icon(SPEAKERS_DUAL, 14.0, p.accent))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .truncate()
-                        .text_size(px(TEXT_CONTROL))
-                        .text_color(p.text_primary)
-                        .child(secondary_name),
-                )
-                .child(icon(CHEVRON_DOWN, 11.0, p.text_muted)),
-            PopoverKind::SecondarySpeakers,
-            cx,
-        );
-
-        let listening_card = settings_group("Listening & Dual Output", &p)
+            )
+            .child(div().h(px(1.0)).w_full().bg(p.bg_subtle))
             .child(setting_row(
                 "Audiophile Mode",
                 "Bit-transparent 0 dB listening: bypasses coloration on music/listening channels, prefers 48/96 kHz low-jitter playback & optional Exclusive WASAPI",
@@ -350,11 +471,47 @@ impl MixerView {
             ))
             .child(div().h(px(1.0)).w_full().bg(p.bg_subtle))
             .child(setting_row(
-                "Secondary Speakers (Headset / IEM + Speakers)",
-                "Enable instant 1-click IEM | Speakers | Both switching in the Master Dock",
+                "Secondary Speakers (Dual Physical Output)",
+                "Switch instantly below, via Ctrl+Shift+O, or in the Matrix / Master Dock",
                 secondary_picker,
                 &p,
-            ));
+            ))
+            .when(secondary_configured, |d| {
+                let desc = if self.is_voicemeeter() {
+                    "Voicemeeter Bus Matrix is active (A2 is independent); disable it to mirror My Mix onto Secondary Speakers".to_owned()
+                } else if !secondary_distinct {
+                    format!(
+                        "Currently matches `{primary_label}`'s output device: pick a different second hardware output (or Disabled) to enable dual-output switching."
+                    )
+                } else {
+                    format!(
+                        "Live physical output routing for `{primary_label}` ({primary_label}, {secondary_short}, or Both)"
+                    )
+                };
+                d.child(setting_row(
+                    "Active Listening Output",
+                    desc,
+                    segmented(
+                        "set-dual-output-mode",
+                        vec![
+                            (
+                                primary_label.clone().into(),
+                                dual_mode == DualOutputMode::Primary,
+                                out_primary,
+                            ),
+                            (
+                                secondary_short.into(),
+                                dual_mode == DualOutputMode::Secondary,
+                                out_secondary,
+                            ),
+                            ("Both".into(), dual_mode == DualOutputMode::Both, out_both),
+                        ],
+                        &p,
+                        cx,
+                    ),
+                    &p,
+                ))
+            });
 
         // 3. VST Plugin Scan Folders
         let mut default_dirs_col = div().flex().flex_col().gap(px(4.0));
@@ -406,8 +563,6 @@ impl MixerView {
                     .py(px(6.0))
                     .rounded(px(RADIUS_CONTROL - 1.0))
                     .bg(p.bg_inset)
-                    .border_1()
-                    .border_color(p.bg_subtle)
                     .flex()
                     .items_center()
                     .gap(px(8.0))
@@ -441,7 +596,13 @@ impl MixerView {
             );
         }
 
-        let vst_card = settings_group("VST / CLAP Plugin Scan Folders", &p)
+        let vst_card = settings_group("VST3 / VST2 / CLAP Plugin Scan Folders", &p)
+            .child(
+                div()
+                    .text_size(px(TEXT_CAPTION))
+                    .text_color(p.text_muted)
+                    .child("Plugins load asynchronously off the UI thread with automatic Safe-Boot crash recovery."),
+            )
             .child(
                 div()
                     .flex()
@@ -529,7 +690,7 @@ impl MixerView {
             (
                 HotkeyAction::ToggleMiniMode,
                 "Toggle Mini Mode",
-                "Switches between compact 400×560 mini console and full studio",
+                "Switches between compact Mini Mode and full studio",
             ),
             (
                 HotkeyAction::ShowHideWindow,
@@ -571,11 +732,8 @@ impl MixerView {
                 } else {
                     p.bg_inset
                 })
-                .border_1()
-                .border_color(if recording {
-                    alpha(p.accent, 0.45)
-                } else {
-                    p.bg_subtle
+                .when(recording, |d| {
+                    d.border_1().border_color(alpha(p.accent, 0.45))
                 })
                 .child(
                     div()
@@ -630,21 +788,15 @@ impl MixerView {
                                         d.bg(alpha(p.accent, 0.18))
                                             .border_1()
                                             .border_color(p.accent)
-                                            .text_color(p.accent)
+                                            .text_color(p.text_accent)
                                     } else if bound {
                                         d.bg(p.bg_elevated)
-                                            .border_1()
-                                            .border_color(p.border_subtle)
                                             .text_color(p.text_primary)
                                             .hover(|st| st.bg(p.bg_hover))
                                     } else {
-                                        d.bg(p.bg_surface)
-                                            .border_1()
-                                            .border_color(p.bg_subtle)
-                                            .text_color(p.text_muted)
-                                            .hover(|st| {
-                                                st.bg(p.bg_hover).text_color(p.text_secondary)
-                                            })
+                                        d.bg(p.bg_inset).text_color(p.text_muted).hover(|st| {
+                                            st.bg(p.bg_hover).text_color(p.text_secondary)
+                                        })
                                     }
                                 })
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -709,11 +861,11 @@ impl MixerView {
         }
 
         let keybinds_card = div()
-            .p(px(16.0))
+            .p(px(20.0))
             .rounded(px(RADIUS_CARD))
             .bg(p.bg_surface)
             .border_1()
-            .border_color(p.border_default)
+            .border_color(p.border_subtle)
             .flex()
             .flex_col()
             .gap(px(10.0))
@@ -751,7 +903,7 @@ impl MixerView {
             )
             .child(keybinds_list);
 
-        // 6. Appearance (16-theme grouped swatch gallery + accent pills) & Workspace
+        // 6. Appearance (17-theme grouped swatch gallery + accent pills) & Workspace
         let active_theme = s.effective_theme();
         let accent = s.accent_color;
         let make_theme_card = |theme: ThemeId, cx: &mut Context<Self>| {
@@ -887,7 +1039,10 @@ impl MixerView {
                             .child("Theme"),
                     )
                     .child(div().text_size(px(TEXT_CAPTION)).text_color(p.text_muted).child(
-                        "16 curated themes, including Catppuccin and soft, glare-free light modes",
+                        format!(
+                            "{} curated themes, including Wave Charcoal, Catppuccin, and glare-free light modes",
+                            ThemeId::ALL.len()
+                        ),
                     )),
             ),
             |col, (group, themes)| {
@@ -957,8 +1112,9 @@ impl MixerView {
 
         let simple_act: ViewAction = Rc::new(|v, cx| v.set_ui_mode(UiMode::Simple, cx));
         let pro_act: ViewAction = Rc::new(|v, cx| v.set_ui_mode(UiMode::Pro, cx));
-        let vert_act: ViewAction = Rc::new(|v, cx| v.set_horizontal_mixer(false, cx));
-        let horiz_act: ViewAction = Rc::new(|v, cx| v.set_horizontal_mixer(true, cx));
+        let layout = s.effective_mixer_layout();
+        let layout_act =
+            |l: MixerLayout| -> ViewAction { Rc::new(move |v, cx| v.set_mixer_layout(l, cx)) };
 
         let appearance_card = settings_group("Appearance & Workspace", &p)
             .child(theme_gallery)
@@ -972,7 +1128,7 @@ impl MixerView {
             .child(div().h(px(1.0)).w_full().bg(p.bg_subtle))
             .child(setting_row(
                 "Workspace Mode",
-                "Simple shows plain-English % sliders and presets; Pro unlocks dB readouts, Solo, Mono, Focusrite XLR input routing, and full DSP",
+                "Simple shows plain-English % sliders and presets; Pro unlocks dB readouts, Solo, Mono, mono/stereo XLR input routing, and full DSP",
                 segmented(
                     "set-ui-mode",
                     vec![
@@ -986,12 +1142,25 @@ impl MixerView {
             ))
             .child(setting_row(
                 "Mixer Layout",
-                "Choose vertical console strips or stacked full-width horizontal channel cards",
+                "Matrix routes every channel to every mix in one grid; Vertical and Horizontal show console strips",
                 segmented(
                     "set-mixer-layout",
                     vec![
-                        ("Vertical".into(), !s.horizontal_mixer, vert_act),
-                        ("Horizontal".into(), s.horizontal_mixer, horiz_act),
+                        (
+                            "Matrix".into(),
+                            layout == MixerLayout::Matrix,
+                            layout_act(MixerLayout::Matrix),
+                        ),
+                        (
+                            "Vertical".into(),
+                            layout == MixerLayout::Vertical,
+                            layout_act(MixerLayout::Vertical),
+                        ),
+                        (
+                            "Horizontal".into(),
+                            layout == MixerLayout::Horizontal,
+                            layout_act(MixerLayout::Horizontal),
+                        ),
                     ],
                     &p,
                     cx,
@@ -1001,7 +1170,7 @@ impl MixerView {
             .child(div().h(px(1.0)).w_full().bg(p.bg_subtle))
             .child(setting_row(
                 "Voicemeeter Bus Matrix (A1–A3 / B1–B2)",
-                "Opt-in: displays A1–A3 / B1–B2 switches on channel strips and independent A2/A3/B2 outputs in the Master Dock",
+                "Opt-in: enables A1–A3 / B1–B2 bus switches across strips and Routing (Potato A4/A5/B3 import as Custom Mixes)",
                 switch(
                     "set-voicemeeter-mode",
                     s.voicemeeter_mode,
@@ -1020,25 +1189,125 @@ impl MixerView {
                 &p,
             ));
 
-        div()
-            .id("settings-page")
-            .flex_1()
-            .min_h(px(0.0))
-            .w_full()
-            .overflow_y_scroll()
-            .p(px(20.0))
-            .flex()
-            .flex_col()
-            .gap(px(16.0))
-            .child(header)
-            .child(startup_card)
-            .child(engine_card)
-            .child(listening_card)
-            .child(keybinds_card)
-            .child(vst_card)
-            .child(recordings_card)
-            .child(appearance_card)
-            .child(self.render_updates_card(&p, cx))
+        page_scaffold(
+            "settings-page",
+            page_column()
+                .child(header)
+                .child(tab_bar)
+                .when(tab.shows(SettingsTab::Appearance), |d| {
+                    d.child(appearance_card)
+                })
+                .when(tab.shows(SettingsTab::Audio), |d| d.child(audio_card))
+                .when(tab.shows(SettingsTab::PluginsAndImport), |d| {
+                    d.child(vst_card)
+                        .child(self.render_voicemeeter_import_card(&p, cx))
+                })
+                .when(tab.shows(SettingsTab::System), |d| d.child(startup_card))
+                .when(tab.shows(SettingsTab::Keybinds), |d| d.child(keybinds_card))
+                .when(tab.shows(SettingsTab::System), |d| {
+                    d.child(recordings_card)
+                        .child(self.render_updates_card(&p, cx))
+                }),
+        )
+    }
+
+    fn render_voicemeeter_import_card(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
+        let mut card = settings_group("Migration & Voicemeeter Import", p)
+            .child(setting_row(
+                "Import Voicemeeter Banana / Potato (.xml)",
+                "Saves as a new profile & backs up your current mix first",
+                button(
+                    "set-vm-import-browse",
+                    Some(FOLDER),
+                    "Import Voicemeeter (.xml)…",
+                    p,
+                )
+                .on_click(cx.listener(|view, _, _, cx| view.pick_and_import_voicemeeter_xml(cx))),
+                p,
+            ))
+            .child(setting_row(
+                "Import Mic VST Chain",
+                "Cantabile, Wave Link, Light Host or JSON list · adds matched plugins to your Mic",
+                button("set-vst-chain-import", Some(FOLDER), "Import VST Chain…", p).on_click(
+                    cx.listener(|view, _, _, cx| {
+                        if let Some(id) = view.mic_or_first_channel_id() {
+                            view.pick_and_import_vst_chain(id, cx);
+                        }
+                    }),
+                ),
+                p,
+            ));
+
+        if !self.detected_voicemeeter_xmls.is_empty() {
+            let mut rows = div().flex().flex_col().gap(px(6.0));
+            for (idx, path) in self.detected_voicemeeter_xmls.iter().enumerate() {
+                let file_name = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("Voicemeeter.xml")
+                    .to_owned();
+                let full_path = path.display().to_string();
+                let import_path = path.clone();
+                rows = rows.child(
+                    div()
+                        .px(px(10.0))
+                        .py(px(7.0))
+                        .rounded(px(RADIUS_CONTROL))
+                        .bg(p.bg_inset)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex()
+                                .flex_col()
+                                .gap(px(1.0))
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(TEXT_CONTROL))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(p.text_primary)
+                                        .child(file_name),
+                                )
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(TEXT_CAPTION))
+                                        .text_color(p.text_muted)
+                                        .child(full_path),
+                                ),
+                        )
+                        .child(
+                            button(
+                                ElementId::Name(format!("set-vm-import-auto-{idx}").into()),
+                                Some(SPARKLES),
+                                "Import Now",
+                                p,
+                            )
+                            .on_click(cx.listener(
+                                move |view, _, _, cx| {
+                                    view.import_voicemeeter_file(import_path.clone(), cx);
+                                },
+                            )),
+                        ),
+                );
+            }
+            card = card
+                .child(div().h(px(1.0)).w_full().bg(p.bg_subtle))
+                .child(
+                    div()
+                        .text_size(px(TEXT_CAPTION))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.text_muted)
+                        .child("Detected Voicemeeter Configurations"),
+                )
+                .child(rows);
+        }
+        card
     }
 
     fn render_updates_card(&self, p: &Palette, cx: &mut Context<Self>) -> Div {

@@ -19,10 +19,11 @@ use crate::api::dto::{
 use crate::audio::soundboard::{delete_recording as remove_recording_file, recording_path};
 use crate::audio::{list_recordings as list_recording_files, DEFAULT_RECORDINGS_DIR};
 use crate::domain::models::{
-    AudioAppInfo, AudioDeviceInfo, AudioEngineConfig, AudioEngineStatus, AudioSource, BananaBus,
-    BusPatch, ChannelConfig, ChannelId, ChannelPatch, ChannelState, CustomMixPatch, CustomMixState,
-    DspChainConfig, MasterBusState, MixId, MixerState, OutputBus, PluginDescriptor, ProfileSummary,
-    RecorderStatus, RecordingFileInfo, SoundPad, SpatialConfig,
+    AntiFeedbackConfig, AudioAppInfo, AudioDeviceInfo, AudioEngineConfig, AudioEngineStatus,
+    AudioSource, BananaBus, BusPatch, ChannelConfig, ChannelId, ChannelPatch, ChannelState,
+    CustomMixPatch, CustomMixState, DspChainConfig, MasterBusState, MixId, MixerState,
+    PluginDescriptor, ProfileSummary, RecorderStatus, RecordingFileInfo, RecordingSource, SoundPad,
+    SpatialConfig, WavBitDepth,
 };
 use crate::domain::MixerService;
 use crate::error::AudLinkError;
@@ -211,6 +212,16 @@ pub async fn set_channel_spatial(
     Ok(Json(service.set_channel_spatial(id, spatial)?))
 }
 
+pub async fn set_channel_anti_feedback(
+    State(service): SharedService,
+    Path(id): Path<String>,
+    payload: Result<Json<AntiFeedbackConfig>, JsonRejection>,
+) -> ApiResult<Json<ChannelState>> {
+    let id = parse_channel_id(&id)?;
+    let config: AntiFeedbackConfig = json_body(payload)?;
+    Ok(Json(service.set_channel_anti_feedback(id, config)?))
+}
+
 pub async fn reorder_channels(
     State(service): SharedService,
     payload: Result<Json<ReorderRequest>, JsonRejection>,
@@ -254,8 +265,12 @@ pub async fn start_recording(
         serde_json::from_slice(&body)
             .map_err(|e| ApiError::from(AudLinkError::validation("body", e.to_string())))?
     };
-    let source = req.source_bus.unwrap_or(OutputBus::Stream);
-    Ok(Json(service.start_recording(source)?))
+    let source = req
+        .source
+        .or_else(|| req.source_bus.map(RecordingSource::from))
+        .unwrap_or(RecordingSource::Stream);
+    let bit_depth = req.bit_depth.unwrap_or(WavBitDepth::Pcm16);
+    Ok(Json(service.start_recording_source(source, bit_depth)?))
 }
 
 pub async fn stop_recording(State(service): SharedService) -> ApiResult<Json<RecorderStatus>> {
@@ -267,7 +282,16 @@ pub async fn set_audition(
     payload: Result<Json<AuditionRequest>, JsonRejection>,
 ) -> ApiResult<Json<MasterBusState>> {
     let request: AuditionRequest = json_body(payload)?;
-    Ok(Json(service.set_audition_mode(request.bus)?))
+    if let Some(mix_id) = request.custom_mix_id {
+        return Ok(Json(service.set_audition_custom_mix(mix_id)?));
+    }
+    let bus = request.bus.ok_or_else(|| {
+        ApiError::from(AudLinkError::validation(
+            "bus",
+            "must provide `bus` (`monitor`, `stream`, `both`) or `custom_mix_id`",
+        ))
+    })?;
+    Ok(Json(service.set_audition_mode(bus)?))
 }
 
 pub async fn set_dual_output(

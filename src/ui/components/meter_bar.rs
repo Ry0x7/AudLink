@@ -17,7 +17,7 @@ const AMBER_STOP: f32 = 0.80;
 const RED_STOP: f32 = 0.95;
 
 /// Zone color for a normalized meter level: mint (nominal) -> amber (-12 dB) -> red (-3 dB).
-fn zone_color(level: f32, p: &Palette) -> Hsla {
+pub(crate) fn zone_color(level: f32, p: &Palette) -> Hsla {
     if level >= RED_STOP {
         p.danger
     } else if level >= AMBER_STOP {

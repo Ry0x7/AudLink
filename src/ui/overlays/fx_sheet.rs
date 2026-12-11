@@ -506,7 +506,54 @@ impl MixerView {
                             move |v, cx| v.toggle_channel_mono(id, cx),
                         )),
                 ),
-            );
+            )
+            .child({
+                let af = ch.dsp_chain.anti_feedback;
+                section_card(p).child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_size(px(TEXT_CONTROL))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child("Speaker Anti-Feedback"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(TEXT_CAPTION))
+                                        .text_color(p.text_muted)
+                                        .child("Karaoke howl killer, echo cancel & low-lag mic"),
+                                ),
+                        )
+                        .child(switch(
+                            "fx-easy-af",
+                            af.enabled,
+                            p.success,
+                            p,
+                            cx,
+                            move |v, cx| {
+                                v.mutate_channel_dsp(
+                                    id,
+                                    |d| {
+                                        d.anti_feedback.enabled = !d.anti_feedback.enabled;
+                                        if d.anti_feedback.enabled {
+                                            d.dsp_bypass = false;
+                                        }
+                                    },
+                                    cx,
+                                );
+                            },
+                        )),
+                )
+            });
 
         let input_mode_card = is_hardware_input_channel(ch)
             .then(|| section_card(p).child(render_input_mode_selector(ch, "fx-in-mode", p, cx)));

@@ -60,6 +60,10 @@ pub fn build_router(service: Arc<MixerService>) -> Router {
             put(routes::set_channel_spatial),
         )
         .route(
+            "/api/v1/channels/{id}/anti-feedback",
+            put(routes::set_channel_anti_feedback),
+        )
+        .route(
             "/api/v1/channels/{id}/source",
             put(routes::set_channel_source),
         )

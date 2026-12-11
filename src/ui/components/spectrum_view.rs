@@ -101,6 +101,25 @@ pub fn paint_spectrum_bands(
                 Hsla::transparent_black(),
                 BorderStyle::Solid,
             ));
+        } else if !eq_backdrop {
+            // Subtle 2px matte floor ticks keep quiet RTA boxes readable like precision hardware.
+            let floor_h = 2.0_f32.min(h);
+            window.paint_quad(quad(
+                bounds(
+                    point(px(x), px(oy + h - floor_h)),
+                    size(px(bar_w), px(floor_h)),
+                ),
+                Corners {
+                    top_left: px(1.0),
+                    top_right: px(1.0),
+                    bottom_left: px(0.0),
+                    bottom_right: px(0.0),
+                },
+                alpha(p.text_muted, 0.26),
+                Edges::default(),
+                Hsla::transparent_black(),
+                BorderStyle::Solid,
+            ));
         }
 
         if peak > 0.015 {

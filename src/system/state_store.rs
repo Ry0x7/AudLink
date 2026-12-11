@@ -9,8 +9,9 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast::error::RecvError;
 use tracing::warn;
+use uuid::Uuid;
 
-use crate::domain::models::{AudioSource, MixerEvent, MixerState, SoundPad};
+use crate::domain::models::{AudioSource, ChannelId, MixerEvent, MixerState, SoundPad};
 use crate::domain::ports::{AudioBackend, ProfileRepository};
 use crate::domain::service::MixerService;
 use crate::domain::validation::validate_mixer_snapshot;
@@ -19,6 +20,125 @@ use crate::system::settings::{app_data_dir, write_json_atomic};
 
 /// Quiet period after a mutation before the coalesced state is written.
 const AUTOSAVE_DEBOUNCE: Duration = Duration::from_millis(400);
+
+/// Warning surfaced in the UI when Safe Mode bypasses saved VST plugins after a prior crash.
+pub const SAFE_MODE_WARNING: &str =
+    "Safe Mode: bypassed saved VST plugins after a previous crash. Re-enable them in Effects & Plugins.";
+
+/// Sidecar crash sentinel written while restoring persisted plugin slots on startup.
+pub fn plugin_sentinel_path(state_path: &Path) -> PathBuf {
+    match state_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        Some(dir) => dir.join(".plugin_restore_in_progress"),
+        None => PathBuf::from(".plugin_restore_in_progress"),
+    }
+}
+
+/// True when a previous launch left the plugin-restore sentinel behind (crash or hang).
+pub fn was_plugin_crash_detected(path: &Path) -> bool {
+    path.exists()
+}
+
+/// Marks the start of loading a persisted plugin slot so a crash/hang triggers Safe Mode next boot.
+pub fn mark_plugin_restore_begin(path: &Path, label: &str) {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Err(err) = fs::write(path, label.as_bytes()) {
+        warn!(
+            "could not write plugin restore sentinel {}: {err}",
+            path.display()
+        );
+    }
+}
+
+/// Clears the plugin-restore sentinel after loading finishes cleanly (or on Safe Mode entry).
+pub fn mark_plugin_restore_done(path: &Path) {
+    match fs::remove_file(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => warn!(
+            "could not clear plugin restore sentinel {}: {err}",
+            path.display()
+        ),
+    }
+}
+
+/// Startup plugin plan produced before `MixerService::new` so GPUI opens immediately.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct StartupPluginPlan {
+    pub safe_mode_warning: Option<String>,
+    pub deferred_plugins: Vec<(ChannelId, Uuid, String)>,
+}
+
+/// Checks the crash sentinel and prepares `state` so startup never loads VST DLLs on the main thread.
+///
+/// - If a prior launch crashed during plugin restore: clears the sentinel, disables every saved
+///   plugin slot (keeping their config visible in the UI), and returns [`SAFE_MODE_WARNING`].
+/// - Otherwise: temporarily marks enabled slots disabled and returns them in `deferred_plugins`
+///   for resilient, sentinel-guarded background loading after the window opens.
+pub fn prepare_plugin_startup(state: &mut MixerState, state_path: &Path) -> StartupPluginPlan {
+    let sentinel = plugin_sentinel_path(state_path);
+    if was_plugin_crash_detected(&sentinel) {
+        mark_plugin_restore_done(&sentinel);
+        let mut bypassed = 0usize;
+        for ch in &mut state.channels {
+            for slot in &mut ch.plugins {
+                if slot.enabled {
+                    slot.enabled = false;
+                    bypassed += 1;
+                }
+            }
+        }
+        warn!(
+            bypassed,
+            sentinel = %sentinel.display(),
+            "previous plugin restore crashed or hung; activating Safe Mode"
+        );
+        return StartupPluginPlan {
+            safe_mode_warning: Some(SAFE_MODE_WARNING.to_owned()),
+            deferred_plugins: Vec::new(),
+        };
+    }
+
+    let mut deferred_plugins = Vec::new();
+    for ch in &mut state.channels {
+        for slot in &mut ch.plugins {
+            if slot.enabled {
+                slot.enabled = false;
+                deferred_plugins.push((ch.id, slot.slot_id, slot.name.clone()));
+            }
+        }
+    }
+    StartupPluginPlan {
+        safe_mode_warning: None,
+        deferred_plugins,
+    }
+}
+
+/// Re-enables deferred plugin slots one by one behind the crash sentinel.
+/// One failing plugin logs a warning and stays bypassed instead of aborting the rest.
+pub fn restore_deferred_plugins(
+    service: &MixerService,
+    slots: &[(ChannelId, Uuid, String)],
+    sentinel_path: &Path,
+) -> Vec<(ChannelId, Uuid, String)> {
+    let mut failed = Vec::new();
+    for (channel_id, slot_id, name) in slots {
+        mark_plugin_restore_begin(sentinel_path, &format!("{name} ({slot_id})"));
+        let res = service.update_channel_plugin(*channel_id, *slot_id, Some(true), &[]);
+        mark_plugin_restore_done(sentinel_path);
+        if let Err(err) = res {
+            warn!(
+                channel_id = %channel_id,
+                slot_id = %slot_id,
+                plugin = %name,
+                "deferred plugin restore failed; keeping slot bypassed: {err}"
+            );
+            failed.push((*channel_id, *slot_id, err.to_string()));
+        }
+    }
+    failed
+}
 
 /// Serializes writers so the autosave thread and the shutdown flush never race
 /// on the shared `state.json.tmp`.
@@ -272,5 +392,80 @@ mod tests {
         fs::write(&path, json.to_string()).unwrap();
         let loaded = load_mixer_state(&path).unwrap().unwrap();
         assert_eq!(loaded.sound_pads, SoundPad::builtin_pads());
+    }
+
+    #[test]
+    fn crash_sentinel_triggers_safe_mode_and_bypasses_plugins_preserving_slots() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join("state.json");
+        let sentinel = plugin_sentinel_path(&state_path);
+        assert_eq!(sentinel, dir.path().join(".plugin_restore_in_progress"));
+        assert!(!was_plugin_crash_detected(&sentinel));
+
+        mark_plugin_restore_begin(&sentinel, "CrashyVST");
+        assert!(was_plugin_crash_detected(&sentinel));
+
+        let mut mixer = MixerState::default_studio();
+        let slot = plugin_slot("Z:/definitely/missing/Crashy.vst3");
+        let slot_id = slot.slot_id;
+        mixer.channels[0].plugins.push(slot);
+
+        let plan = prepare_plugin_startup(&mut mixer, &state_path);
+        assert!(!was_plugin_crash_detected(&sentinel));
+        assert_eq!(plan.safe_mode_warning.as_deref(), Some(SAFE_MODE_WARNING));
+        assert!(plan.deferred_plugins.is_empty());
+        assert_eq!(mixer.channels[0].plugins.len(), 1);
+        assert_eq!(mixer.channels[0].plugins[0].slot_id, slot_id);
+        assert!(!mixer.channels[0].plugins[0].enabled);
+
+        // Restoring with bypassed slots succeeds without loading the missing DLL.
+        let service = restore_service(
+            mixer,
+            Arc::new(MockAudioBackend::new()),
+            Arc::new(InMemoryProfileRepository::new()),
+        )
+        .expect("Safe Mode boot must succeed without touching plugin DLLs");
+        let live = service.state_snapshot();
+        assert_eq!(live.channels[0].plugins.len(), 1);
+        assert!(!live.channels[0].plugins[0].enabled);
+    }
+
+    #[test]
+    fn normal_startup_defers_enabled_plugins_and_clears_sentinel_after_restore() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join("state.json");
+        let sentinel = plugin_sentinel_path(&state_path);
+
+        let mut mixer = MixerState::default_studio();
+        let ch_id = mixer.channels[0].id;
+        let slot = plugin_slot("Z:/definitely/missing/Deferred.vst3");
+        let slot_id = slot.slot_id;
+        mixer.channels[0].plugins.push(slot);
+
+        let plan = prepare_plugin_startup(&mut mixer, &state_path);
+        assert_eq!(plan.safe_mode_warning, None);
+        assert_eq!(plan.deferred_plugins.len(), 1);
+        assert_eq!(plan.deferred_plugins[0].0, ch_id);
+        assert_eq!(plan.deferred_plugins[0].1, slot_id);
+        assert!(!mixer.channels[0].plugins[0].enabled);
+
+        let service = restore_service(
+            mixer,
+            Arc::new(MockAudioBackend::new()),
+            Arc::new(InMemoryProfileRepository::new()),
+        )
+        .expect("initial boot skips plugin DLLs");
+
+        let failures = restore_deferred_plugins(&service, &plan.deferred_plugins, &sentinel);
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].1, slot_id);
+        assert!(
+            !was_plugin_crash_detected(&sentinel),
+            "sentinel must be cleared after normal deferred restore"
+        );
+        // Failed slot stays visible in UI but safely bypassed.
+        let live = service.state_snapshot();
+        assert_eq!(live.channels[0].plugins.len(), 1);
+        assert!(!live.channels[0].plugins[0].enabled);
     }
 }

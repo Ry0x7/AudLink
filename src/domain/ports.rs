@@ -5,7 +5,8 @@ use uuid::Uuid;
 
 use crate::domain::models::{
     AudioAppInfo, AudioDeviceInfo, AudioEngineConfig, AudioEngineStatus, ChannelId, ChannelKind,
-    MeterSnapshot, MixerState, OutputBus, Profile, ProfileSummary, RecorderStatus, SoundPad,
+    MeterSnapshot, MixerState, OutputBus, Profile, ProfileSummary, RecorderStatus, RecordingSource,
+    SoundPad, WavBitDepth,
 };
 use crate::error::{AudLinkError, Result};
 
@@ -47,7 +48,17 @@ pub trait AudioBackend: Send + Sync {
     fn status(&self) -> AudioEngineStatus;
 
     /// Starts the WAV tape recorder on `source_bus` (Monitor = A1, Stream = B1).
-    fn start_recording(&self, _source_bus: OutputBus) -> Result<RecorderStatus> {
+    fn start_recording(&self, source_bus: OutputBus) -> Result<RecorderStatus> {
+        self.start_recording_source(source_bus.into(), WavBitDepth::Pcm16)
+    }
+
+    /// Starts the WAV tape recorder on any mix target (`Monitor`, `Stream`, `Both`, or `Custom`)
+    /// with the chosen WAV bit depth (`16-bit PCM`, `24-bit PCM`, or `32-bit Float`).
+    fn start_recording_source(
+        &self,
+        _source: RecordingSource,
+        _bit_depth: WavBitDepth,
+    ) -> Result<RecorderStatus> {
         Err(AudLinkError::AudioBackend(format!(
             "recording is not supported by the `{}` backend",
             self.backend_name()
@@ -95,9 +106,35 @@ pub trait AudioBackend: Send + Sync {
         Ok(None)
     }
 
+    /// Like [`Self::isolate_app_to_virtual_endpoint`], distinguishing `blocked_device_ids`
+    /// (output mixes, Windows default, loopback channels — never shareable) from
+    /// `app_used_device_ids` (other isolated app quarantine sinks — shareable when all dedicated
+    /// virtual sinks are full because app capture uses strict per-process `PROCESS_LOOPBACK`).
+    fn isolate_app_to_virtual_endpoint_with_fallback(
+        &self,
+        pid: u32,
+        app_name: &str,
+        channel_kind: ChannelKind,
+        blocked_device_ids: &[String],
+        app_used_device_ids: &[String],
+    ) -> Result<Option<(String, String)>> {
+        let mut combined = Vec::with_capacity(blocked_device_ids.len() + app_used_device_ids.len());
+        combined.extend_from_slice(blocked_device_ids);
+        combined.extend_from_slice(app_used_device_ids);
+        self.isolate_app_to_virtual_endpoint(pid, app_name, channel_kind, &combined)
+    }
+
     /// Resets a previously isolated process back to the OS default playback endpoint.
     fn reset_app_output_endpoint(&self, _pid: u32) -> Result<()> {
         Ok(())
+    }
+
+    /// Switches the OS default playback endpoint (all roles) to `device_id`.
+    /// Only ever called from an explicit user action, never automatically.
+    fn set_default_playback_endpoint(&self, _device_id: &str) -> Result<()> {
+        Err(AudLinkError::AudioBackend(
+            "switching Windows default playback device is not supported by this backend".to_owned(),
+        ))
     }
 
     #[doc(hidden)]

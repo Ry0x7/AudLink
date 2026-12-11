@@ -15,10 +15,11 @@ use gpui::{
 use crate::domain::models::{
     AudioSource, ChannelId, ChannelKind, ChannelState, EqBandKind, EqConfig, EqPreset,
     InputChannelMode, MeterReading, OrbitPattern, PluginDescriptor, PluginFormat, PluginSlotState,
-    SpatialConfig, SpatialMode, SpatialPreset, VoicePreset, EQ_BAND_COUNT, MAX_COMP_MAKEUP_DB,
-    MAX_COMP_RATIO, MAX_COMP_THRESHOLD_DB, MAX_EQ_FREQ_HZ, MAX_EQ_GAIN_DB, MAX_EQ_Q,
-    MAX_GATE_RELEASE_MS, MAX_GATE_THRESHOLD_DB, MAX_LIMITER_CEILING_DB, MAX_SPATIAL_AZIMUTH_DEG,
-    MAX_SPATIAL_CROSSFEED, MAX_SPATIAL_DEPTH, MAX_SPATIAL_ORBIT_RATE_HZ, MAX_SPATIAL_WIDTH,
+    SpatialConfig, SpatialMode, SpatialPreset, VoicePreset, DEFAULT_ANTI_FEEDBACK_SHIFT_HZ,
+    EQ_BAND_COUNT, MAX_ANTI_FEEDBACK_SHIFT_HZ, MAX_COMP_MAKEUP_DB, MAX_COMP_RATIO,
+    MAX_COMP_THRESHOLD_DB, MAX_EQ_FREQ_HZ, MAX_EQ_GAIN_DB, MAX_EQ_Q, MAX_GATE_RELEASE_MS,
+    MAX_GATE_THRESHOLD_DB, MAX_LIMITER_CEILING_DB, MAX_SPATIAL_AZIMUTH_DEG, MAX_SPATIAL_CROSSFEED,
+    MAX_SPATIAL_DEPTH, MAX_SPATIAL_ORBIT_RATE_HZ, MAX_SPATIAL_WIDTH, MIN_ANTI_FEEDBACK_SHIFT_HZ,
     MIN_COMP_MAKEUP_DB, MIN_COMP_RATIO, MIN_COMP_THRESHOLD_DB, MIN_EQ_FREQ_HZ, MIN_EQ_GAIN_DB,
     MIN_EQ_Q, MIN_GATE_RELEASE_MS, MIN_GATE_THRESHOLD_DB, MIN_LIMITER_CEILING_DB,
     MIN_SPATIAL_AZIMUTH_DEG, MIN_SPATIAL_CROSSFEED, MIN_SPATIAL_DEPTH, MIN_SPATIAL_ORBIT_RATE_HZ,
@@ -27,13 +28,13 @@ use crate::domain::models::{
 use crate::dsp::evaluate_eq_response_db;
 use crate::ui::components::app_avatar::channel_avatar;
 use crate::ui::components::controls::{
-    button, gated_skeleton_rows, icon_button, segmented, segmented_compact, switch, text_input,
-    toggle_pill, TextFieldId, ViewAction,
+    button, drag_badge_view, gated_skeleton_rows, icon_button, segmented, segmented_compact,
+    switch, text_input, toggle_pill, DragPluginSlot, TextFieldId, ViewAction,
 };
 use crate::ui::components::meter_bar::gr_bar;
 use crate::ui::components::spectrum_view::paint_spectrum_bands;
 use crate::ui::design::icons::{
-    icon, ARROW_DOWN, ARROW_UP, EQ_BANDS, GLOBE, MICROPHONE, PLUG, PLUS, REFRESH, SEARCH, SLIDERS,
+    icon, EQ_BANDS, FOLDER, GLOBE, GRIP_VERTICAL, MICROPHONE, PLUG, PLUS, REFRESH, SEARCH, SLIDERS,
     SPARKLES, TRASH,
 };
 use crate::ui::design::theme::{alpha, Palette};
@@ -46,6 +47,7 @@ use crate::ui::model::{
     format_db, format_hz, format_ratio, hz_to_ratio, range_to_ratio, ratio_to_hz,
 };
 use crate::ui::overlays::fx_sheet::{next_hz, next_linear, param_slider_row};
+use crate::ui::pages::{page_column, page_scaffold};
 use crate::ui::state::{clamp_scroll_y, MixerView};
 
 const EQ_MIN_DB: f32 = -18.0;
@@ -342,7 +344,7 @@ fn active_fx_stage_count(ch: &ChannelState) -> usize {
     built_in + ch.plugins.iter().filter(|p| p.enabled).count()
 }
 
-fn format_pill(fmt: PluginFormat, p: &Palette) -> Div {
+pub(crate) fn format_pill(fmt: PluginFormat, p: &Palette) -> Div {
     let (label, tint) = match fmt {
         PluginFormat::Vst3 => ("VST3", p.accent),
         PluginFormat::Vst2 => ("VST2", p.warn),
@@ -356,8 +358,6 @@ fn format_pill(fmt: PluginFormat, p: &Palette) -> Div {
         .items_center()
         .rounded(px(RADIUS_PILL))
         .bg(alpha(tint, 0.16))
-        .border_1()
-        .border_color(alpha(tint, 0.35))
         .text_size(px(10.0))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(tint)
@@ -446,11 +446,11 @@ pub(crate) fn render_input_mode_selector(
 
 fn fx_card(p: &Palette) -> Div {
     div()
-        .p(px(14.0))
+        .p(px(18.0))
         .rounded(px(RADIUS_CARD))
         .bg(p.bg_surface)
         .border_1()
-        .border_color(p.border_default)
+        .border_color(p.border_subtle)
         .flex()
         .flex_col()
         .gap(px(10.0))
@@ -548,30 +548,24 @@ impl MixerView {
         let input_mode_card = is_hardware_input_channel(&ch)
             .then(|| fx_card(&p).child(render_input_mode_selector(&ch, "eff-in-mode", &p, cx)));
 
-        div()
-            .id("effects-page")
-            .flex_1()
-            .min_h(px(0.0))
-            .w_full()
-            .overflow_y_scroll()
-            .p(px(20.0))
-            .flex()
-            .flex_col()
-            .gap(px(16.0))
-            .child(header)
-            .child(channel_strip)
-            .children(input_mode_card)
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(16.0))
-                    .when(!fx_on, |d| d.opacity(0.62))
-                    .child(self.render_visual_eq_card(&ch, &p, cx))
-                    .child(self.render_voice_and_dynamics(&ch, reading, &p, cx))
-                    .child(self.render_spatial_audio_card(&ch, &p, cx)),
-            )
-            .child(self.render_plugin_rack_card(&ch, &p, cx))
+        page_scaffold(
+            "effects-page",
+            page_column()
+                .child(header)
+                .child(channel_strip)
+                .children(input_mode_card)
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(22.0))
+                        .when(!fx_on, |d| d.opacity(0.62))
+                        .child(self.render_visual_eq_card(&ch, &p, cx))
+                        .child(self.render_voice_and_dynamics(&ch, reading, &p, cx))
+                        .child(self.render_spatial_audio_card(&ch, &p, cx)),
+                )
+                .child(self.render_plugin_rack_card(&ch, &p, cx)),
+        )
     }
 
     fn render_effects_channel_selector(
@@ -1056,8 +1050,6 @@ impl MixerView {
             .p(px(12.0))
             .rounded(px(RADIUS_CONTROL))
             .bg(p.bg_inset)
-            .border_1()
-            .border_color(p.bg_subtle)
             .flex()
             .flex_col()
             .gap(px(8.0))
@@ -1327,6 +1319,7 @@ impl MixerView {
     ) -> Div {
         let id = ch.id;
         let dsp = ch.dsp_chain;
+        let af = dsp.anti_feedback;
         let ns = dsp.noise_suppression;
         let de = dsp.de_esser;
         let gate = dsp.noise_gate;
@@ -1381,6 +1374,191 @@ impl MixerView {
                     ),
             )
             .child(preset_pills);
+
+        // Speaker Anti-Feedback & Karaoke Shield
+        let af_pct = (af.strength * 100.0).round() as u8;
+        let anti_feedback_card = fx_card(p)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(TEXT_CONTROL))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child("Speaker Anti-Feedback (Karaoke Shield)"),
+                                    )
+                                    .when(af.enabled, |d| {
+                                        d.child(
+                                            div()
+                                                .px(px(6.0))
+                                                .py(px(1.5))
+                                                .rounded(px(RADIUS_PILL))
+                                                .bg(alpha(p.success, 0.16))
+                                                .text_size(px(10.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(p.success)
+                                                .child(if af.low_latency_mic {
+                                                    "Live · Low-Latency"
+                                                } else {
+                                                    "Live"
+                                                }),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(TEXT_CAPTION))
+                                    .text_color(p.text_muted)
+                                    .child("Adaptive 8-notch howl killer, subtle phase-break shift & non-mic speaker echo cancel"),
+                            ),
+                    )
+                    .child(switch(
+                        "eff-af-sw",
+                        af.enabled,
+                        p.success,
+                        p,
+                        cx,
+                        move |view, cx| {
+                            view.mutate_channel_dsp(
+                                id,
+                                |d| {
+                                    d.anti_feedback.enabled = !d.anti_feedback.enabled;
+                                    if d.anti_feedback.enabled {
+                                        d.dsp_bypass = false;
+                                    }
+                                },
+                                cx,
+                            );
+                        },
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap(px(14.0))
+                    .child(div().flex_1().min_w(px(0.0)).child(param_slider_row(
+                        "eff-af-str",
+                        "Strength",
+                        format!("{af_pct}%"),
+                        af.strength,
+                        p.success,
+                        p,
+                        cx,
+                        move |view, input, cx| {
+                            view.mutate_channel_dsp(
+                                id,
+                                |d| {
+                                    d.anti_feedback.strength = next_linear(
+                                        input,
+                                        d.anti_feedback.strength,
+                                        0.0,
+                                        1.0,
+                                        0.05,
+                                        0.75,
+                                    );
+                                },
+                                cx,
+                            );
+                        },
+                    )))
+                    .child(div().flex_1().min_w(px(0.0)).child(param_slider_row(
+                        "eff-af-shift",
+                        "Phase Shift",
+                        format!("+{:.1} Hz", af.freq_shift_hz),
+                        range_to_ratio(
+                            af.freq_shift_hz,
+                            MIN_ANTI_FEEDBACK_SHIFT_HZ,
+                            MAX_ANTI_FEEDBACK_SHIFT_HZ,
+                        ),
+                        p.accent,
+                        p,
+                        cx,
+                        move |view, input, cx| {
+                            view.mutate_channel_dsp(
+                                id,
+                                |d| {
+                                    d.anti_feedback.freq_shift_hz = next_linear(
+                                        input,
+                                        d.anti_feedback.freq_shift_hz,
+                                        MIN_ANTI_FEEDBACK_SHIFT_HZ,
+                                        MAX_ANTI_FEEDBACK_SHIFT_HZ,
+                                        0.5,
+                                        DEFAULT_ANTI_FEEDBACK_SHIFT_HZ,
+                                    );
+                                },
+                                cx,
+                            );
+                        },
+                    ))),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .flex_wrap()
+                    .gap(px(8.0))
+                    .child(
+                        toggle_pill(
+                            "eff-af-aec",
+                            "Speaker Echo Cancel",
+                            af.echo_cancel,
+                            p.accent,
+                            p,
+                        )
+                        .h(px(26.0))
+                        .px(px(10.0))
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            view.mutate_channel_dsp(
+                                id,
+                                |d| d.anti_feedback.echo_cancel = !d.anti_feedback.echo_cancel,
+                                cx,
+                            );
+                        })),
+                    )
+                    .child(
+                        toggle_pill(
+                            "eff-af-lowlat",
+                            "Low-Latency Mic Path",
+                            af.low_latency_mic,
+                            p.success,
+                            p,
+                        )
+                        .h(px(26.0))
+                        .px(px(10.0))
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            view.mutate_channel_dsp(
+                                id,
+                                |d| {
+                                    d.anti_feedback.low_latency_mic =
+                                        !d.anti_feedback.low_latency_mic
+                                },
+                                cx,
+                            );
+                        })),
+                    )
+                    .when(af.enabled && ns.enabled, |d| {
+                        d.child(
+                            div()
+                                .text_size(px(TEXT_CAPTION))
+                                .text_color(p.warn)
+                                .child("Tip: Turn off RNNoise while singing karaoke for natural vocals and lowest lag"),
+                        )
+                    }),
+            );
 
         // RNNoise Neural Noise Suppression
         let ns_pct = (ns.strength * 100.0).round() as u8;
@@ -1893,6 +2071,7 @@ impl MixerView {
             .flex_col()
             .gap(px(12.0))
             .child(voice_presets_card)
+            .child(anti_feedback_card)
             .child(
                 div()
                     .flex()
@@ -2728,7 +2907,15 @@ impl MixerView {
                             p,
                         )
                         .on_click(cx.listener(|view, _, _, cx| view.scan_plugins_async(cx))),
-                    ),
+                    )
+                    .child({
+                        let ch_id = ch.id;
+                        button("eff-import-chain", Some(FOLDER), "Import VST Chain…", p).on_click(
+                            cx.listener(move |view, _, _, cx| {
+                                view.pick_and_import_vst_chain(ch_id, cx)
+                            }),
+                        )
+                    }),
             );
 
         // Ordered channel plugin chain
@@ -2738,17 +2925,14 @@ impl MixerView {
                 .py(px(16.0))
                 .rounded(px(RADIUS_CONTROL))
                 .bg(p.bg_inset)
-                .border_1()
-                .border_color(p.bg_subtle)
                 .text_size(px(TEXT_CONTROL))
                 .text_color(p.text_muted)
                 .child("No audio plugins loaded on this channel. Click + Add Plugin to insert VST3, VST2, or CLAP effects.")
                 .into_any_element()
         } else {
-            let total = ch.plugins.len();
             let mut rows = div().flex().flex_col().gap(px(6.0));
             for (idx, slot) in ch.plugins.iter().enumerate() {
-                rows = rows.child(self.render_plugin_slot_row(id, idx, total, slot, p, cx));
+                rows = rows.child(self.render_plugin_slot_row(id, idx, slot, p, cx));
             }
             rows.into_any_element()
         };
@@ -2783,27 +2967,51 @@ impl MixerView {
         &self,
         ch_id: ChannelId,
         idx: usize,
-        total: usize,
         slot: &PluginSlotState,
         p: &Palette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let slot_id = slot.slot_id;
+        let drag_name = slot.name.clone();
+        let drag_palette = *p;
+        let drop_accent = p.accent;
+        let hover_bg = p.bg_hover;
         div()
             .id(ElementId::Name(format!("plug-slot-{slot_id}").into()))
             .px(px(12.0))
             .py(px(8.0))
             .rounded(px(RADIUS_CONTROL))
             .bg(p.bg_inset)
-            .border_1()
-            .border_color(if slot.enabled {
-                alpha(p.accent, 0.3)
-            } else {
-                p.bg_subtle
-            })
             .flex()
             .items_center()
             .gap(px(10.0))
+            .cursor_grab()
+            .on_drag(
+                DragPluginSlot {
+                    channel_id: ch_id,
+                    slot_id,
+                    name: drag_name,
+                },
+                move |drag, _, _, cx| drag_badge_view(drag.name.clone(), &drag_palette, cx),
+            )
+            .drag_over::<DragPluginSlot>(move |style, dragged, _, _| {
+                if dragged.channel_id == ch_id && dragged.slot_id != slot_id {
+                    style.border_2().border_color(drop_accent).bg(hover_bg)
+                } else {
+                    style
+                }
+            })
+            .on_drop(cx.listener(move |view, dragged: &DragPluginSlot, _, cx| {
+                if dragged.channel_id == ch_id {
+                    view.reorder_channel_plugin_to(ch_id, dragged.slot_id, slot_id, cx);
+                }
+            }))
+            .child(
+                div()
+                    .flex_none()
+                    .opacity(0.5)
+                    .child(icon(GRIP_VERTICAL, 13.0, p.text_muted)),
+            )
             .child(
                 div()
                     .w(px(18.0))
@@ -2846,44 +3054,6 @@ impl MixerView {
                 .h(px(26.0))
                 .on_click(cx.listener(move |view, _, _, cx| {
                     view.open_plugin_editor(ch_id, slot_id, cx);
-                })),
-            )
-            .child(
-                icon_button(
-                    ElementId::Name(format!("plug-up-{slot_id}").into()),
-                    ARROW_UP,
-                    if idx > 0 {
-                        p.text_secondary
-                    } else {
-                        p.text_muted
-                    },
-                    p,
-                )
-                .size(px(24.0))
-                .when(idx == 0, |d| d.opacity(0.35))
-                .on_click(cx.listener(move |view, _, _, cx| {
-                    if idx > 0 {
-                        view.move_channel_plugin(ch_id, slot_id, -1, cx);
-                    }
-                })),
-            )
-            .child(
-                icon_button(
-                    ElementId::Name(format!("plug-dn-{slot_id}").into()),
-                    ARROW_DOWN,
-                    if idx + 1 < total {
-                        p.text_secondary
-                    } else {
-                        p.text_muted
-                    },
-                    p,
-                )
-                .size(px(24.0))
-                .when(idx + 1 >= total, |d| d.opacity(0.35))
-                .on_click(cx.listener(move |view, _, _, cx| {
-                    if idx + 1 < total {
-                        view.move_channel_plugin(ch_id, slot_id, 1, cx);
-                    }
                 })),
             )
             .child(
@@ -2965,8 +3135,6 @@ impl MixerView {
                         .py(px(7.0))
                         .rounded(px(RADIUS_CONTROL - 1.0))
                         .bg(p.bg_elevated)
-                        .border_1()
-                        .border_color(p.bg_subtle)
                         .flex()
                         .items_center()
                         .gap(px(10.0))
@@ -3004,8 +3172,6 @@ impl MixerView {
             .p(px(12.0))
             .rounded(px(RADIUS_CONTROL))
             .bg(p.bg_inset)
-            .border_1()
-            .border_color(alpha(p.accent, 0.35))
             .flex()
             .flex_col()
             .gap(px(10.0))

@@ -20,6 +20,7 @@ pub const HOTKEY_MOD_WIN: u32 = 8;
 pub enum ThemeId {
     #[default]
     ObsidianPro,
+    WaveCharcoal,
     StudioLight,
     MidnightSlate,
     WarmCarbon,
@@ -62,6 +63,7 @@ pub const THEME_GROUPS: [(&str, &[ThemeId]); 3] = [
     (
         "Studio Classics",
         &[
+            ThemeId::WaveCharcoal,
             ThemeId::ObsidianPro,
             ThemeId::StudioLight,
             ThemeId::MidnightSlate,
@@ -73,7 +75,7 @@ pub const THEME_GROUPS: [(&str, &[ThemeId]); 3] = [
 ];
 
 impl ThemeId {
-    pub const ALL: [ThemeId; 16] = [
+    pub const ALL: [ThemeId; 17] = [
         Self::CatppuccinMocha,
         Self::CatppuccinMacchiato,
         Self::CatppuccinFrappe,
@@ -84,6 +86,7 @@ impl ThemeId {
         Self::GruvboxDark,
         Self::RosePine,
         Self::EverforestDark,
+        Self::WaveCharcoal,
         Self::ObsidianPro,
         Self::StudioLight,
         Self::MidnightSlate,
@@ -111,6 +114,7 @@ impl ThemeId {
     pub const fn display_name(self) -> &'static str {
         match self {
             Self::ObsidianPro => "Obsidian Pro",
+            Self::WaveCharcoal => "Wave Charcoal",
             Self::StudioLight => "Studio Light",
             Self::MidnightSlate => "Midnight Slate",
             Self::WarmCarbon => "Warm Carbon",
@@ -189,6 +193,16 @@ impl AccentColor {
         };
         Some(if is_dark { dark } else { light })
     }
+}
+
+/// Mixer page arrangement: Wave Link-style routing matrix or classic channel strips.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MixerLayout {
+    #[default]
+    Matrix,
+    Vertical,
+    Horizontal,
 }
 
 /// Global hotkey actions dispatched by [`crate::system::hotkeys::GlobalHotkeyManager`].
@@ -271,7 +285,9 @@ pub struct UserSettings {
     pub keybinds: Vec<KeybindEntry>,
     pub pro_mode: bool,
     pub mini_mode: bool,
+    /// Legacy pre-0.1.5 flag, still written so older builds keep their layout.
     pub horizontal_mixer: bool,
+    pub mixer_layout: MixerLayout,
     pub voicemeeter_mode: bool,
     pub audiophile_mode: bool,
     pub secondary_speakers_device_id: Option<String>,
@@ -302,6 +318,21 @@ impl UserSettings {
         self.theme_id = Some(theme);
         self.dark_theme = theme.is_dark();
     }
+
+    /// Resolves the mixer layout; a legacy `horizontal_mixer: true` file (no `mixer_layout`
+    /// stored, so it reads back as the `Matrix` default) keeps its Horizontal strips.
+    pub const fn effective_mixer_layout(&self) -> MixerLayout {
+        match self.mixer_layout {
+            MixerLayout::Matrix if self.horizontal_mixer => MixerLayout::Horizontal,
+            layout => layout,
+        }
+    }
+
+    /// Sets `mixer_layout` while keeping legacy `horizontal_mixer` synchronized.
+    pub fn set_mixer_layout(&mut self, layout: MixerLayout) {
+        self.mixer_layout = layout;
+        self.horizontal_mixer = layout == MixerLayout::Horizontal;
+    }
 }
 
 impl Default for UserSettings {
@@ -318,6 +349,7 @@ impl Default for UserSettings {
             pro_mode: false,
             mini_mode: false,
             horizontal_mixer: false,
+            mixer_layout: MixerLayout::Matrix,
             voicemeeter_mode: false,
             audiophile_mode: false,
             secondary_speakers_device_id: None,
@@ -395,6 +427,7 @@ mod tests {
         assert_eq!(legacy.secondary_speakers_device_id, None);
         assert_eq!(legacy.dual_output_mode, DualOutputMode::Primary);
         assert!(!legacy.horizontal_mixer);
+        assert_eq!(legacy.effective_mixer_layout(), MixerLayout::Matrix);
         assert!(!legacy.minimize_to_tray);
         assert!(legacy.close_to_tray);
         assert!(!legacy.auto_update, "auto-update must stay opt-in");
@@ -417,6 +450,40 @@ mod tests {
     }
 
     #[test]
+    fn mixer_layout_defaults_to_matrix_and_migrates_legacy_horizontal_flag() {
+        assert_eq!(MixerLayout::default(), MixerLayout::Matrix);
+        assert_eq!(
+            UserSettings::default().effective_mixer_layout(),
+            MixerLayout::Matrix
+        );
+
+        // Pre-0.1.5 files only carried `horizontal_mixer`.
+        let legacy_h: UserSettings =
+            serde_json::from_str(r#"{"horizontal_mixer": true}"#).expect("legacy horizontal");
+        assert_eq!(legacy_h.effective_mixer_layout(), MixerLayout::Horizontal);
+        let legacy_v: UserSettings =
+            serde_json::from_str(r#"{"horizontal_mixer": false}"#).expect("legacy vertical");
+        assert_eq!(legacy_v.effective_mixer_layout(), MixerLayout::Matrix);
+
+        // Every explicit choice roundtrips and keeps the legacy flag in step.
+        for layout in [
+            MixerLayout::Matrix,
+            MixerLayout::Vertical,
+            MixerLayout::Horizontal,
+        ] {
+            let mut s = legacy_h.clone();
+            s.set_mixer_layout(layout);
+            assert_eq!(s.horizontal_mixer, layout == MixerLayout::Horizontal);
+            let json = serde_json::to_string(&s).expect("encode");
+            let back: UserSettings = serde_json::from_str(&json).expect("decode");
+            assert_eq!(back.effective_mixer_layout(), layout, "{json}");
+        }
+        assert!(serde_json::to_string(&MixerLayout::Vertical)
+            .expect("encode")
+            .contains("vertical"));
+    }
+
+    #[test]
     fn theme_id_migration_and_keybind_roundtrip() {
         // Legacy `dark_theme: false` with absent `theme_id` maps to `StudioLight`.
         let legacy_light: UserSettings =
@@ -429,7 +496,7 @@ mod tests {
             serde_json::from_str(r#"{"dark_theme": true}"#).expect("legacy dark");
         assert_eq!(legacy_dark.effective_theme(), ThemeId::ObsidianPro);
 
-        // Explicit `theme_id` wins over legacy `dark_theme` and roundtrips across all 16 variants.
+        // Explicit `theme_id` wins over legacy `dark_theme` and roundtrips across all 17 variants.
         for theme in ThemeId::ALL {
             let mut s = UserSettings::default();
             s.set_theme(theme);
@@ -483,10 +550,15 @@ mod tests {
     }
 
     #[test]
-    fn sixteen_themes_split_into_two_light_and_fourteen_dark_across_three_groups() {
+    fn seventeen_themes_split_into_two_light_and_fifteen_dark_across_three_groups() {
         let light: Vec<ThemeId> = ThemeId::ALL.into_iter().filter(|t| !t.is_dark()).collect();
         assert_eq!(light, vec![ThemeId::CatppuccinLatte, ThemeId::StudioLight]);
-        assert_eq!(ThemeId::ALL.iter().filter(|t| t.is_dark()).count(), 14);
+        assert_eq!(ThemeId::ALL.iter().filter(|t| t.is_dark()).count(), 15);
+        assert_eq!(THEME_GROUPS[2].1[0], ThemeId::WaveCharcoal);
+        assert_eq!(
+            ThemeId::WaveCharcoal.appearance_flip(None),
+            ThemeId::StudioLight
+        );
 
         // Every theme appears in exactly one gallery group.
         let grouped: Vec<ThemeId> = THEME_GROUPS
@@ -498,10 +570,14 @@ mod tests {
             assert_eq!(grouped.iter().filter(|t| **t == theme).count(), 1);
         }
 
-        // Legacy snake_case names stay stable for existing settings.json files.
+        // Legacy & new snake_case names stay stable for settings.json files.
         let legacy: UserSettings =
             serde_json::from_str(r#"{"theme_id": "rosewood_studio"}"#).expect("legacy theme");
         assert_eq!(legacy.effective_theme(), ThemeId::RosewoodStudio);
+        let charcoal: UserSettings =
+            serde_json::from_str(r#"{"theme_id": "wave_charcoal"}"#).expect("wave charcoal");
+        assert_eq!(charcoal.effective_theme(), ThemeId::WaveCharcoal);
+        assert_eq!(ThemeId::WaveCharcoal.display_name(), "Wave Charcoal");
         let mocha: UserSettings =
             serde_json::from_str(r#"{"theme_id": "catppuccin_mocha"}"#).expect("mocha");
         assert_eq!(mocha.effective_theme(), ThemeId::CatppuccinMocha);

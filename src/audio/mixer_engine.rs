@@ -5,7 +5,7 @@
 
 use crate::domain::models::{
     db_to_linear, AudioEngineConfig, AuditionMode, BananaBus, BusState, ChannelId,
-    InputChannelMode, LimiterConfig, MasterBusState, MeterReading, MeterSnapshot, MixId,
+    InputChannelMode, LimiterConfig, MasterBusState, MeterReading, MeterSnapshot, MixId, MixMeter,
     MixerState, OutputBus, SpectrumData, MAX_CHANNELS, MAX_CUSTOM_MIXES,
 };
 use crate::dsp::{
@@ -53,6 +53,7 @@ struct AuxBus {
     master_target: f32,
     master_smooth: f32,
     limiter: Limiter,
+    meter: StereoMeter,
 }
 
 impl AuxBus {
@@ -67,15 +68,22 @@ impl AuxBus {
             master_target: 1.0,
             master_smooth: 1.0,
             limiter,
+            meter: StereoMeter::with_sample_rate(sample_rate),
         }
     }
 }
 
+fn gain_smooth_coeff(sample_rate: u32) -> f32 {
+    let samples = (0.005 * sample_rate.max(1) as f32).max(1.0);
+    (-1.0f32 / samples).exp()
+}
+
 /// Real-time mixer. Scratch buffers are pre-allocated in `new`/`reconfigure`;
-/// `process_block` itself never allocates.
+/// `process_block_into` performs zero heap allocations on the audio path.
 pub struct AudioMixerEngine {
     sample_rate: u32,
     buffer_frames: usize,
+    smooth_coeff: f32,
     dsp: Vec<ChannelDspProcessor>,
     scratch_l: Vec<Vec<f32>>,
     scratch_r: Vec<Vec<f32>>,
@@ -85,6 +93,12 @@ pub struct AudioMixerEngine {
     stream_scratch_r: Vec<f32>,
     both_scratch_l: Vec<f32>,
     both_scratch_r: Vec<f32>,
+    /// Non-mic speaker reference from the previous block, fed into active anti-feedback AEC.
+    prev_speaker_ref: Vec<f32>,
+    next_ref_l: Vec<f32>,
+    next_ref_r: Vec<f32>,
+    anti_feedback_on: [bool; MAX_CHANNELS],
+    any_anti_feedback: bool,
     // Flattened per-channel control targets (updated by `set_state`, control rate).
     channel_ids: Vec<Option<ChannelId>>,
     dsp_configs: Vec<crate::domain::models::DspChainConfig>,
@@ -110,6 +124,9 @@ pub struct AudioMixerEngine {
     intellipan: Vec<Intellipan>,
     mono: [bool; MAX_CHANNELS],
     input_mode: [InputChannelMode; MAX_CHANNELS],
+    input_trim_signed: [f32; MAX_CHANNELS],
+    pan_l: [f32; MAX_CHANNELS],
+    pan_r: [f32; MAX_CHANNELS],
     master_spectrum: SpectrumAnalyzer,
     selected_spectrum: SpectrumAnalyzer,
     selected_spectrum_channel: Option<ChannelId>,
@@ -143,6 +160,7 @@ impl AudioMixerEngine {
         Self {
             sample_rate: sr,
             buffer_frames: frames,
+            smooth_coeff: gain_smooth_coeff(sr),
             dsp,
             scratch_l: vec![vec![0.0; frames]; MAX_CHANNELS],
             scratch_r: vec![vec![0.0; frames]; MAX_CHANNELS],
@@ -152,6 +170,11 @@ impl AudioMixerEngine {
             stream_scratch_r: vec![0.0; frames],
             both_scratch_l: vec![0.0; frames],
             both_scratch_r: vec![0.0; frames],
+            prev_speaker_ref: vec![0.0; frames],
+            next_ref_l: vec![0.0; frames],
+            next_ref_r: vec![0.0; frames],
+            anti_feedback_on: [false; MAX_CHANNELS],
+            any_anti_feedback: false,
             channel_ids: vec![None; MAX_CHANNELS],
             dsp_configs: vec![Default::default(); MAX_CHANNELS],
             monitor_targets: vec![0.0; MAX_CHANNELS],
@@ -175,6 +198,9 @@ impl AudioMixerEngine {
             intellipan: vec![Intellipan::new(sr); MAX_CHANNELS],
             mono: [false; MAX_CHANNELS],
             input_mode: [InputChannelMode::Stereo; MAX_CHANNELS],
+            input_trim_signed: [1.0; MAX_CHANNELS],
+            pan_l: [1.0; MAX_CHANNELS],
+            pan_r: [1.0; MAX_CHANNELS],
             master_spectrum: SpectrumAnalyzer::new(sr),
             selected_spectrum: SpectrumAnalyzer::new(sr),
             selected_spectrum_channel: None,
@@ -222,6 +248,7 @@ impl AudioMixerEngine {
         let frames = (config.buffer_frames as usize).clamp(32, 4096);
         self.sample_rate = sr;
         self.buffer_frames = frames;
+        self.smooth_coeff = gain_smooth_coeff(sr);
         for p in &mut self.dsp {
             p.set_sample_rate(sr);
         }
@@ -241,6 +268,7 @@ impl AudioMixerEngine {
         self.selected_spectrum.set_sample_rate(sr);
         for aux in self.aux.iter_mut().chain(self.custom.iter_mut()) {
             aux.limiter.set_config(&SAFETY_LIMITER, sr);
+            aux.meter.set_sample_rate(sr);
             aux.l.resize(frames, 0.0);
             aux.r.resize(frames, 0.0);
         }
@@ -251,6 +279,10 @@ impl AudioMixerEngine {
         self.stream_scratch_r.resize(frames, 0.0);
         self.both_scratch_l.resize(frames, 0.0);
         self.both_scratch_r.resize(frames, 0.0);
+        self.prev_speaker_ref.resize(frames, 0.0);
+        self.prev_speaker_ref.fill(0.0);
+        self.next_ref_l.resize(frames, 0.0);
+        self.next_ref_r.resize(frames, 0.0);
     }
 
     /// Adopts a new mixer state. DSP coefficients are only recomputed when a
@@ -266,6 +298,10 @@ impl AudioMixerEngine {
             self.stream_targets[i] = 0.0;
             self.mono[i] = false;
             self.input_mode[i] = InputChannelMode::Stereo;
+            self.input_trim_signed[i] = 1.0;
+            self.pan_l[i] = 1.0;
+            self.pan_r[i] = 1.0;
+            self.anti_feedback_on[i] = false;
             for aux in self.aux.iter_mut().chain(self.custom.iter_mut()) {
                 aux.target[i] = 0.0;
             }
@@ -286,11 +322,27 @@ impl AudioMixerEngine {
                 self.dsp[i].update_config(&ch.dsp_chain);
                 self.dsp_configs[i] = ch.dsp_chain;
             }
+            self.anti_feedback_on[i] =
+                !ch.dsp_chain.dsp_bypass && ch.dsp_chain.anti_feedback.enabled;
             if *self.intellipan[i].config() != ch.intellipan {
                 self.intellipan[i].set_config(&ch.intellipan, self.sample_rate);
             }
             self.mono[i] = ch.mono;
             self.input_mode[i] = ch.input_mode;
+            let trim_lin = db_to_linear(ch.input_gain_db.clamp(-24.0, 24.0));
+            self.input_trim_signed[i] = if ch.phase_invert { -trim_lin } else { trim_lin };
+            // Unity-at-center stereo balance law (0.0 -> 1.0/1.0, hard L -> 1.0/0.0, hard R -> 0.0/1.0).
+            let pan = ch.pan.clamp(-1.0, 1.0);
+            self.pan_l[i] = if pan > 0.0 {
+                ((1.0 - pan) * std::f32::consts::FRAC_PI_2).sin()
+            } else {
+                1.0
+            };
+            self.pan_r[i] = if pan < 0.0 {
+                ((1.0 + pan) * std::f32::consts::FRAC_PI_2).sin()
+            } else {
+                1.0
+            };
             self.monitor_targets[i] = sanitize_gain(ch.monitor_gain_linear, ch.monitor_gain_db);
             self.stream_targets[i] = sanitize_gain(ch.stream_gain_linear, ch.stream_gain_db);
             let a_on = !ch.monitor_muted && (!self.any_solo || ch.solo);
@@ -321,6 +373,7 @@ impl AudioMixerEngine {
                 ch.route_to_monitor && !ch.monitor_muted && (!self.any_solo || ch.solo);
             self.stream_on[i] = ch.route_to_stream && !ch.stream_muted;
         }
+        self.any_anti_feedback = self.anti_feedback_on[..self.balance].iter().any(|&v| v);
         self.master = state.master.clone();
         if self.selected_spectrum_channel != state.selected_spectrum_channel {
             self.selected_spectrum_channel = state.selected_spectrum_channel;
@@ -341,8 +394,13 @@ impl AudioMixerEngine {
         self.master.effective_audition_mode()
     }
 
-    /// Zero-copy slice of the last processed auditioned mix (`Monitor`, `Stream`, or `Both`).
+    /// Zero-copy slice of the last processed auditioned mix (`Monitor`, `Stream`, `Both`, or custom mix).
     pub fn audition_output(&self) -> (&[f32], &[f32]) {
+        if let Some(id) = self.master.audition_custom_mix_id {
+            if let Some(pair) = self.custom_mix_output(id) {
+                return pair;
+            }
+        }
         let n = self.last_frames;
         let (src_l, src_r) = match self.master.effective_audition_mode() {
             AuditionMode::Monitor => (&self.monitor_scratch_l, &self.monitor_scratch_r),
@@ -352,13 +410,9 @@ impl AudioMixerEngine {
         (&src_l[..n], &src_r[..n])
     }
 
-    /// Copies the last processed audition mix (`Monitor`, `Stream`, or non-doubling `Both`).
+    /// Copies the last processed audition mix (`Monitor`, `Stream`, `Both`, or custom mix).
     pub fn audition_into(&self, left: &mut [f32], right: &mut [f32]) {
-        let (src_l, src_r) = match self.master.effective_audition_mode() {
-            AuditionMode::Monitor => (&self.monitor_scratch_l, &self.monitor_scratch_r),
-            AuditionMode::Stream => (&self.stream_scratch_l, &self.stream_scratch_r),
-            AuditionMode::Both => (&self.both_scratch_l, &self.both_scratch_r),
-        };
+        let (src_l, src_r) = self.audition_output();
         let n = left.len().min(right.len()).min(src_l.len());
         left[..n].copy_from_slice(&src_l[..n]);
         right[..n].copy_from_slice(&src_r[..n]);
@@ -381,6 +435,12 @@ impl AudioMixerEngine {
         (&l[..n], &r[..n])
     }
 
+    /// Last processed block of the non-doubling `Both` (Monitor + Stream) union mix.
+    pub fn both_output(&self) -> (&[f32], &[f32]) {
+        let n = self.last_frames;
+        (&self.both_scratch_l[..n], &self.both_scratch_r[..n])
+    }
+
     /// Last processed block of custom mix `id`, `None` if the mix is unknown.
     pub fn custom_mix_output(&self, id: MixId) -> Option<(&[f32], &[f32])> {
         let k = self.custom_ids[..self.custom_count]
@@ -390,8 +450,12 @@ impl AudioMixerEngine {
         Some((&self.custom[k].l[..n], &self.custom[k].r[..n]))
     }
 
-    /// Zero-allocation core mix. `inputs[i]` is channel i's stereo block (missing/short = silence).
-    /// Monitor and Stream buses are written to the four output slices.
+    /// Last non-mic mono speaker reference block (used by anti-feedback echo cancellation).
+    pub fn prev_speaker_ref(&self) -> &[f32] {
+        &self.prev_speaker_ref[..self.last_frames]
+    }
+
+    /// Core mix returning a fresh `MeterSnapshot` (convenience wrapper for tests/mock callers).
     pub fn process_block(
         &mut self,
         inputs: &[(&[f32], &[f32])],
@@ -400,6 +464,44 @@ impl AudioMixerEngine {
         stream_l: &mut [f32],
         stream_r: &mut [f32],
     ) -> MeterSnapshot {
+        let mut snap = MeterSnapshot {
+            timestamp_ms: 0,
+            active: true,
+            channels: Vec::with_capacity(self.balance),
+            monitor_master: MeterReading::default(),
+            stream_master: MeterReading::default(),
+            custom_mix_meters: Vec::with_capacity(self.custom_count),
+            master_spectrum: SpectrumData::default(),
+            selected_spectrum: SpectrumData::default(),
+        };
+        self.process_block_into(
+            inputs,
+            monitor_l,
+            monitor_r,
+            stream_l,
+            stream_r,
+            Some(256),
+            Some(&mut snap),
+        );
+        snap
+    }
+
+    /// Zero-allocation real-time core mix.
+    ///
+    /// - `spectrum_hop`: `Some(hop)` updates FFT analyzers every `hop` samples; `None` skips FFT work.
+    /// - `snapshot_out`: `Some(dst)` writes meter readings in-place (reusing `dst`'s Vec capacity,
+    ///   zero allocations once primed); `None` skips snapshot assembly on non-publish blocks.
+    #[allow(clippy::too_many_arguments)]
+    pub fn process_block_into(
+        &mut self,
+        inputs: &[(&[f32], &[f32])],
+        monitor_l: &mut [f32],
+        monitor_r: &mut [f32],
+        stream_l: &mut [f32],
+        stream_r: &mut [f32],
+        spectrum_hop: Option<usize>,
+        snapshot_out: Option<&mut MeterSnapshot>,
+    ) {
         let n = monitor_l
             .len()
             .min(monitor_r.len())
@@ -416,24 +518,31 @@ impl AudioMixerEngine {
         ] {
             buf.fill(0.0);
         }
+        let any_afb = self.any_anti_feedback;
+        if any_afb {
+            self.next_ref_l[..n].fill(0.0);
+            self.next_ref_r[..n].fill(0.0);
+        }
         let active_custom = self.custom_count;
+        let active_audition_custom = self.master.audition_custom_mix_id.and_then(|id| {
+            self.custom_ids[..active_custom]
+                .iter()
+                .position(|m| *m == Some(id))
+        });
+        let active_audition_mode = self.master.effective_audition_mode();
         for aux in self.aux.iter_mut().chain(&mut self.custom[..active_custom]) {
             aux.l[..n].fill(0.0);
             aux.r[..n].fill(0.0);
         }
+        let mut aux_has_signal = [false; AUX_BUSES.len() + MAX_CUSTOM_MIXES];
 
-        // ~5 ms gain smoothing time constant (per-sample approach to target).
-        let smooth_coeff = {
-            let samples = (0.005 * self.sample_rate as f32).max(1.0);
-            (-1.0f32 / samples).exp()
-        };
+        let smooth_coeff = self.smooth_coeff;
+        let one_minus_smooth = 1.0 - smooth_coeff;
         let monitor_master_target = master_target(&self.master.monitor);
         let stream_master_target = master_target(&self.master.stream);
 
         let mut channel_readings = [MeterReading::default(); MAX_CHANNELS];
         let mut selected_fed = false;
-        // Non-blocking: plugins are bypassed for this block if a control op holds the rack.
-        let mut rack = self.plugin_rack.as_ref().and_then(|r| r.try_process());
 
         for i in 0..self.balance.min(MAX_CHANNELS) {
             let (in_l, in_r): (&[f32], &[f32]) = match inputs.get(i) {
@@ -444,26 +553,58 @@ impl AudioMixerEngine {
             let scratch_r = &mut self.scratch_r[i][..n];
             let input_mode = self.input_mode[i];
             let mono = self.mono[i];
+            let trim = self.input_trim_signed[i];
+            let pan_l = self.pan_l[i];
+            let pan_r = self.pan_r[i];
             let pan = &mut self.intellipan[i];
-            for j in 0..n {
-                let l = in_l.get(j).copied().map_or(0.0, sanitize_sample);
-                let r = in_r.get(j).copied().map_or(0.0, sanitize_sample);
-                let (l, r) = match input_mode {
-                    InputChannelMode::Stereo => (l, r),
-                    InputChannelMode::MonoLeft => (l, l),
-                    InputChannelMode::MonoRight => (r, r),
-                    InputChannelMode::MonoSum => mono_downmix(l, r),
-                };
-                let (l, r) = if mono { mono_downmix(l, r) } else { (l, r) };
-                let (l, r) = pan.process_sample(l, r);
-                scratch_l[j] = l;
-                scratch_r[j] = r;
+            let pan_active = pan.is_active();
+            let unity_passthrough = input_mode == InputChannelMode::Stereo
+                && !mono
+                && !pan_active
+                && (trim - 1.0).abs() < 1e-6
+                && (pan_l - 1.0).abs() < 1e-6
+                && (pan_r - 1.0).abs() < 1e-6;
+            if unity_passthrough && in_l.len() >= n && in_r.len() >= n {
+                for j in 0..n {
+                    scratch_l[j] = sanitize_sample(in_l[j]);
+                    scratch_r[j] = sanitize_sample(in_r[j]);
+                }
+            } else {
+                for j in 0..n {
+                    let l = in_l.get(j).copied().map_or(0.0, sanitize_sample);
+                    let r = in_r.get(j).copied().map_or(0.0, sanitize_sample);
+                    let (l, r) = match input_mode {
+                        InputChannelMode::Stereo => (l, r),
+                        InputChannelMode::MonoLeft => (l, l),
+                        InputChannelMode::MonoRight => (r, r),
+                        InputChannelMode::MonoSum => mono_downmix(l, r),
+                    };
+                    let (l, r) = if mono { mono_downmix(l, r) } else { (l, r) };
+                    let (l, r) = (sanitize_sample(l * trim), sanitize_sample(r * trim));
+                    let (l, r) = if pan_active {
+                        pan.process_sample(l, r)
+                    } else {
+                        (l, r)
+                    };
+                    scratch_l[j] = l * pan_l;
+                    scratch_r[j] = r * pan_r;
+                }
             }
-            self.dsp[i].process_block(scratch_l, scratch_r);
-            if let (Some(rack), Some(id)) = (rack.as_mut(), self.channel_ids[i]) {
-                rack.process(id, scratch_l, scratch_r);
+            if self.anti_feedback_on[i] {
+                self.dsp[i].process_block_with_ref(
+                    scratch_l,
+                    scratch_r,
+                    Some(&self.prev_speaker_ref[..n]),
+                );
+            } else {
+                self.dsp[i].process_block(scratch_l, scratch_r);
             }
-            if self.channel_ids[i].is_some()
+            // Scoped strictly to this channel's plugin step (lock-free when no plugins are active).
+            if let (Some(rack), Some(id)) = (self.plugin_rack.as_ref(), self.channel_ids[i]) {
+                rack.try_process_channel(id, scratch_l, scratch_r);
+            }
+            if spectrum_hop.is_some()
+                && self.channel_ids[i].is_some()
                 && self.channel_ids[i] == self.selected_spectrum_channel
             {
                 self.selected_spectrum.push_block(scratch_l, scratch_r);
@@ -485,48 +626,97 @@ impl AudioMixerEngine {
             // the single higher effective linear gain instead of being summed twice.
             let both_target =
                 (mon_target * monitor_master_target).max(str_target * stream_master_target);
-            for j in 0..n {
-                self.monitor_smooth[i] =
-                    smooth_coeff * self.monitor_smooth[i] + (1.0 - smooth_coeff) * mon_target;
-                self.stream_smooth[i] =
-                    smooth_coeff * self.stream_smooth[i] + (1.0 - smooth_coeff) * str_target;
-                self.both_smooth[i] =
-                    smooth_coeff * self.both_smooth[i] + (1.0 - smooth_coeff) * both_target;
-                monitor_l[j] += scratch_l[j] * sanitize_sample(self.monitor_smooth[i]);
-                monitor_r[j] += scratch_r[j] * sanitize_sample(self.monitor_smooth[i]);
-                stream_l[j] += scratch_l[j] * sanitize_sample(self.stream_smooth[i]);
-                stream_r[j] += scratch_r[j] * sanitize_sample(self.stream_smooth[i]);
-                let bg = sanitize_sample(self.both_smooth[i]);
-                self.both_scratch_l[j] += scratch_l[j] * bg;
-                self.both_scratch_r[j] += scratch_r[j] * bg;
+
+            let mon_active = mon_target > 0.0 || self.monitor_smooth[i] >= 1e-6;
+            let str_active = str_target > 0.0 || self.stream_smooth[i] >= 1e-6;
+            let both_active = both_target > 0.0 || self.both_smooth[i] >= 1e-6;
+            if !mon_active {
+                self.monitor_smooth[i] = 0.0;
+            }
+            if !str_active {
+                self.stream_smooth[i] = 0.0;
+            }
+            if !both_active {
+                self.both_smooth[i] = 0.0;
+            }
+            if mon_active || str_active || both_active {
+                let feed_ref =
+                    any_afb && !self.anti_feedback_on[i] && active_audition_custom.is_none();
+                let mut m_sm = self.monitor_smooth[i];
+                let mut s_sm = self.stream_smooth[i];
+                let mut b_sm = self.both_smooth[i];
+                for j in 0..n {
+                    let sl = scratch_l[j];
+                    let sr = scratch_r[j];
+                    if mon_active {
+                        m_sm = smooth_coeff * m_sm + one_minus_smooth * mon_target;
+                        let mg = sanitize_sample(m_sm);
+                        monitor_l[j] += sl * mg;
+                        monitor_r[j] += sr * mg;
+                    }
+                    if str_active {
+                        s_sm = smooth_coeff * s_sm + one_minus_smooth * str_target;
+                        let sg = sanitize_sample(s_sm);
+                        stream_l[j] += sl * sg;
+                        stream_r[j] += sr * sg;
+                    }
+                    if both_active {
+                        b_sm = smooth_coeff * b_sm + one_minus_smooth * both_target;
+                        let bg = sanitize_sample(b_sm);
+                        self.both_scratch_l[j] += sl * bg;
+                        self.both_scratch_r[j] += sr * bg;
+                    }
+                    if feed_ref {
+                        let ref_g = match active_audition_mode {
+                            AuditionMode::Monitor => sanitize_sample(m_sm),
+                            AuditionMode::Stream => sanitize_sample(s_sm),
+                            AuditionMode::Both => sanitize_sample(b_sm),
+                        };
+                        self.next_ref_l[j] += sl * ref_g;
+                        self.next_ref_r[j] += sr * ref_g;
+                    }
+                }
+                self.monitor_smooth[i] = m_sm;
+                self.stream_smooth[i] = s_sm;
+                self.both_smooth[i] = b_sm;
             }
 
-            for aux in self.aux.iter_mut().chain(&mut self.custom[..active_custom]) {
+            for (aux_idx, aux) in self
+                .aux
+                .iter_mut()
+                .chain(&mut self.custom[..active_custom])
+                .enumerate()
+            {
                 let target = aux.target[i];
                 let smooth = &mut aux.smooth[i];
+                if target == 0.0 && *smooth < 1e-6 {
+                    *smooth = 0.0;
+                    continue;
+                }
+                aux_has_signal[aux_idx] = true;
+                let feed_ref = any_afb
+                    && !self.anti_feedback_on[i]
+                    && active_audition_custom.is_some_and(|k| aux_idx == AUX_BUSES.len() + k);
+                let mut sm = *smooth;
                 for j in 0..n {
-                    *smooth = smooth_coeff * *smooth + (1.0 - smooth_coeff) * target;
-                    let g = sanitize_sample(*smooth);
+                    sm = smooth_coeff * sm + one_minus_smooth * target;
+                    let g = sanitize_sample(sm);
                     aux.l[j] += scratch_l[j] * g;
                     aux.r[j] += scratch_r[j] * g;
+                    if feed_ref {
+                        self.next_ref_l[j] += scratch_l[j] * g;
+                        self.next_ref_r[j] += scratch_r[j] * g;
+                    }
                 }
+                *smooth = sm;
             }
         }
 
-        for aux in self.aux.iter_mut().chain(&mut self.custom[..active_custom]) {
-            let target = aux.master_target;
-            for j in 0..n {
-                aux.master_smooth =
-                    smooth_coeff * aux.master_smooth + (1.0 - smooth_coeff) * target;
-                aux.l[j] = sanitize_sample(aux.l[j] * aux.master_smooth);
-                aux.r[j] = sanitize_sample(aux.r[j] * aux.master_smooth);
-            }
-            aux.limiter.process_block(&mut aux.l[..n], &mut aux.r[..n]);
-        }
         self.last_frames = n;
-        drop(rack);
         if let Some(sb) = &self.soundboard {
-            sb.mix_into_with_both(
+            let custom_ids = &self.custom_ids[..active_custom];
+            let custom_bufs = &mut self.custom[..active_custom];
+            sb.mix_into_all(
                 &mut monitor_l[..n],
                 &mut monitor_r[..n],
                 &mut stream_l[..n],
@@ -535,15 +725,44 @@ impl AudioMixerEngine {
                 &mut self.both_scratch_r[..n],
                 monitor_master_target,
                 stream_master_target,
+                |mix_id, frame_idx, l, r| {
+                    if let Some(k) = custom_ids.iter().position(|id| *id == Some(mix_id)) {
+                        aux_has_signal[AUX_BUSES.len() + k] = true;
+                        custom_bufs[k].l[frame_idx] += l;
+                        custom_bufs[k].r[frame_idx] += r;
+                    }
+                },
             );
+        }
+
+        for (aux_idx, aux) in self
+            .aux
+            .iter_mut()
+            .chain(&mut self.custom[..active_custom])
+            .enumerate()
+        {
+            let target = aux.master_target;
+            if aux_has_signal[aux_idx] {
+                for j in 0..n {
+                    aux.master_smooth =
+                        smooth_coeff * aux.master_smooth + one_minus_smooth * target;
+                    aux.l[j] = sanitize_sample(aux.l[j] * aux.master_smooth);
+                    aux.r[j] = sanitize_sample(aux.r[j] * aux.master_smooth);
+                }
+                aux.limiter.process_block(&mut aux.l[..n], &mut aux.r[..n]);
+                aux.meter.process_block(&aux.l[..n], &aux.r[..n]);
+            } else {
+                aux.master_smooth = target;
+                aux.meter.process_silence(n);
+            }
         }
 
         // Master gains (smoothed) + safety limiters.
         for j in 0..n {
             self.monitor_master_smooth = smooth_coeff * self.monitor_master_smooth
-                + (1.0 - smooth_coeff) * monitor_master_target;
-            self.stream_master_smooth = smooth_coeff * self.stream_master_smooth
-                + (1.0 - smooth_coeff) * stream_master_target;
+                + one_minus_smooth * monitor_master_target;
+            self.stream_master_smooth =
+                smooth_coeff * self.stream_master_smooth + one_minus_smooth * stream_master_target;
             monitor_l[j] = sanitize_sample(monitor_l[j] * self.monitor_master_smooth);
             monitor_r[j] = sanitize_sample(monitor_r[j] * self.monitor_master_smooth);
             stream_l[j] = sanitize_sample(stream_l[j] * self.stream_master_smooth);
@@ -568,48 +787,86 @@ impl AudioMixerEngine {
         self.stream_scratch_l[..n].copy_from_slice(&stream_l[..n]);
         self.stream_scratch_r[..n].copy_from_slice(&stream_r[..n]);
 
-        match self.master.effective_audition_mode() {
-            AuditionMode::Monitor => self
-                .master_spectrum
-                .push_block(&monitor_l[..n], &monitor_r[..n]),
-            AuditionMode::Stream => self
-                .master_spectrum
-                .push_block(&stream_l[..n], &stream_r[..n]),
-            AuditionMode::Both => self
-                .master_spectrum
-                .push_block(&self.both_scratch_l[..n], &self.both_scratch_r[..n]),
-        }
-        self.master_spectrum.update_if_ready(256);
-        let selected_spectrum = if selected_fed {
-            self.selected_spectrum.update_if_ready(256);
-            self.selected_spectrum.snapshot()
-        } else {
-            SpectrumData::default()
-        };
-
-        self.total_samples += n as u64;
-        let timestamp_ms = if self.sample_rate > 0 {
-            self.total_samples * 1000 / u64::from(self.sample_rate)
-        } else {
-            0
-        };
-        let mut channels = Vec::with_capacity(self.balance);
-        for i in 0..self.balance {
-            if let Some(id) = self.channel_ids[i] {
-                channels.push(crate::domain::models::ChannelMeter {
-                    channel_id: id,
-                    reading: channel_readings[i],
-                });
+        // Snapshot mono non-mic speaker playback for next block's live echo cancellation.
+        if any_afb {
+            let ref_master_gain = if let Some(k) = active_audition_custom {
+                self.custom[k].master_smooth
+            } else {
+                match active_audition_mode {
+                    AuditionMode::Monitor => self.monitor_master_smooth,
+                    AuditionMode::Stream => self.stream_master_smooth,
+                    AuditionMode::Both => 1.0, // `both_smooth` already includes master gain
+                }
+            };
+            for j in 0..n {
+                let m = 0.5 * (self.next_ref_l[j] + self.next_ref_r[j]) * ref_master_gain;
+                self.prev_speaker_ref[j] = sanitize_sample(m.clamp(-1.0, 1.0));
             }
         }
-        MeterSnapshot {
-            timestamp_ms,
-            active: true,
-            channels,
-            monitor_master: self.monitor_meter.reading(),
-            stream_master: self.stream_meter.reading(),
-            master_spectrum: self.master_spectrum.snapshot(),
-            selected_spectrum,
+
+        if let Some(hop) = spectrum_hop {
+            if let Some(custom_idx) = active_audition_custom {
+                self.master_spectrum.push_block(
+                    &self.custom[custom_idx].l[..n],
+                    &self.custom[custom_idx].r[..n],
+                );
+            } else {
+                match active_audition_mode {
+                    AuditionMode::Monitor => self
+                        .master_spectrum
+                        .push_block(&monitor_l[..n], &monitor_r[..n]),
+                    AuditionMode::Stream => self
+                        .master_spectrum
+                        .push_block(&stream_l[..n], &stream_r[..n]),
+                    AuditionMode::Both => self
+                        .master_spectrum
+                        .push_block(&self.both_scratch_l[..n], &self.both_scratch_r[..n]),
+                }
+            }
+            self.master_spectrum.update_if_ready(hop);
+            if selected_fed {
+                self.selected_spectrum.update_if_ready(hop);
+            }
+        }
+
+        self.total_samples += n as u64;
+        if let Some(out) = snapshot_out {
+            out.timestamp_ms = if self.sample_rate > 0 {
+                self.total_samples * 1000 / u64::from(self.sample_rate)
+            } else {
+                0
+            };
+            out.active = true;
+            out.channels.clear();
+            for i in 0..self.balance {
+                if let Some(id) = self.channel_ids[i] {
+                    out.channels.push(crate::domain::models::ChannelMeter {
+                        channel_id: id,
+                        reading: channel_readings[i],
+                    });
+                }
+            }
+            out.monitor_master = self.monitor_meter.reading();
+            out.stream_master = self.stream_meter.reading();
+            out.custom_mix_meters.clear();
+            for k in 0..active_custom {
+                if let Some(mix_id) = self.custom_ids[k] {
+                    out.custom_mix_meters.push(MixMeter {
+                        mix_id,
+                        reading: self.custom[k].meter.reading(),
+                    });
+                }
+            }
+            out.master_spectrum = if spectrum_hop.is_some() {
+                self.master_spectrum.snapshot()
+            } else {
+                SpectrumData::default()
+            };
+            out.selected_spectrum = if selected_fed && spectrum_hop.is_some() {
+                self.selected_spectrum.snapshot()
+            } else {
+                SpectrumData::default()
+            };
         }
     }
 
@@ -1025,6 +1282,74 @@ mod tests {
         assert!(
             peak_db > -25.0,
             "expected audible spectrum peak, got {peak_db}"
+        );
+    }
+
+    #[test]
+    fn audition_custom_mix_routes_audio_and_non_mic_speaker_reference() {
+        use crate::domain::models::{ChannelMixSend, CustomMixState, MixKind};
+
+        let mut state = MixerState::empty();
+        let custom_id = MixId::new_v4();
+        state.custom_mixes.push(CustomMixState {
+            id: custom_id,
+            name: "Karaoke Speakers".into(),
+            kind: MixKind::Hardware,
+            output_device_id: Some("speakers".into()),
+            gain_db: 0.0,
+            muted: false,
+            color_accent: "#F97316".into(),
+        });
+
+        let mut backing = chan("Backing Track", ChannelKind::Music, 0);
+        backing.set_route(BananaBus::A1, false);
+        backing.set_route(BananaBus::B1, false);
+        backing.custom_sends.push(ChannelMixSend {
+            mix_id: custom_id,
+            gain_db: 0.0,
+            muted: false,
+            routed: true,
+        });
+
+        let mut mic = chan("Mic", ChannelKind::Mic, 1);
+        mic.set_route(BananaBus::A1, false);
+        mic.set_route(BananaBus::B1, false);
+        mic.dsp_chain.anti_feedback.enabled = true;
+        mic.dsp_chain.anti_feedback.echo_cancel = true;
+        mic.custom_sends.push(ChannelMixSend {
+            mix_id: custom_id,
+            gain_db: 0.0,
+            muted: false,
+            routed: true,
+        });
+
+        state.channels = vec![backing, mic];
+        state.master.audition_custom_mix_id = Some(custom_id);
+
+        let mut engine = AudioMixerEngine::new(48_000, 256);
+        engine.set_state(&state);
+
+        let track_sig = vec![0.4f32; 256];
+        let mic_sig = vec![0.5f32; 256];
+        for _ in 0..16 {
+            let _ = engine.mix_block(&[(&track_sig, &track_sig), (&mic_sig, &mic_sig)]);
+        }
+
+        // Audition output follows the custom mix.
+        let mut al = vec![0.0; 256];
+        let mut ar = vec![0.0; 256];
+        engine.audition_into(&mut al, &mut ar);
+        assert!(
+            peak(&al) > 0.35,
+            "expected custom mix audio on audition output, got {}",
+            peak(&al)
+        );
+
+        // Non-mic speaker reference contains ONLY the backing track (~0.4), NOT the anti-feedback mic!
+        let ref_peak = peak(engine.prev_speaker_ref());
+        assert!(
+            (ref_peak - 0.4).abs() < 0.05,
+            "expected non-mic speaker ref ~0.4 (excluding mic), got {ref_peak}"
         );
     }
 }

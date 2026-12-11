@@ -11,23 +11,26 @@ use gpui::{
 };
 
 use crate::audio::app_discovery::process_stem;
+use crate::audio::app_routing::{detect_virtual_sink_summary, is_virtual_endpoint};
 use crate::domain::models::{
-    AudioAppInfo, AudioDirection, AudioSource, BananaBus, ChannelId, MixId,
+    AudioAppInfo, AudioDirection, AudioSource, AuditionTarget, BananaBus, ChannelId, ChannelState,
+    MixColumnId, MixId, MixKind, OutputBus, PluginDescriptor, SpatialMode, MAX_CUSTOM_MIXES,
 };
 use crate::ui::components::app_avatar::{app_icon_badge, channel_avatar};
 use crate::ui::components::controls::{
-    caption, divider, gated_skeleton_rows, icon_button, menu_item, segmented, text_input,
-    TextFieldId, ViewAction,
+    button, caption, divider, gated_skeleton_rows, icon_button, menu_item, primary_button,
+    segmented, segmented_compact, switch, text_input, TextFieldId, ViewAction,
 };
 use crate::ui::design::icons::{
-    icon, CHECK, EYE, EYE_OFF, MICROPHONE, PENCIL, PLUS, REFRESH, SEARCH, SLIDERS, SPARKLES,
-    SPEAKER, STOP_SQUARE, TRASH, VOLUME, WAVE,
+    icon, BROADCAST, CHECK, EYE, EYE_OFF, HEADPHONES, MICROPHONE, PENCIL, PLUS, REFRESH, SEARCH,
+    SLIDERS, SPARKLES, SPEAKER, STOP_SQUARE, TRASH, VOLUME, WAVE, WIN_CLOSE,
 };
-use crate::ui::design::theme::{modal_shadows, opaque, specular_top_rim, Palette};
+use crate::ui::design::theme::{alpha, modal_shadows, opaque, specular_top_rim, Palette};
 use crate::ui::design::tokens::{RADIUS_CARD, RADIUS_CONTROL, RADIUS_PILL};
-use crate::ui::design::typography::{TEXT_CAPTION, TEXT_CONTROL};
-use crate::ui::model::{channel_kind_label, ADDABLE_KINDS};
+use crate::ui::design::typography::{tabular_nums, MONO_FONT_FAMILY, TEXT_CAPTION, TEXT_CONTROL};
+use crate::ui::model::{channel_kind_label, device_display_name, ADDABLE_KINDS};
 use crate::ui::pages::channel_card::kind_visual;
+use crate::ui::pages::effects::{filter_plugin_catalog, format_pill, PluginFormatFilter};
 use crate::ui::state::{clamp_scroll_y, MixerView};
 
 /// Active tab inside the `ChannelSource` picker popover.
@@ -47,6 +50,116 @@ pub enum AddChannelTab {
     Blank,
 }
 
+/// Which mix column a `MixMenu` popover targets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MatrixMixTarget {
+    Monitor,
+    Stream,
+    Custom(MixId),
+}
+
+impl MatrixMixTarget {
+    pub(crate) const fn to_column_id(self) -> MixColumnId {
+        match self {
+            Self::Monitor => MixColumnId::Monitor,
+            Self::Stream => MixColumnId::Stream,
+            Self::Custom(id) => MixColumnId::Custom { id },
+        }
+    }
+}
+
+/// Filter tab inside the Wave Link-style `ChannelEffects` popover.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EffectsPopoverFilter {
+    #[default]
+    All,
+    BuiltIn,
+    Vst3,
+    Vst2,
+    Clap,
+}
+
+impl EffectsPopoverFilter {
+    const ALL: [(Self, &'static str); 5] = [
+        (Self::All, "All"),
+        (Self::BuiltIn, "Built-In"),
+        (Self::Vst3, "VST3"),
+        (Self::Vst2, "VST2"),
+        (Self::Clap, "CLAP"),
+    ];
+}
+
+/// AudLink's 9 built-in real-time DSP stages exposed in the `ChannelEffects` popover.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BuiltinEffectKind {
+    AntiFeedback,
+    RnNoise,
+    Eq,
+    DeEsser,
+    NoiseGate,
+    Compressor,
+    Limiter,
+    Spatial3D,
+    ToneAndPan,
+}
+
+impl BuiltinEffectKind {
+    pub(crate) const ALL: [Self; 9] = [
+        Self::AntiFeedback,
+        Self::RnNoise,
+        Self::Eq,
+        Self::DeEsser,
+        Self::NoiseGate,
+        Self::Compressor,
+        Self::Limiter,
+        Self::Spatial3D,
+        Self::ToneAndPan,
+    ];
+
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::AntiFeedback => "Speaker Anti-Feedback",
+            Self::RnNoise => "RNNoise",
+            Self::Eq => "8-Band EQ",
+            Self::DeEsser => "De-Esser",
+            Self::NoiseGate => "Noise Gate",
+            Self::Compressor => "Compressor",
+            Self::Limiter => "Limiter",
+            Self::Spatial3D => "Spatial / 8D",
+            Self::ToneAndPan => "Tone & Pan",
+        }
+    }
+
+    pub(crate) const fn subtitle(self) -> &'static str {
+        match self {
+            Self::AntiFeedback => "Kill speaker howl, echo & mic lag",
+            Self::RnNoise => "Neural noise suppression",
+            Self::Eq => "Parametric EQ + HPF",
+            Self::DeEsser => "Split-band sibilance control",
+            Self::NoiseGate => "Silence background floor",
+            Self::Compressor => "Smooth vocal dynamics",
+            Self::Limiter => "Brickwall peak ceiling",
+            Self::Spatial3D => "Binaural 3D / 8D stage",
+            Self::ToneAndPan => "2D Intellipan color & pan",
+        }
+    }
+
+    pub(crate) fn is_enabled(self, ch: &ChannelState) -> bool {
+        let d = &ch.dsp_chain;
+        match self {
+            Self::AntiFeedback => d.anti_feedback.enabled,
+            Self::RnNoise => d.noise_suppression.enabled,
+            Self::Eq => d.eq.enabled || d.eq.high_pass.enabled,
+            Self::DeEsser => d.de_esser.enabled,
+            Self::NoiseGate => d.noise_gate.enabled,
+            Self::Compressor => d.compressor.enabled,
+            Self::Limiter => d.limiter.enabled,
+            Self::Spatial3D => d.spatial.mode != SpatialMode::Off,
+            Self::ToneAndPan => ch.intellipan.enabled,
+        }
+    }
+}
+
 /// Anchored popover menus shown on the priority-1 deferred layer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PopoverKind {
@@ -55,10 +168,14 @@ pub enum PopoverKind {
     Hidden,
     ChannelMenu(ChannelId),
     ChannelSource(ChannelId),
+    ChannelEffects(ChannelId),
     OutputDevice(BananaBus),
+    ListeningMix,
     SecondarySpeakers,
     VoicemeeterOutputs,
     CustomMixOutputDevice(MixId),
+    MixMenu(MatrixMixTarget),
+    AddMix,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,23 +209,80 @@ pub(crate) fn filter_audio_apps<'a>(
         .collect()
 }
 
-/// Clamps a popover's top-left corner inside the viewport with an 8px safety margin.
-pub(crate) fn clamp_popover_origin(
+/// Filters built-in DSP stages by query and active `ChannelEffects` popover tab.
+pub(crate) fn filter_builtin_effects(
+    query: &str,
+    filter: EffectsPopoverFilter,
+) -> Vec<BuiltinEffectKind> {
+    if !matches!(
+        filter,
+        EffectsPopoverFilter::All | EffectsPopoverFilter::BuiltIn
+    ) {
+        return Vec::new();
+    }
+    let q = query.trim().to_ascii_lowercase();
+    BuiltinEffectKind::ALL
+        .into_iter()
+        .filter(|e| {
+            q.is_empty()
+                || e.label().to_ascii_lowercase().contains(&q)
+                || e.subtitle().to_ascii_lowercase().contains(&q)
+        })
+        .collect()
+}
+
+/// Filters installed VST3/VST2/CLAP plugins by query and active `ChannelEffects` popover tab.
+pub(crate) fn filter_popover_plugins<'a>(
+    catalog: &'a [PluginDescriptor],
+    query: &str,
+    filter: EffectsPopoverFilter,
+) -> Vec<&'a PluginDescriptor> {
+    let fmt = match filter {
+        EffectsPopoverFilter::BuiltIn => return Vec::new(),
+        EffectsPopoverFilter::All => PluginFormatFilter::All,
+        EffectsPopoverFilter::Vst3 => PluginFormatFilter::Vst3,
+        EffectsPopoverFilter::Vst2 => PluginFormatFilter::Vst2,
+        EffectsPopoverFilter::Clap => PluginFormatFilter::Clap,
+    };
+    filter_plugin_catalog(catalog, query, fmt)
+}
+
+/// Vertical edge a popover anchors to (`Top` grows downward, `Bottom` flips cleanly upward).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum VerticalAnchor {
+    Top(f32),
+    Bottom(f32),
+}
+
+/// Viewport-safe placement for an anchored popover.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct PopoverPlacement {
+    pub(crate) x: f32,
+    pub(crate) anchor: VerticalAnchor,
+}
+
+/// Clamps a popover inside the viewport with a 16px safety margin on all 4 edges (absorbs
+/// Windows' 8px maximized frameless border bleed + 8px breathing room) and flips upward
+/// (`VerticalAnchor::Bottom`) whenever placing downward would clip past the bottom edge.
+pub(crate) fn clamp_popover_placement(
     at: Point<Pixels>,
     viewport: Size<Pixels>,
     width: f32,
     est_height: f32,
-) -> (f32, f32) {
-    const MARGIN: f32 = 8.0;
+) -> PopoverPlacement {
+    const MARGIN: f32 = 16.0;
     let vp_w = f32::from(viewport.width);
     let vp_h = f32::from(viewport.height);
     let x = f32::from(at.x)
         .min((vp_w - width - MARGIN).max(MARGIN))
         .max(MARGIN);
-    let y = f32::from(at.y)
-        .min((vp_h - est_height - MARGIN).max(MARGIN))
-        .max(MARGIN);
-    (x, y)
+    let y = f32::from(at.y);
+    let anchor = if y + est_height + MARGIN > vp_h {
+        VerticalAnchor::Bottom((vp_h - y + 6.0).clamp(MARGIN, (vp_h - 140.0).max(MARGIN)))
+    } else {
+        VerticalAnchor::Top(y.max(MARGIN))
+    };
+    PopoverPlacement { x, anchor }
 }
 
 impl MixerView {
@@ -118,6 +292,7 @@ impl MixerView {
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement> {
         let (kind, at) = self.popover.as_ref()?;
+        let at = *at;
         let p = self.palette();
         let dark = self.is_dark();
         let (width, est_h, body) = match kind.clone() {
@@ -126,14 +301,29 @@ impl MixerView {
             PopoverKind::Hidden => self.popover_hidden(&p, cx),
             PopoverKind::ChannelMenu(id) => self.popover_channel_menu(id, &p, cx)?,
             PopoverKind::ChannelSource(id) => self.popover_channel_source(id, &p, cx)?,
+            PopoverKind::ChannelEffects(id) => self.popover_channel_effects(id, &p, cx)?,
             PopoverKind::OutputDevice(bus) => self.popover_output_device(bus, &p, cx),
+            PopoverKind::ListeningMix => self.popover_listening_mix(&p, cx),
             PopoverKind::SecondarySpeakers => self.popover_secondary_speakers(&p, cx),
             PopoverKind::VoicemeeterOutputs => self.popover_voicemeeter_outputs(&p, cx),
             PopoverKind::CustomMixOutputDevice(mix_id) => {
                 self.popover_custom_mix_device(mix_id, &p, cx)?
             }
+            PopoverKind::MixMenu(target) => self.popover_mix_menu(target, at, &p, cx)?,
+            PopoverKind::AddMix => self.popover_add_mix(&p, cx),
         };
-        let (x, y) = clamp_popover_origin(*at, window.viewport_size(), width, est_h);
+        let viewport = window.viewport_size();
+        let vp_h = f32::from(viewport.height);
+        let placement = clamp_popover_placement(at, viewport, width, est_h);
+        let base_max_h = (vp_h - 32.0).clamp(180.0, 460.0);
+        let avail_h = match placement.anchor {
+            VerticalAnchor::Top(y) => vp_h - y - 16.0,
+            VerticalAnchor::Bottom(b) => vp_h - b - 16.0,
+        };
+        let card_max_h = base_max_h.min(avail_h.max(140.0));
+        let scroll_max_h = (vp_h - 56.0)
+            .clamp(140.0, 420.0)
+            .min((card_max_h - 24.0).max(116.0));
 
         // Two-sibling overlay: Sibling 1 (`backdrop`) occludes & eats background clicks/scrolls;
         // Sibling 2 (`card`) sits above with NO `.occlude()` and a bounded `ScrollHandle` list.
@@ -162,10 +352,13 @@ impl MixerView {
                     div()
                         .id("popover-card")
                         .absolute()
-                        .left(px(x))
-                        .top(px(y))
+                        .left(px(placement.x))
+                        .map(|d| match placement.anchor {
+                            VerticalAnchor::Top(y) => d.top(px(y)),
+                            VerticalAnchor::Bottom(b) => d.bottom(px(b)),
+                        })
                         .w(px(width))
-                        .max_h(px(420.0))
+                        .max_h(px(card_max_h))
                         .overflow_hidden()
                         .rounded(px(RADIUS_CARD))
                         .bg(opaque(p.bg_surface))
@@ -187,7 +380,7 @@ impl MixerView {
                             div()
                                 .id("popover-scroll")
                                 .w_full()
-                                .max_h(px(380.0))
+                                .max_h(px(scroll_max_h))
                                 .overflow_y_scroll()
                                 .track_scroll(&self.popover_scroll)
                                 .on_scroll(cx.listener(|view, _, _, cx| {
@@ -635,7 +828,7 @@ impl MixerView {
                         div()
                             .text_size(px(TEXT_CONTROL))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(p.accent)
+                            .text_color(p.text_accent)
                             .child("Show"),
                     )
                     .on_click(cx.listener(move |view, _, _, cx| {
@@ -676,25 +869,40 @@ impl MixerView {
     ) -> Option<(f32, f32, Div)> {
         let ch = self.channel(id)?;
         let cur_name = ch.name.clone();
+        let field_id = TextFieldId::ChannelRename(id);
+
         let col = div()
             .flex()
             .flex_col()
-            .gap(px(2.0))
-            .child(caption(cur_name.clone(), p))
+            .gap(px(4.0))
+            .child(caption(format!("Channel · {cur_name}"), p))
             .child(
-                menu_item(
-                    "pop-ch-rename",
-                    Some(PENCIL),
-                    "Rename Channel",
-                    false,
-                    p.text_primary,
-                    p,
-                )
-                .on_click(cx.listener(move |view, _, _, cx| {
-                    view.close_popover(cx);
-                    view.start_channel_rename(id, &cur_name, cx);
-                })),
+                div()
+                    .px(px(4.0))
+                    .pb(px(2.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(div().flex_1().min_w(px(0.0)).child(text_input(
+                        "pop-ch-ren",
+                        field_id,
+                        &self.rename_draft,
+                        "Rename channel...",
+                        Some(PENCIL),
+                        self.focused_field == Some(field_id),
+                        p,
+                        cx,
+                    )))
+                    .child(
+                        primary_button("pop-ch-ren-save", "Save", p)
+                            .h(px(28.0))
+                            .px(px(10.0))
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                view.commit_channel_rename(id, cx);
+                            })),
+                    ),
             )
+            .child(divider(p))
             .child(
                 menu_item(
                     "pop-ch-fx-page",
@@ -763,7 +971,7 @@ impl MixerView {
                     view.delete_channel(id, cx);
                 })),
             );
-        Some((220.0, 240.0, col))
+        Some((264.0, 256.0, col))
     }
 
     fn popover_channel_source(
@@ -891,6 +1099,7 @@ impl MixerView {
                 }
             }
             SourcePickerTab::AudioDevices => {
+                let sys_isolated = self.system_loopback_is_isolated();
                 let inputs = self.devices_in(AudioDirection::Input);
                 let outputs = self.devices_in(AudioDirection::Output);
                 col = col
@@ -926,7 +1135,11 @@ impl MixerView {
                         menu_item(
                             "pop-src-sys-loop",
                             Some(SPEAKER),
-                            "System Audio (All Apps)",
+                            if sys_isolated {
+                                "System Audio (Isolated Default)"
+                            } else {
+                                "System Audio (All Apps · Unisolated)"
+                            },
                             matches!(current, AudioSource::DefaultSystemLoopback),
                             p.text_primary,
                             p,
@@ -936,6 +1149,25 @@ impl MixerView {
                             view.set_channel_source(id, AudioSource::DefaultSystemLoopback, cx);
                         })),
                     );
+                let isolate_sink = (!sys_isolated)
+                    .then(|| detect_virtual_sink_summary(&self.devices).recommended_system_output)
+                    .flatten();
+                if let Some((sink, _)) = isolate_sink {
+                    col = col.child(
+                        menu_item(
+                            "pop-src-sys-isolate",
+                            Some(SPARKLES),
+                            format!("Isolate System → {}", sink.name),
+                            false,
+                            p.accent,
+                            p,
+                        )
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            view.close_popover(cx);
+                            view.isolate_system_audio(sink.id.clone(), sink.name.clone(), cx);
+                        })),
+                    );
+                }
 
                 if !inputs.is_empty() {
                     col = col.child(divider(p)).child(caption("Input Devices", p));
@@ -1019,17 +1251,21 @@ impl MixerView {
         let current = self.state.master.bus(bus).output_device_id.clone();
         let outputs = self.devices_in(AudioDirection::Output);
         let vm = self.is_voicemeeter();
-        let title = match (bus, vm) {
-            (BananaBus::A1, true) => "My Mix Output (A1)",
-            (BananaBus::A2, true) => "Speakers Output (A2)",
-            (BananaBus::A3, true) => "Aux Output (A3)",
-            (BananaBus::B1, true) => "Stream Output (B1)",
-            (BananaBus::B2, true) => "Voice / Rec Output (B2)",
-            (BananaBus::A1, false) => "Headset / My Mix Output",
-            (BananaBus::A2, false) => "Secondary Speakers Output",
-            (BananaBus::A3, false) => "Aux Output",
-            (BananaBus::B1, false) => "Stream Mix Output",
-            (BananaBus::B2, false) => "Voice / Rec Output",
+        let title: SharedString = match (bus, vm) {
+            (BananaBus::A1, true) => "My Mix Output (A1)".into(),
+            (BananaBus::A2, true) => "Speakers Output (A2)".into(),
+            (BananaBus::A3, true) => "Aux Output (A3)".into(),
+            (BananaBus::B1, true) => "Stream Output (B1)".into(),
+            (BananaBus::B2, true) => "Voice / Rec Output (B2)".into(),
+            (BananaBus::A1, false) => {
+                format!("{} Output", self.state.master.monitor_display_name()).into()
+            }
+            (BananaBus::A2, false) => "Secondary Speakers Output".into(),
+            (BananaBus::A3, false) => "Aux Output".into(),
+            (BananaBus::B1, false) => {
+                format!("{} Output", self.state.master.stream_display_name()).into()
+            }
+            (BananaBus::B2, false) => "Voice / Rec Output".into(),
         };
         let mut col = div()
             .flex()
@@ -1051,27 +1287,195 @@ impl MixerView {
                 })),
             );
 
-        for (idx, dev) in outputs.iter().enumerate() {
-            let dev_id = dev.id.clone();
-            let active = current.as_deref() == Some(dev_id.as_str());
+        let hw_outputs: Vec<_> = outputs.iter().filter(|d| !is_virtual_endpoint(d)).collect();
+        let virt_outputs: Vec<_> = outputs.iter().filter(|d| is_virtual_endpoint(d)).collect();
+
+        if !hw_outputs.is_empty() {
+            col = col.child(caption("Hardware Outputs", p));
+            for (idx, dev) in hw_outputs.iter().enumerate() {
+                let dev_id = dev.id.clone();
+                let active = current.as_deref() == Some(dev_id.as_str());
+                col = col.child(
+                    menu_item(
+                        ElementId::Name(format!("pop-out-hw-{idx}").into()),
+                        None,
+                        dev.name.clone(),
+                        active,
+                        p.text_primary,
+                        p,
+                    )
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.close_popover(cx);
+                        view.set_bus_device(bus, Some(dev_id.clone()), cx);
+                    })),
+                );
+            }
+        }
+        if !virt_outputs.is_empty() {
+            if !hw_outputs.is_empty() {
+                col = col.child(divider(p));
+            }
+            col = col.child(caption("Virtual Cables", p));
+            for (idx, dev) in virt_outputs.iter().enumerate() {
+                let dev_id = dev.id.clone();
+                let active = current.as_deref() == Some(dev_id.as_str());
+                col = col.child(
+                    menu_item(
+                        ElementId::Name(format!("pop-out-virt-{idx}").into()),
+                        None,
+                        dev.name.clone(),
+                        active,
+                        p.text_primary,
+                        p,
+                    )
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.close_popover(cx);
+                        view.set_bus_device(bus, Some(dev_id.clone()), cx);
+                    })),
+                );
+            }
+        }
+
+        let sections = usize::from(!hw_outputs.is_empty()) + usize::from(!virt_outputs.is_empty());
+        let est_h = (outputs.len() as f32 + 2.0) * 32.0 + (sections as f32) * 24.0 + 24.0;
+        (288.0, est_h.min(380.0), col)
+    }
+
+    fn popover_listening_mix(&self, p: &Palette, cx: &mut Context<Self>) -> (f32, f32, Div) {
+        let active = self
+            .state
+            .master
+            .effective_audition_target(&self.state.custom_mixes);
+        let outputs = self.devices_in(AudioDirection::Output);
+        let ordered = self.state.ordered_visible_mix_columns();
+        let mut col = div()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .child(caption("Listening To Mix", p));
+
+        for (idx, mix_col) in ordered.iter().copied().enumerate() {
+            let (target, name, device_name, glyph, tint) = match mix_col {
+                MixColumnId::Monitor => (
+                    AuditionTarget::Monitor,
+                    self.state.master.monitor_display_name().to_owned(),
+                    device_display_name(
+                        self.state
+                            .master
+                            .bus(BananaBus::A1)
+                            .output_device_id
+                            .as_deref(),
+                        &outputs,
+                        "System default",
+                    ),
+                    HEADPHONES,
+                    p.text_accent,
+                ),
+                MixColumnId::Stream => (
+                    AuditionTarget::Stream,
+                    self.state.master.stream_display_name().to_owned(),
+                    device_display_name(
+                        self.state
+                            .master
+                            .bus(BananaBus::B1)
+                            .output_device_id
+                            .as_deref(),
+                        &outputs,
+                        "System default",
+                    ),
+                    BROADCAST,
+                    p.success,
+                ),
+                MixColumnId::Custom { id } => {
+                    let Some(mix) = self.state.custom_mixes.iter().find(|m| m.id == id) else {
+                        continue;
+                    };
+                    (
+                        AuditionTarget::Custom { id },
+                        mix.name.clone(),
+                        device_display_name(
+                            mix.output_device_id.as_deref(),
+                            &outputs,
+                            "System default",
+                        ),
+                        SLIDERS,
+                        p.text_secondary,
+                    )
+                }
+            };
+            let selected = active == target;
             col = col.child(
-                menu_item(
-                    ElementId::Name(format!("pop-out-{idx}").into()),
-                    None,
-                    dev.name.clone(),
-                    active,
-                    p.text_primary,
-                    p,
-                )
-                .on_click(cx.listener(move |view, _, _, cx| {
-                    view.close_popover(cx);
-                    view.set_bus_device(bus, Some(dev_id.clone()), cx);
-                })),
+                div()
+                    .id(ElementId::Name(format!("pop-listen-mix-{idx}").into()))
+                    .w_full()
+                    .px(px(8.0))
+                    .py(px(6.0))
+                    .rounded(px(6.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .cursor_pointer()
+                    .when(selected, |d| d.bg(alpha(p.accent, 0.14)))
+                    .hover(|s| s.bg(p.bg_hover))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.close_popover(cx);
+                        view.set_audition_target(target, cx);
+                    }))
+                    .child(icon(glyph, 15.0, tint))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.0))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(TEXT_CONTROL))
+                                    .font_weight(if selected {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::MEDIUM
+                                    })
+                                    .text_color(p.text_primary)
+                                    .child(name),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(TEXT_CAPTION))
+                                    .text_color(p.text_muted)
+                                    .child(device_name),
+                            ),
+                    )
+                    .when(selected, |d| d.child(icon(CHECK, 14.0, p.accent))),
             );
         }
 
-        let est_h = (outputs.len() as f32 + 2.0) * 32.0 + 28.0;
-        (276.0, est_h.min(360.0), col)
+        let both_selected = active == AuditionTarget::Both;
+        col = col.child(divider(p)).child(
+            menu_item(
+                "pop-listen-both",
+                Some(VOLUME),
+                format!(
+                    "Both ({} + {})",
+                    self.state.master.monitor_display_name(),
+                    self.state.master.stream_display_name()
+                ),
+                both_selected,
+                p.text_primary,
+                p,
+            )
+            .on_click(cx.listener(|view, _, _, cx| {
+                view.close_popover(cx);
+                view.set_audition_target(AuditionTarget::Both, cx);
+            })),
+        );
+
+        let est_h = (ordered.len() as f32) * 44.0 + 76.0;
+        (292.0, est_h.min(380.0), col)
     }
 
     fn popover_secondary_speakers(&self, p: &Palette, cx: &mut Context<Self>) -> (f32, f32, Div) {
@@ -1178,11 +1582,33 @@ impl MixerView {
         let mix = self.state.custom_mixes.iter().find(|m| m.id == mix_id)?;
         let current = mix.output_device_id.clone();
         let outputs = self.devices_in(AudioDirection::Output);
+        let want_virtual = mix.kind == MixKind::Virtual;
+        let matching: Vec<_> = outputs
+            .iter()
+            .filter(|d| is_virtual_endpoint(d) == want_virtual)
+            .collect();
+        let display_list: Vec<_> = if matching.is_empty() {
+            outputs.iter().collect()
+        } else {
+            let mut list = matching;
+            if let Some(cur_id) = current.as_deref() {
+                if !list.iter().any(|d| d.id == cur_id) {
+                    if let Some(cur_dev) = outputs.iter().find(|d| d.id == cur_id) {
+                        list.insert(0, cur_dev);
+                    }
+                }
+            }
+            list
+        };
+        let header = match mix.kind {
+            MixKind::Hardware => format!("{} · Hardware Outputs", mix.name),
+            MixKind::Virtual => format!("{} · Virtual Cables", mix.name),
+        };
         let mut col = div()
             .flex()
             .flex_col()
             .gap(px(2.0))
-            .child(caption(format!("{} Output Device", mix.name), p))
+            .child(caption(header, p))
             .child(
                 menu_item(
                     "pop-cmix-default",
@@ -1198,7 +1624,7 @@ impl MixerView {
                 })),
             );
 
-        for (idx, dev) in outputs.iter().enumerate() {
+        for (idx, dev) in display_list.iter().enumerate() {
             let dev_id = dev.id.clone();
             let active = current.as_deref() == Some(dev_id.as_str());
             col = col.child(
@@ -1217,8 +1643,608 @@ impl MixerView {
             );
         }
 
-        let est_h = (outputs.len() as f32 + 2.0) * 32.0 + 28.0;
-        Some((268.0, est_h.min(360.0), col))
+        let est_h = (display_list.len() as f32 + 2.0) * 32.0 + 28.0;
+        Some((284.0, est_h.min(360.0), col))
+    }
+
+    fn popover_mix_menu(
+        &self,
+        target: MatrixMixTarget,
+        at: Point<Pixels>,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> Option<(f32, f32, Div)> {
+        let outputs = self.devices_in(AudioDirection::Output);
+        let (name, device_name, field_id, device_popover) = match target {
+            MatrixMixTarget::Monitor => (
+                self.state.master.monitor_display_name().to_owned(),
+                device_display_name(
+                    self.state
+                        .master
+                        .bus(BananaBus::A1)
+                        .output_device_id
+                        .as_deref(),
+                    &outputs,
+                    "System default",
+                ),
+                TextFieldId::BuiltinMixRename(OutputBus::Monitor),
+                PopoverKind::OutputDevice(BananaBus::A1),
+            ),
+            MatrixMixTarget::Stream => (
+                self.state.master.stream_display_name().to_owned(),
+                device_display_name(
+                    self.state
+                        .master
+                        .bus(BananaBus::B1)
+                        .output_device_id
+                        .as_deref(),
+                    &outputs,
+                    "System default",
+                ),
+                TextFieldId::BuiltinMixRename(OutputBus::Stream),
+                PopoverKind::OutputDevice(BananaBus::B1),
+            ),
+            MatrixMixTarget::Custom(id) => {
+                let mix = self.state.custom_mixes.iter().find(|m| m.id == id)?;
+                (
+                    mix.name.clone(),
+                    device_display_name(
+                        mix.output_device_id.as_deref(),
+                        &outputs,
+                        "System default",
+                    ),
+                    TextFieldId::MixRename(id),
+                    PopoverKind::CustomMixOutputDevice(id),
+                )
+            }
+        };
+
+        let can_remove = self.state.visible_mix_count() > 1;
+
+        let col = div()
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .child(caption(format!("Mix · {name}"), p))
+            .child(
+                div()
+                    .px(px(4.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(div().flex_1().min_w(px(0.0)).child(text_input(
+                        "pop-mix-ren",
+                        field_id,
+                        &self.rename_draft,
+                        "Rename mix...",
+                        Some(PENCIL),
+                        self.focused_field == Some(field_id),
+                        p,
+                        cx,
+                    )))
+                    .child(
+                        primary_button("pop-mix-ren-save", "Save", p)
+                            .h(px(28.0))
+                            .px(px(10.0))
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                view.commit_mix_popover_rename(target, cx);
+                            })),
+                    ),
+            )
+            .child(divider(p))
+            .child(
+                menu_item(
+                    "pop-mix-device",
+                    Some(SPEAKER),
+                    format!("Output Device · {device_name}"),
+                    false,
+                    p.text_primary,
+                    p,
+                )
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    view.open_popover(device_popover.clone(), at, cx);
+                })),
+            )
+            .child(divider(p))
+            .child(
+                menu_item(
+                    "pop-mix-remove",
+                    Some(TRASH),
+                    "Remove Mix",
+                    false,
+                    if can_remove { p.danger } else { p.text_muted },
+                    p,
+                )
+                .when(!can_remove, |d| d.opacity(0.45))
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    if !can_remove {
+                        return;
+                    }
+                    view.close_popover(cx);
+                    match target {
+                        MatrixMixTarget::Monitor => {
+                            view.set_builtin_mix_visible(OutputBus::Monitor, false, cx)
+                        }
+                        MatrixMixTarget::Stream => {
+                            view.set_builtin_mix_visible(OutputBus::Stream, false, cx)
+                        }
+                        MatrixMixTarget::Custom(id) => view.delete_custom_mix(id, cx),
+                    }
+                })),
+            );
+
+        Some((284.0, 232.0, col))
+    }
+
+    fn popover_add_mix(&self, p: &Palette, cx: &mut Context<Self>) -> (f32, f32, Div) {
+        let at_limit = self.state.custom_mixes.len() >= MAX_CUSTOM_MIXES;
+        let kind_hw: ViewAction = Rc::new(|v, cx| {
+            v.new_mix_kind = MixKind::Hardware;
+            cx.notify();
+        });
+        let kind_virt: ViewAction = Rc::new(|v, cx| {
+            v.new_mix_kind = MixKind::Virtual;
+            cx.notify();
+        });
+
+        let mut col = div()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(caption("Add Mix", p))
+                    .child(
+                        div()
+                            .pr(px(8.0))
+                            .text_size(px(10.5))
+                            .font_family(MONO_FONT_FAMILY)
+                            .font_features(tabular_nums())
+                            .text_color(p.text_muted)
+                            .child(format!(
+                                "{}/{}",
+                                self.state.custom_mixes.len(),
+                                MAX_CUSTOM_MIXES
+                            )),
+                    ),
+            )
+            .child(text_input(
+                "pop-add-mix-name",
+                TextFieldId::NewMixName,
+                &self.new_mix_name_draft,
+                "e.g. IEM Audio, Speaker, Mic",
+                Some(PLUS),
+                self.focused_field == Some(TextFieldId::NewMixName),
+                p,
+                cx,
+            ))
+            .child(segmented(
+                "pop-add-mix-kind",
+                vec![
+                    (
+                        "Hardware".into(),
+                        self.new_mix_kind == MixKind::Hardware,
+                        kind_hw,
+                    ),
+                    (
+                        "Virtual".into(),
+                        self.new_mix_kind == MixKind::Virtual,
+                        kind_virt,
+                    ),
+                ],
+                p,
+                cx,
+            ))
+            .child(
+                primary_button("pop-add-mix-create", "Create Mix", p)
+                    .w_full()
+                    .h(px(28.0))
+                    .when(at_limit, |d| d.opacity(0.45))
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        if !at_limit {
+                            view.create_mix_from_draft(cx);
+                        }
+                    })),
+            );
+
+        let hide_mon = self.state.master.hide_monitor_mix;
+        let hide_str = self.state.master.hide_stream_mix;
+        if hide_mon || hide_str {
+            col = col
+                .child(divider(p))
+                .child(caption("Restore Built-In Mix", p));
+            if hide_mon {
+                let label = format!("Restore {}", self.state.master.monitor_display_name());
+                col = col.child(
+                    menu_item(
+                        "pop-restore-mon",
+                        Some(HEADPHONES),
+                        label,
+                        false,
+                        p.text_accent,
+                        p,
+                    )
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        view.close_popover(cx);
+                        view.set_builtin_mix_visible(OutputBus::Monitor, true, cx);
+                    })),
+                );
+            }
+            if hide_str {
+                let label = format!("Restore {}", self.state.master.stream_display_name());
+                col = col.child(
+                    menu_item(
+                        "pop-restore-str",
+                        Some(BROADCAST),
+                        label,
+                        false,
+                        p.success,
+                        p,
+                    )
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        view.close_popover(cx);
+                        view.set_builtin_mix_visible(OutputBus::Stream, true, cx);
+                    })),
+                );
+            }
+        }
+
+        let est_h = 176.0
+            + if hide_mon || hide_str { 32.0 } else { 0.0 }
+            + if hide_mon { 34.0 } else { 0.0 }
+            + if hide_str { 34.0 } else { 0.0 };
+        (288.0, est_h, col)
+    }
+
+    fn popover_channel_effects(
+        &self,
+        id: ChannelId,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> Option<(f32, f32, Div)> {
+        let ch = self.channel(id)?.clone();
+        let fx_master_on = !ch.dsp_chain.dsp_bypass;
+
+        // Header: `Audio Effects · <Channel>` + master Bypass All switch + `Full FX ->`
+        let header = div()
+            .px(px(4.0))
+            .pb(px(4.0))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .truncate()
+                    .text_size(px(TEXT_CONTROL))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.text_primary)
+                    .child(format!("Audio Effects · {}", ch.name)),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(switch(
+                        "pop-fx-master",
+                        fx_master_on,
+                        p.accent,
+                        p,
+                        cx,
+                        move |view, cx| view.toggle_fx_bypass(id, cx),
+                    ))
+                    .child(
+                        button("pop-fx-full", None, "Full FX →", p)
+                            .h(px(24.0))
+                            .px(px(8.0))
+                            .text_size(px(TEXT_CAPTION))
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                view.close_popover(cx);
+                                view.open_effects_for_channel(id, cx);
+                            })),
+                    ),
+            );
+
+        // Active Chain Section: enabled built-in DSP stages + loaded VST3/VST2/CLAP slots
+        let active_builtins: Vec<BuiltinEffectKind> = BuiltinEffectKind::ALL
+            .into_iter()
+            .filter(|k| k.is_enabled(&ch))
+            .collect();
+
+        let mut active_col = div().flex().flex_col().gap(px(4.0));
+        if active_builtins.is_empty() && ch.plugins.is_empty() {
+            active_col = active_col.child(
+                div()
+                    .px(px(10.0))
+                    .py(px(10.0))
+                    .rounded(px(RADIUS_CONTROL))
+                    .bg(p.bg_inset)
+                    .text_size(px(TEXT_CAPTION))
+                    .text_color(p.text_muted)
+                    .child("No effects active — add built-in DSP or VST3/VST2/CLAP plugins below"),
+            );
+        } else {
+            for kind in active_builtins {
+                active_col = active_col.child(
+                    div()
+                        .id(ElementId::Name(format!("pop-fx-act-{kind:?}").into()))
+                        .px(px(8.0))
+                        .py(px(5.0))
+                        .rounded(px(RADIUS_CONTROL - 1.0))
+                        .bg(p.bg_inset)
+                        .when(!fx_master_on, |d| d.opacity(0.55))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(dsp_badge(p))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .truncate()
+                                .text_size(px(TEXT_CONTROL))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.text_primary)
+                                .child(kind.label()),
+                        )
+                        .child(switch(
+                            ElementId::Name(format!("pop-fx-sw-{kind:?}").into()),
+                            true,
+                            p.accent,
+                            p,
+                            cx,
+                            move |view, cx| view.set_builtin_effect_enabled(id, kind, false, cx),
+                        )),
+                );
+            }
+
+            for slot in &ch.plugins {
+                let slot_id = slot.slot_id;
+                active_col = active_col.child(
+                    div()
+                        .id(ElementId::Name(format!("pop-fx-plug-{slot_id}").into()))
+                        .px(px(8.0))
+                        .py(px(5.0))
+                        .rounded(px(RADIUS_CONTROL - 1.0))
+                        .bg(p.bg_inset)
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(switch(
+                            ElementId::Name(format!("pop-fx-pen-{slot_id}").into()),
+                            slot.enabled,
+                            p.accent,
+                            p,
+                            cx,
+                            move |view, cx| view.toggle_channel_plugin(id, slot_id, cx),
+                        ))
+                        .child(format_pill(slot.format, p))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .truncate()
+                                .text_size(px(TEXT_CONTROL))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(if slot.enabled {
+                                    p.text_primary
+                                } else {
+                                    p.text_muted
+                                })
+                                .child(slot.name.clone()),
+                        )
+                        .child(
+                            button(
+                                ElementId::Name(format!("pop-fx-pui-{slot_id}").into()),
+                                None,
+                                "UI",
+                                p,
+                            )
+                            .h(px(22.0))
+                            .px(px(7.0))
+                            .text_size(px(10.5))
+                            .on_click(cx.listener(
+                                move |view, _, _, cx| {
+                                    view.open_plugin_editor(id, slot_id, cx);
+                                },
+                            )),
+                        )
+                        .child(
+                            icon_button(
+                                ElementId::Name(format!("pop-fx-prm-{slot_id}").into()),
+                                WIN_CLOSE,
+                                p.text_muted,
+                                p,
+                            )
+                            .size(px(22.0))
+                            .hover(|s| s.bg(alpha(p.danger, 0.14)))
+                            .on_click(cx.listener(
+                                move |view, _, _, cx| {
+                                    view.remove_channel_plugin(id, slot_id, cx);
+                                },
+                            )),
+                        ),
+                );
+            }
+        }
+
+        // `+ Add Effect / Plugin` section: filter tabs + search + Scan button + catalog rows
+        let filter = self.effects_popover_filter;
+        let filter_items: Vec<(SharedString, bool, ViewAction)> = EffectsPopoverFilter::ALL
+            .into_iter()
+            .map(|(f, lbl)| {
+                let action: ViewAction = Rc::new(move |v, cx| {
+                    v.effects_popover_filter = f;
+                    cx.notify();
+                });
+                (lbl.into(), filter == f, action)
+            })
+            .collect();
+
+        let catalog = self.plugin_catalog.as_deref().unwrap_or(&[]);
+        let matching_builtins = filter_builtin_effects(&self.plugin_search, filter);
+        let matching_plugins = filter_popover_plugins(catalog, &self.plugin_search, filter);
+
+        let mut add_rows = div().flex().flex_col().gap(px(3.0));
+        for kind in &matching_builtins {
+            let k = *kind;
+            let active = k.is_enabled(&ch);
+            add_rows = add_rows.child(
+                div()
+                    .id(ElementId::Name(format!("pop-fx-add-{k:?}").into()))
+                    .w_full()
+                    .px(px(8.0))
+                    .py(px(5.0))
+                    .rounded(px(RADIUS_CONTROL - 1.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(p.bg_hover))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        if !active {
+                            view.set_builtin_effect_enabled(id, k, true, cx);
+                        }
+                    }))
+                    .child(dsp_badge(p))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(TEXT_CONTROL))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.text_primary)
+                                    .child(k.label()),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(10.0))
+                                    .text_color(p.text_muted)
+                                    .child(k.subtitle()),
+                            ),
+                    )
+                    .child(if active {
+                        icon(CHECK, 14.0, p.success)
+                    } else {
+                        icon(PLUS, 14.0, p.accent)
+                    }),
+            );
+        }
+
+        if self.scanning_plugins && filter != EffectsPopoverFilter::BuiltIn {
+            add_rows = add_rows.child(gated_skeleton_rows("pop-fx-scan", 3, self.scan_nonce, p));
+        } else {
+            for (idx, desc) in matching_plugins.iter().take(40).enumerate() {
+                let plugin_clone = (*desc).clone();
+                add_rows = add_rows.child(
+                    div()
+                        .id(ElementId::Name(format!("pop-fx-cat-{idx}").into()))
+                        .w_full()
+                        .px(px(8.0))
+                        .py(px(5.0))
+                        .rounded(px(RADIUS_CONTROL - 1.0))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(p.bg_hover))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            view.add_channel_plugin(id, plugin_clone.clone(), cx);
+                        }))
+                        .child(format_pill(desc.format, p))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(TEXT_CONTROL))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(p.text_primary)
+                                        .child(desc.name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(10.0))
+                                        .text_color(p.text_muted)
+                                        .child(desc.vendor.clone()),
+                                ),
+                        )
+                        .child(icon(PLUS, 14.0, p.accent)),
+                );
+            }
+
+            if matching_builtins.is_empty() && matching_plugins.is_empty() {
+                add_rows = add_rows.child(
+                    div()
+                        .py(px(12.0))
+                        .text_center()
+                        .text_size(px(TEXT_CAPTION))
+                        .text_color(p.text_muted)
+                        .child(if catalog.is_empty() {
+                            "No VST3/VST2/CLAP plugins found. Click refresh to scan."
+                        } else {
+                            "No matching effects or plugins."
+                        }),
+                );
+            }
+        }
+
+        let col = div()
+            .flex()
+            .flex_col()
+            .gap(px(5.0))
+            .child(header)
+            .child(caption("Active Chain", p))
+            .child(active_col)
+            .child(divider(p))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(caption("+ Add Effect / Plugin", p))
+                    .child(
+                        icon_button("pop-fx-scan", REFRESH, p.text_secondary, p)
+                            .size(px(24.0))
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.scan_plugins_async(cx);
+                            })),
+                    ),
+            )
+            .child(segmented_compact("pop-fx-filter", filter_items, p, cx))
+            .child(text_input(
+                "pop-fx-search",
+                TextFieldId::PluginSearch,
+                &self.plugin_search,
+                "Search effects or plugins...",
+                Some(SEARCH),
+                self.focused_field == Some(TextFieldId::PluginSearch),
+                p,
+                cx,
+            ))
+            .child(add_rows);
+
+        Some((360.0, 440.0, col))
     }
 
     pub(crate) fn render_toasts(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
@@ -1284,6 +2310,21 @@ impl MixerView {
 
         Some(stack)
     }
+}
+
+fn dsp_badge(p: &Palette) -> Div {
+    div()
+        .px(px(6.0))
+        .h(px(18.0))
+        .flex_none()
+        .flex()
+        .items_center()
+        .rounded(px(RADIUS_PILL))
+        .bg(alpha(p.accent, 0.16))
+        .text_size(px(10.0))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(p.accent)
+        .child("DSP")
 }
 
 fn app_picker_row(
@@ -1356,21 +2397,101 @@ mod tests {
     use gpui::{point, size};
 
     #[test]
-    fn popover_origin_clamps_inside_viewport() {
+    fn popover_placement_clamps_and_flips_upward_on_maximized_bottom_click() {
         let vp = size(px(1280.0), px(780.0));
         assert_eq!(
-            clamp_popover_origin(point(px(200.0), px(100.0)), vp, 240.0, 200.0),
-            (200.0, 100.0)
+            clamp_popover_placement(point(px(200.0), px(100.0)), vp, 240.0, 200.0),
+            PopoverPlacement {
+                x: 200.0,
+                anchor: VerticalAnchor::Top(100.0),
+            }
         );
-        // Right/bottom overflow clamps inside with 8px margin.
+        // Negative/tiny coordinates clamp safely to the 16px margin.
         assert_eq!(
-            clamp_popover_origin(point(px(1250.0), px(760.0)), vp, 240.0, 200.0),
-            (1032.0, 572.0)
+            clamp_popover_placement(point(px(-20.0), px(0.0)), vp, 240.0, 200.0),
+            PopoverPlacement {
+                x: 16.0,
+                anchor: VerticalAnchor::Top(16.0),
+            }
         );
-        // Negative/tiny coordinates never clip off top-left.
+
+        // Maximized 1920x1096 bottom-left click (Profiles / bottom Master Dock) flips UPWARD.
+        let max_vp = size(px(1920.0), px(1096.0));
         assert_eq!(
-            clamp_popover_origin(point(px(-20.0), px(0.0)), vp, 240.0, 200.0),
-            (8.0, 8.0)
+            clamp_popover_placement(point(px(32.0), px(1040.0)), max_vp, 252.0, 360.0),
+            PopoverPlacement {
+                x: 32.0,
+                anchor: VerticalAnchor::Bottom(62.0),
+            }
+        );
+        // Extreme bottom-right corner respects 16px safety margins on both axes.
+        assert_eq!(
+            clamp_popover_placement(point(px(1910.0), px(1092.0)), max_vp, 360.0, 440.0),
+            PopoverPlacement {
+                x: 1544.0,
+                anchor: VerticalAnchor::Bottom(16.0),
+            }
+        );
+    }
+
+    #[test]
+    fn channel_effects_popover_filters_builtin_and_plugins() {
+        use crate::domain::models::PluginFormat;
+
+        let catalog = vec![
+            PluginDescriptor {
+                id: "1".into(),
+                name: "Elgato Wave EQ".into(),
+                vendor: "Elgato".into(),
+                format: PluginFormat::Vst3,
+                path: "elgato.vst3".into(),
+            },
+            PluginDescriptor {
+                id: "2".into(),
+                name: "ReaGate".into(),
+                vendor: "Cockos".into(),
+                format: PluginFormat::Vst2,
+                path: "reagate.dll".into(),
+            },
+            PluginDescriptor {
+                id: "3".into(),
+                name: "MuseFX Limiter".into(),
+                vendor: "MuseFX".into(),
+                format: PluginFormat::Clap,
+                path: "muse.clap".into(),
+            },
+        ];
+
+        assert_eq!(
+            filter_builtin_effects("", EffectsPopoverFilter::All).len(),
+            9
+        );
+        assert_eq!(
+            filter_builtin_effects("feedback", EffectsPopoverFilter::BuiltIn),
+            vec![BuiltinEffectKind::AntiFeedback]
+        );
+        assert_eq!(
+            filter_builtin_effects("noise", EffectsPopoverFilter::BuiltIn),
+            vec![BuiltinEffectKind::RnNoise, BuiltinEffectKind::NoiseGate]
+        );
+        assert!(filter_builtin_effects("", EffectsPopoverFilter::Vst3).is_empty());
+
+        assert!(filter_popover_plugins(&catalog, "", EffectsPopoverFilter::BuiltIn).is_empty());
+        assert_eq!(
+            filter_popover_plugins(&catalog, "", EffectsPopoverFilter::All).len(),
+            3
+        );
+        assert_eq!(
+            filter_popover_plugins(&catalog, "elgato", EffectsPopoverFilter::Vst3)[0].name,
+            "Elgato Wave EQ"
+        );
+        assert_eq!(
+            filter_popover_plugins(&catalog, "", EffectsPopoverFilter::Vst2)[0].name,
+            "ReaGate"
+        );
+        assert_eq!(
+            filter_popover_plugins(&catalog, "muse", EffectsPopoverFilter::Clap)[0].name,
+            "MuseFX Limiter"
         );
     }
 

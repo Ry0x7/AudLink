@@ -1,4 +1,4 @@
-//! Sleek single-row Apple-Pro bottom Master Dock (~70px tall):
+//! Airy single-row Apple-Pro bottom Master Dock (76px, Vertical/Horizontal layouts only):
 //! My Mix (device + Hearing: My Mix|Stream|Both + optional Out: IEM|Speakers|Both),
 //! Stream Mix (device + Discord Echo Warning pill + fader/meter), live 32-band mini
 //! Master Spectrum, compact Rec pill, and opt-in Voicemeeter A2–B2 popover trigger.
@@ -7,7 +7,9 @@ use std::rc::Rc;
 
 use gpui::{div, prelude::*, px, Context, Div, ElementId, FontWeight, Hsla, MouseButton};
 
-use crate::domain::models::{AudioDirection, AuditionMode, BananaBus, DualOutputMode};
+use crate::domain::models::{
+    AudioDirection, AuditionMode, AuditionTarget, BananaBus, DualOutputMode,
+};
 use crate::ui::components::controls::{icon_button, segmented_compact, slider, ViewAction};
 use crate::ui::components::meter_bar::horizontal_meter;
 use crate::ui::components::spectrum_view::render_spectrum_bars;
@@ -35,7 +37,7 @@ fn bus_tag(bus: BananaBus) -> &'static str {
 }
 
 fn dock_separator(p: &Palette) -> Div {
-    div().flex_none().w(px(1.0)).h(px(40.0)).bg(p.border_subtle)
+    div().flex_none().w(px(1.0)).h(px(44.0)).bg(p.border_subtle)
 }
 
 impl MixerView {
@@ -63,21 +65,22 @@ impl MixerView {
                 .items_center()
                 .gap(px(5.0))
                 .rounded(px(RADIUS_CONTROL - 1.0))
-                .bg(p.bg_inset)
+                .bg(p.bg_elevated)
                 .border_1()
-                .border_color(p.bg_subtle)
+                .border_color(p.border_subtle)
                 .cursor_pointer()
-                .hover(|s| s.bg(p.bg_hover))
+                .hover(|s| s.bg(p.bg_hover).border_color(p.border_default))
                 .child(
                     div()
                         .flex_1()
                         .min_w(px(0.0))
                         .truncate()
                         .text_size(px(TEXT_CAPTION))
-                        .text_color(p.text_secondary)
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.text_primary)
                         .child(name),
                 )
-                .child(icon(CHEVRON_DOWN, 11.0, p.text_muted)),
+                .child(icon(CHEVRON_DOWN, 11.0, p.text_secondary)),
             PopoverKind::OutputDevice(bus),
             cx,
         )
@@ -146,7 +149,10 @@ impl MixerView {
     pub(crate) fn render_dock(&self, cx: &mut Context<Self>) -> Div {
         let p = self.palette();
         let vm = self.is_voicemeeter();
-        let audition = self.state.master.effective_audition_mode();
+        let audition_target = self
+            .state
+            .master
+            .effective_audition_target(&self.state.custom_mixes);
         let dual_mode = self.state.master.dual_output_mode;
         let has_speakers = self.has_secondary_speakers();
         let echo_risk = self.monitor_and_stream_share_device();
@@ -164,13 +170,84 @@ impl MixerView {
         let out_both: ViewAction =
             Rc::new(|v, cx| v.set_dual_output_mode(DualOutputMode::Both, cx));
 
-        // 1. My Mix section (Output device + Hearing: My Mix|Stream|Both + optional Dual Out toggle)
-        let my_mix_label = if vm { "My Mix · A1" } else { "My Mix" };
+        // 1. My Mix section (Output device + Hearing: My Mix|Stream|Both + Custom Mix picker + optional Dual Out toggle)
+        let monitor_name = self.state.master.monitor_display_name().to_owned();
+        let stream_name = self.state.master.stream_display_name().to_owned();
+        let my_mix_label = if vm {
+            format!("{monitor_name} · A1")
+        } else {
+            monitor_name.clone()
+        };
         let my_mix_icon = if has_speakers {
             IEM_EARPHONE
         } else {
             HEADPHONES
         };
+        let compact_name = |raw: &str| -> String {
+            let mut chars = raw.chars();
+            let prefix: String = chars.by_ref().take(10).collect();
+            if chars.next().is_some() {
+                format!("{prefix}…")
+            } else {
+                prefix
+            }
+        };
+        let active_custom_name = match audition_target {
+            AuditionTarget::Custom { id } => self
+                .state
+                .custom_mixes
+                .iter()
+                .find(|m| m.id == id)
+                .map(|m| compact_name(&m.name)),
+            _ => None,
+        };
+        let has_custom_mixes = !self.state.custom_mixes.is_empty();
+        let custom_mix_picker = has_custom_mixes.then(|| {
+            let is_custom = active_custom_name.is_some();
+            let label = active_custom_name.unwrap_or_else(|| "More".to_owned());
+            Self::popover_opener(
+                div()
+                    .id("dock-listen-mix-picker")
+                    .flex_none()
+                    .h(px(25.0))
+                    .px(px(8.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .rounded(px(RADIUS_CONTROL))
+                    .border_1()
+                    .bg(if is_custom {
+                        alpha(p.accent, 0.22)
+                    } else {
+                        p.bg_elevated
+                    })
+                    .border_color(if is_custom {
+                        alpha(p.accent, 0.55)
+                    } else {
+                        p.border_subtle
+                    })
+                    .cursor_pointer()
+                    .hover(|s| s.bg(p.bg_hover).border_color(p.border_default))
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .font_weight(if is_custom {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_color(if is_custom {
+                                p.text_primary
+                            } else {
+                                p.text_secondary
+                            })
+                            .child(label),
+                    )
+                    .child(icon(CHEVRON_DOWN, 10.5, p.text_secondary)),
+                PopoverKind::ListeningMix,
+                cx,
+            )
+        });
 
         let my_mix_section = div()
             .flex_1()
@@ -203,27 +280,32 @@ impl MixerView {
                             .child(
                                 div()
                                     .text_size(px(10.5))
-                                    .text_color(p.text_muted)
+                                    .text_color(p.text_secondary)
                                     .child("Hearing"),
                             )
                             .child(segmented_compact(
                                 "dock-audition",
                                 vec![
                                     (
-                                        "My Mix".into(),
-                                        audition == AuditionMode::Monitor,
+                                        compact_name(&monitor_name).into(),
+                                        audition_target == AuditionTarget::Monitor,
                                         hear_my_mix,
                                     ),
                                     (
-                                        "Stream".into(),
-                                        audition == AuditionMode::Stream,
+                                        compact_name(&stream_name).into(),
+                                        audition_target == AuditionTarget::Stream,
                                         hear_stream,
                                     ),
-                                    ("Both".into(), audition == AuditionMode::Both, hear_both),
+                                    (
+                                        "Both".into(),
+                                        audition_target == AuditionTarget::Both,
+                                        hear_both,
+                                    ),
                                 ],
                                 &p,
                                 cx,
-                            )),
+                            ))
+                            .children(custom_mix_picker),
                     ),
             )
             .child(
@@ -242,7 +324,7 @@ impl MixerView {
                                 .child(
                                     div()
                                         .text_size(px(10.5))
-                                        .text_color(p.text_muted)
+                                        .text_color(p.text_secondary)
                                         .child("Out"),
                                 )
                                 .child(segmented_compact(
@@ -272,7 +354,11 @@ impl MixerView {
             );
 
         // 2. Stream Mix section (Output device + Discord Echo Warning pill + fader & meter)
-        let stream_label = if vm { "Stream · B1" } else { "Stream Mix" };
+        let stream_label = if vm {
+            format!("{stream_name} · B1")
+        } else {
+            stream_name
+        };
         let echo_badge = echo_risk.then(|| {
             div()
                 .id("dock-echo-warn")
@@ -284,8 +370,6 @@ impl MixerView {
                 .gap(px(4.0))
                 .rounded(px(RADIUS_PILL))
                 .bg(alpha(p.warn, 0.16))
-                .border_1()
-                .border_color(alpha(p.warn, 0.45))
                 .text_size(px(10.5))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(p.warn)
@@ -342,10 +426,11 @@ impl MixerView {
             );
 
         // 3. Live Mini 32-Band Master Spectrum
-        let spec_accent = match audition {
-            AuditionMode::Monitor => p.accent,
-            AuditionMode::Stream => p.success,
-            AuditionMode::Both => p.accent,
+        let spec_accent = match audition_target {
+            AuditionTarget::Monitor | AuditionTarget::Both | AuditionTarget::Custom { .. } => {
+                p.accent
+            }
+            AuditionTarget::Stream => p.success,
         };
         let spectrum_box = div()
             .flex_none()
@@ -355,8 +440,6 @@ impl MixerView {
             .py(px(4.0))
             .rounded(px(RADIUS_CONTROL))
             .bg(p.bg_inset)
-            .border_1()
-            .border_color(p.bg_subtle)
             .flex()
             .items_end()
             .child(render_spectrum_bars(
@@ -392,8 +475,6 @@ impl MixerView {
                         .child(format_duration_ms(self.recorder.elapsed_ms))
                 } else {
                     d.bg(p.bg_elevated)
-                        .border_1()
-                        .border_color(p.border_subtle)
                         .text_color(p.text_primary)
                         .hover(|s| s.bg(p.bg_hover))
                         .child(icon(RECORD_DOT, 14.0, p.danger))
@@ -415,8 +496,6 @@ impl MixerView {
                     .gap(px(5.0))
                     .rounded(px(RADIUS_CONTROL))
                     .bg(p.bg_elevated)
-                    .border_1()
-                    .border_color(p.border_subtle)
                     .text_size(px(TEXT_CAPTION))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(p.text_primary)
@@ -440,13 +519,13 @@ impl MixerView {
         div()
             .flex_none()
             .w_full()
-            .min_h(px(70.0))
-            .px(px(16.0))
-            .py(px(12.0))
+            .min_h(px(76.0))
+            .px(px(24.0))
+            .py(px(14.0))
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(12.0))
+            .gap(px(16.0))
             .bg(p.bg_sidebar)
             .border_t_1()
             .border_color(p.border_subtle)

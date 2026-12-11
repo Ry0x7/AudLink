@@ -109,3 +109,23 @@ pub fn is_startup_enabled() -> bool {
 pub fn set_startup_enabled(_enabled: bool, _start_minimized: bool) -> Result<()> {
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::startup_command;
+
+    #[test]
+    fn startup_command_appends_minimized_flag_only_when_requested() {
+        let exe = Path::new(r"C:\Program Files\AudLink\audlink.exe");
+        assert_eq!(
+            startup_command(exe, false),
+            r#""C:\Program Files\AudLink\audlink.exe""#
+        );
+        assert_eq!(
+            startup_command(exe, true),
+            r#""C:\Program Files\AudLink\audlink.exe" --minimized"#
+        );
+    }
+}

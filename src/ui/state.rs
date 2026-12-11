@@ -18,28 +18,35 @@ use tokio::sync::broadcast::error::RecvError;
 use tracing::warn;
 use uuid::Uuid;
 
+use crate::audio::app_routing::classify_virtual_sink;
 use crate::audio::soundboard::delete_recording as delete_recording_file;
 use crate::audio::{list_recordings, DEFAULT_RECORDINGS_DIR};
 use crate::config::AppConfig;
 use crate::domain::models::{
     AudioAppInfo, AudioDeviceInfo, AudioDirection, AudioEngineConfig, AudioEngineStatus,
-    AudioSource, AuditionMode, BananaBus, BusPatch, ChannelConfig, ChannelId, ChannelKind,
-    ChannelPatch, ChannelState, CustomMixPatch, DspChainConfig, DualOutputMode, InputChannelMode,
-    IntellipanConfig, MeterReading, MeterSnapshot, MixId, MixKind, MixerEvent, MixerState,
-    OutputBus, PluginDescriptor, ProfileSummary, RecorderStatus, RecordingFileInfo, SoundPad,
-    SpatialConfig, SpatialPreset, VoicePreset, MAX_GAIN_DB, MIN_GAIN_DB,
+    AudioSource, AuditionMode, AuditionTarget, BananaBus, BusPatch, ChannelConfig, ChannelId,
+    ChannelKind, ChannelMixSend, ChannelPatch, ChannelState, CustomMixPatch, DspChainConfig,
+    DualOutputMode, InputChannelMode, IntellipanConfig, MeterReading, MeterSnapshot, MixColumnId,
+    MixId, MixKind, MixerEvent, MixerState, OutputBus, PluginDescriptor, ProfileSummary,
+    RecorderStatus, RecordingFileInfo, RecordingSource, SoundPad, SpatialConfig, SpatialMode,
+    SpatialPreset, VoicePreset, WavBitDepth, MAX_GAIN_DB, MAX_INPUT_TRIM_DB, MIN_GAIN_DB,
+    MIN_INPUT_TRIM_DB,
 };
 use crate::domain::ports::AudioBackend;
 use crate::domain::service::MixerService;
+use crate::domain::voicemeeter_import::MAX_VOICEMEETER_XML_BYTES;
+use crate::domain::vst_chain_import::MAX_VST_CHAIN_BYTES;
 use crate::plugins::scan_plugins;
 use crate::system::hotkeys::{format_hotkey_label, gpui_key_to_vk, GlobalHotkeyManager};
 use crate::system::settings::{
     default_keybinds, default_settings_path, save_settings, AccentColor, HotkeyAction,
-    KeybindEntry, ThemeId, UserSettings, HOTKEY_MOD_ALT, HOTKEY_MOD_CTRL, HOTKEY_MOD_SHIFT,
-    HOTKEY_MOD_WIN,
+    KeybindEntry, MixerLayout, ThemeId, UserSettings, HOTKEY_MOD_ALT, HOTKEY_MOD_CTRL,
+    HOTKEY_MOD_SHIFT, HOTKEY_MOD_WIN,
 };
 use crate::system::startup::set_startup_enabled;
+use crate::system::state_store::{default_state_path, flush_mixer_state};
 use crate::system::updater::ReleaseInfo;
+use crate::system::voicemeeter::detect_voicemeeter_xml_paths;
 use crate::ui::components::app_avatar::{
     clear_negative_process_cache, render_image_for_process, snapshot_window_titles,
 };
@@ -47,6 +54,7 @@ use crate::ui::components::controls::{SliderInput, TextFieldId};
 use crate::ui::design::theme::{Appearance, Palette};
 use crate::ui::design::tokens::{
     FULL_WINDOW_HEIGHT_PX, FULL_WINDOW_WIDTH_PX, MINI_WINDOW_HEIGHT_PX, MINI_WINDOW_WIDTH_PX,
+    SIDEBAR_COLLAPSED_PX, SIDEBAR_WIDTH_PX,
 };
 use crate::ui::model::{
     channel_kind_label, map_keystroke_to_action, prefs_path, ratio_to_gain_db, unique_name,
@@ -56,10 +64,37 @@ use crate::ui::overlays::fx_sheet::FxTab;
 use crate::ui::overlays::help_guide::HelpTab;
 use crate::ui::overlays::onboarding::OnboardingState;
 use crate::ui::overlays::popovers::{
-    AddChannelTab, PopoverKind, SourcePickerTab, Toast, ToastKind,
+    AddChannelTab, BuiltinEffectKind, EffectsPopoverFilter, MatrixMixTarget, PopoverKind,
+    SourcePickerTab, Toast, ToastKind,
 };
 use crate::ui::pages::effects::PluginFormatFilter;
+use crate::ui::pages::settings::SettingsTab;
 use crate::ui::{next_audition_mode, next_dual_output_mode};
+
+/// Viewport width threshold where the sidebar automatically expands to its `224px` labeled rail.
+pub(crate) const SIDEBAR_AUTO_EXPAND_MIN_PX: f32 = 1360.0;
+
+/// Effective sidebar collapsed state: manual user override always wins; otherwise expands on wide
+/// windows (`>= 1360px`) and collapses to the slim `56px` icon rail on compact windows.
+pub(crate) fn effective_sidebar_collapsed(
+    sidebar_override: Option<bool>,
+    viewport_width_px: f32,
+) -> bool {
+    sidebar_override
+        .unwrap_or(!viewport_width_px.is_finite() || viewport_width_px < SIDEBAR_AUTO_EXPAND_MIN_PX)
+}
+
+/// Effective sidebar width in logical pixels (`56.0` collapsed vs `224.0` expanded).
+pub(crate) fn effective_sidebar_width(
+    sidebar_override: Option<bool>,
+    viewport_width_px: f32,
+) -> f32 {
+    if effective_sidebar_collapsed(sidebar_override, viewport_width_px) {
+        SIDEBAR_COLLAPSED_PX
+    } else {
+        SIDEBAR_WIDTH_PX
+    }
+}
 
 /// Clamps a scroll offset along one axis to `[-max_offset, 0.0]`.
 pub(crate) fn clamp_scroll_axis(current: f32, delta: f32, max_offset: f32) -> f32 {
@@ -84,6 +119,22 @@ pub(crate) fn shift_scroll_x(handle: &ScrollHandle, delta_px: f32) {
     let max_x = f32::from(handle.max_offset().x).max(0.0);
     let cur = handle.offset();
     let clamped = clamp_scroll_axis(f32::from(cur.x), delta_px, max_x);
+    if (clamped - f32::from(cur.x)).abs() > 0.01 {
+        handle.set_offset(point(px(clamped), cur.y));
+    }
+}
+
+/// Sets a horizontal `ScrollHandle` to an absolute offset in `[-max_x, 0.0]`, falling back to
+/// `fallback_max_x` if GPUI has not yet painted the scroll container's bounds.
+pub(crate) fn set_scroll_x(handle: &ScrollHandle, target_x: f32, fallback_max_x: f32) {
+    let measured = f32::from(handle.max_offset().x).max(0.0);
+    let max_x = if measured > 0.5 {
+        measured
+    } else {
+        fallback_max_x.max(0.0)
+    };
+    let cur = handle.offset();
+    let clamped = clamp_scroll_axis(0.0, target_x, max_x);
     if (clamped - f32::from(cur.x)).abs() > 0.01 {
         handle.set_offset(point(px(clamped), cur.y));
     }
@@ -120,6 +171,15 @@ pub(crate) enum UpdateStatus {
     Failed(String),
 }
 
+/// Filter for Routing -> Output Mixes (`All`, `Hardware`, or `Virtual`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum MixKindFilter {
+    #[default]
+    All,
+    Hardware,
+    Virtual,
+}
+
 pub struct MixerView {
     pub(crate) service: Arc<MixerService>,
     pub(crate) audio: Arc<dyn AudioBackend>,
@@ -138,8 +198,10 @@ pub struct MixerView {
     hotkeys: Option<Arc<GlobalHotkeyManager>>,
     pub(crate) recording_hotkey: Option<HotkeyAction>,
 
-    // Dedicated scroll handles for horizontal channel deck & isolated modals/lists
+    // Dedicated scroll handles for horizontal channel deck, matrix view & isolated modals/lists
     pub(crate) channel_deck_scroll: ScrollHandle,
+    pub(crate) matrix_mix_scroll: ScrollHandle,
+    pub(crate) matrix_page_scroll: ScrollHandle,
     pub(crate) popover_scroll: ScrollHandle,
     pub(crate) wizard_scroll: ScrollHandle,
     pub(crate) fx_sheet_scroll: ScrollHandle,
@@ -148,7 +210,7 @@ pub struct MixerView {
 
     // Navigation, Mini Mode & finite transition nonces
     pub(crate) active_page: NavPage,
-    pub(crate) sidebar_collapsed: bool,
+    pub(crate) sidebar_override: Option<bool>,
     pub(crate) mini_mode: bool,
     pub(crate) page_nonce: u64,
     pub(crate) popover_nonce: u64,
@@ -174,9 +236,13 @@ pub struct MixerView {
 
     // Recorder & library
     pub(crate) recorder: RecorderStatus,
-    pub(crate) record_source: OutputBus,
+    pub(crate) record_source: RecordingSource,
+    pub(crate) record_bit_depth: WavBitDepth,
     pub(crate) recordings: Vec<RecordingFileInfo>,
     pub(crate) previewing_recording: Option<String>,
+    // Pro Mode event-driven peak-hold & clip telemetry (updated strictly on active meter arrivals)
+    pub(crate) channel_peak_hold: HashMap<ChannelId, f32>,
+    pub(crate) channel_clips: HashMap<ChannelId, u32>,
 
     // Soundboard
     pub(crate) sound_pads: Vec<SoundPad>,
@@ -193,6 +259,7 @@ pub struct MixerView {
     pub(crate) plugin_catalog: Option<Vec<PluginDescriptor>>,
     pub(crate) plugin_picker_open: bool,
     pub(crate) plugin_format_filter: PluginFormatFilter,
+    pub(crate) effects_popover_filter: EffectsPopoverFilter,
     pub(crate) scanning_plugins: bool,
     pub(crate) scan_nonce: u64,
     plugin_auto_scanned: bool,
@@ -200,10 +267,13 @@ pub struct MixerView {
     // Routing & Settings drafts
     pub(crate) new_mix_name_draft: String,
     pub(crate) new_mix_kind: MixKind,
+    pub(crate) mix_list_filter: MixKindFilter,
+    pub(crate) settings_tab: SettingsTab,
     pub(crate) draft_sample_rate: u32,
     pub(crate) draft_buffer_frames: u32,
     pub(crate) draft_exclusive_mode: bool,
     pub(crate) vst_path_draft: String,
+    pub(crate) detected_voicemeeter_xmls: Vec<PathBuf>,
 
     // Single-line text input state
     pub(crate) focused_field: Option<TextFieldId>,
@@ -227,6 +297,7 @@ impl MixerView {
         settings: UserSettings,
         tray_available: bool,
         close_to_tray_flag: Rc<Cell<bool>>,
+        window_hwnd: Rc<Cell<isize>>,
         hotkeys: Option<Arc<GlobalHotkeyManager>>,
         startup_error: Option<String>,
         cx: &mut Context<Self>,
@@ -270,11 +341,17 @@ impl MixerView {
         let recordings = list_recordings(&rec_dir);
 
         // Single zero-idle-poll listener awaiting domain broadcasts and active meter updates.
+        // Meter repaints adapt to window visibility/focus so backgrounding behind a fullscreen
+        // game uses zero D3D11 frames (Hidden) or throttled ~15 Hz meters on a second monitor.
         let mut event_rx = service.subscribe_events();
         let mut meter_rx = service.subscribe_meters();
+        let hwnd_for_meters = window_hwnd;
         let event_task = cx.spawn(async move |this, cx| {
             let mut events_open = true;
             let mut meters_open = true;
+            let mut last_meter_notify = std::time::Instant::now()
+                .checked_sub(Duration::from_secs(1))
+                .unwrap_or_else(std::time::Instant::now);
             while events_open || meters_open {
                 tokio::select! {
                     ev = event_rx.recv(), if events_open => {
@@ -301,8 +378,37 @@ impl MixerView {
                             meters_open = false;
                             continue;
                         }
+                        let tier = crate::ui::window_render_tier(hwnd_for_meters.get());
+                        let min_interval = match tier {
+                            crate::ui::WindowRenderTier::Hidden => {
+                                // Drain the watch flag without waking GPUI / D3D11 at all.
+                                let _ = meter_rx.borrow_and_update();
+                                continue;
+                            }
+                            crate::ui::WindowRenderTier::Background => Duration::from_millis(66),
+                            crate::ui::WindowRenderTier::Foreground => Duration::from_millis(32),
+                        };
+                        if last_meter_notify.elapsed() < min_interval {
+                            let is_silent = {
+                                let cur = meter_rx.borrow();
+                                cur.monitor_master.peak_left_db <= -60.0
+                                    && cur.monitor_master.peak_right_db <= -60.0
+                                    && cur.stream_master.peak_left_db <= -60.0
+                                    && cur.stream_master.peak_right_db <= -60.0
+                                    && cur.channels.iter().all(|c| {
+                                        c.reading.peak_left_db <= -60.0
+                                            && c.reading.peak_right_db <= -60.0
+                                    })
+                            };
+                            if !is_silent {
+                                let _ = meter_rx.borrow_and_update();
+                                continue;
+                            }
+                        }
                         let snapshot = meter_rx.borrow_and_update().clone();
+                        last_meter_notify = std::time::Instant::now();
                         let alive = this.update(cx, |view, cx| {
+                            view.update_peak_holds(&snapshot);
                             view.meters = snapshot;
                             if view.shows_meters() {
                                 cx.notify();
@@ -320,6 +426,7 @@ impl MixerView {
         let draft_buffer_frames = engine_status.buffer_frames;
         let draft_exclusive_mode = settings.exclusive_mode;
         let mini_mode = settings.mini_mode;
+        let detected_voicemeeter_xmls = detect_voicemeeter_xml_paths();
 
         let mut view = Self {
             service,
@@ -339,13 +446,15 @@ impl MixerView {
             hotkeys,
             recording_hotkey: None,
             channel_deck_scroll: ScrollHandle::new(),
+            matrix_mix_scroll: ScrollHandle::new(),
+            matrix_page_scroll: ScrollHandle::new(),
             popover_scroll: ScrollHandle::new(),
             wizard_scroll: ScrollHandle::new(),
             fx_sheet_scroll: ScrollHandle::new(),
             plugin_catalog_scroll: ScrollHandle::new(),
             help_scroll: ScrollHandle::new(),
             active_page: NavPage::Mixer,
-            sidebar_collapsed: false,
+            sidebar_override: None,
             mini_mode,
             page_nonce: 0,
             popover_nonce: 0,
@@ -362,10 +471,13 @@ impl MixerView {
             window_titles: HashMap::new(),
             loading_apps: false,
             apps_nonce: 0,
-            record_source: recorder.source_bus,
+            record_source: recorder.source,
+            record_bit_depth: recorder.bit_depth,
             recorder,
             recordings,
             previewing_recording: None,
+            channel_peak_hold: HashMap::new(),
+            channel_clips: HashMap::new(),
             sound_pads,
             pad_form_open: false,
             pad_name_draft: String::new(),
@@ -378,15 +490,19 @@ impl MixerView {
             plugin_catalog,
             plugin_picker_open: false,
             plugin_format_filter: PluginFormatFilter::All,
+            effects_popover_filter: EffectsPopoverFilter::All,
             scanning_plugins: false,
             scan_nonce: 0,
             plugin_auto_scanned: false,
             new_mix_name_draft: String::new(),
             new_mix_kind: MixKind::Hardware,
+            mix_list_filter: MixKindFilter::All,
+            settings_tab: SettingsTab::All,
             draft_sample_rate,
             draft_buffer_frames,
             draft_exclusive_mode,
             vst_path_draft: String::new(),
+            detected_voicemeeter_xmls,
             focused_field: None,
             source_search: String::new(),
             plugin_search: String::new(),
@@ -549,8 +665,23 @@ impl MixerView {
         self.sync_selected_spectrum_channel();
     }
 
-    pub(crate) fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
-        self.sidebar_collapsed = !self.sidebar_collapsed;
+    pub(crate) fn is_sidebar_collapsed(&self, window: &Window) -> bool {
+        effective_sidebar_collapsed(
+            self.sidebar_override,
+            f32::from(window.viewport_size().width),
+        )
+    }
+
+    pub(crate) fn sidebar_width(&self, window: &Window) -> f32 {
+        effective_sidebar_width(
+            self.sidebar_override,
+            f32::from(window.viewport_size().width),
+        )
+    }
+
+    pub(crate) fn toggle_sidebar(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let effective = self.is_sidebar_collapsed(window);
+        self.sidebar_override = Some(!effective);
         cx.notify();
     }
 
@@ -621,7 +752,7 @@ impl MixerView {
             }
             MixerEvent::MasterUpdated { revision, master } => {
                 self.state.revision = revision;
-                self.state.master = master;
+                self.state.master = *master;
             }
             MixerEvent::DevicesChanged { devices } => self.devices = devices,
         }
@@ -638,6 +769,230 @@ impl MixerView {
         self.ensure_valid_selection();
     }
 
+    pub(crate) fn sync_from_service(&mut self, cx: &mut Context<Self>) {
+        self.refresh_all();
+        cx.notify();
+    }
+
+    /// Reads a Voicemeeter `.xml` file off the UI thread (max 2 MiB), imports it into a new
+    /// profile (preserving the live mix in `"Before Voicemeeter Import"`), switches Voicemeeter
+    /// bus mode on, persists settings/state, and shows a summary toast.
+    pub(crate) fn import_voicemeeter_file(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let service = self.service.clone();
+        let bg = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            let result = bg
+                .spawn(async move {
+                    let meta = std::fs::metadata(&path)
+                        .map_err(|e| format!("Could not read {}: {e}", path.display()))?;
+                    if meta.len() > MAX_VOICEMEETER_XML_BYTES as u64 {
+                        return Err("Voicemeeter XML file is too large (max 2 MiB)".to_owned());
+                    }
+                    let xml = std::fs::read_to_string(&path)
+                        .map_err(|e| format!("Could not read {}: {e}", path.display()))?;
+                    let profile_name = voicemeeter_profile_name_for_path(&path);
+                    service
+                        .import_voicemeeter_xml(&xml, &profile_name)
+                        .map_err(|e| e.to_string())
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| match result {
+                Ok(summary) => {
+                    view.settings.voicemeeter_mode = true;
+                    view.save_user_settings();
+                    flush_mixer_state(&view.service, &default_state_path());
+                    view.sync_from_service(cx);
+                    // Re-seed an open Setup Wizard so Steps 1-2 show the imported devices
+                    // instead of re-applying the pre-import defaults on finish.
+                    if let Some(prev) = view.onboarding.take() {
+                        let mut wiz = OnboardingState::new(
+                            &view.devices,
+                            &view.state,
+                            view.prefs.ui_mode,
+                            &view.settings,
+                        );
+                        wiz.step = prev.step;
+                        wiz.select_path(prev.path);
+                        view.onboarding = Some(wiz);
+                    }
+                    let mut msg = if summary.unmatched_devices.is_empty() {
+                        format!(
+                            "Imported {} strips & {} buses · {} devices matched (\"{}\")",
+                            summary.strips_imported,
+                            summary.buses_imported,
+                            summary.matched_devices,
+                            summary.profile_name,
+                        )
+                    } else {
+                        format!(
+                            "Imported {} strips & {} buses · {} matched, {} offline (\"{}\")",
+                            summary.strips_imported,
+                            summary.buses_imported,
+                            summary.matched_devices,
+                            summary.unmatched_devices.len(),
+                            summary.profile_name,
+                        )
+                    };
+                    if !summary.mic_dsp_imported.is_empty() {
+                        msg += &format!(" · Mic DSP: {}", summary.mic_dsp_imported.join(", "));
+                    }
+                    if let Some(wired) = &summary.auto_wired_mic_output {
+                        msg += &format!(" · Mic {wired}");
+                    }
+                    if !summary.patch_insert_strips.is_empty() {
+                        msg += &format!(
+                            " · Patch Insert on {}: re-add those VSTs via Import VST Chain…",
+                            summary.patch_insert_strips.join(", ")
+                        );
+                    }
+                    view.push_toast(msg, ToastKind::Success, cx);
+                }
+                Err(err) => {
+                    view.push_toast(
+                        format!("Voicemeeter import failed: {err}"),
+                        ToastKind::Error,
+                        cx,
+                    );
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Opens the native OS file picker and imports the chosen Voicemeeter Banana / Potato `.xml`.
+    pub(crate) fn pick_and_import_voicemeeter_xml(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Select Voicemeeter Banana / Potato XML".into()),
+        });
+        cx.spawn(async move |this, cx| match rx.await {
+            Ok(Ok(Some(mut paths))) => {
+                if let Some(path) = paths.pop() {
+                    let _ = this.update(cx, |view, cx| view.import_voicemeeter_file(path, cx));
+                }
+            }
+            Ok(Err(err)) => {
+                let _ = this.update(cx, |view, cx| {
+                    view.push_toast(
+                        format!("Could not open file picker: {err}"),
+                        ToastKind::Error,
+                        cx,
+                    );
+                });
+            }
+            _ => {}
+        })
+        .detach();
+    }
+
+    /// The Mic strip, else the first channel (hotkey + import targets).
+    pub(crate) fn mic_or_first_channel_id(&self) -> Option<ChannelId> {
+        self.state
+            .channels
+            .iter()
+            .find(|c| c.kind == ChannelKind::Mic)
+            .or_else(|| self.state.channels.first())
+            .map(|c| c.id)
+    }
+
+    /// Picks a Cantabile / Wave Link / Light Host / JSON plugin chain (max 2 MiB) and appends
+    /// every plugin found in the scanned catalog onto `channel_id`, scanning first if needed.
+    pub(crate) fn pick_and_import_vst_chain(
+        &mut self,
+        channel_id: ChannelId,
+        cx: &mut Context<Self>,
+    ) {
+        let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Select Cantabile / Wave Link / Light Host plugin chain".into()),
+        });
+        let service = self.service.clone();
+        let catalog = self.plugin_catalog.clone().filter(|c| !c.is_empty());
+        let scan_dirs = self.settings.vst_scan_paths.clone();
+        let bg = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            let path = match rx.await {
+                Ok(Ok(Some(mut paths))) => match paths.pop() {
+                    Some(path) => path,
+                    None => return,
+                },
+                Ok(Err(err)) => {
+                    let _ = this.update(cx, |view, cx| {
+                        view.push_toast(
+                            format!("Could not open file picker: {err}"),
+                            ToastKind::Error,
+                            cx,
+                        );
+                    });
+                    return;
+                }
+                _ => return,
+            };
+            let result = bg
+                .spawn(async move {
+                    let read_err =
+                        |e: std::io::Error| format!("Could not read {}: {e}", path.display());
+                    if std::fs::metadata(&path).map_err(read_err)?.len()
+                        > MAX_VST_CHAIN_BYTES as u64
+                    {
+                        return Err("Plugin chain file is too large (max 2 MiB)".to_owned());
+                    }
+                    let content = std::fs::read_to_string(&path).map_err(read_err)?;
+                    let catalog = catalog.unwrap_or_else(|| {
+                        service.set_plugin_scan_dirs(scan_dirs.clone());
+                        let scanned = scan_plugins(&scan_dirs);
+                        service.set_plugin_catalog(scanned.clone());
+                        scanned
+                    });
+                    let file_name = path.file_name().and_then(|n| n.to_str());
+                    service
+                        .import_vst_chain(channel_id, &content, file_name, &catalog)
+                        .map(|summary| (summary, catalog))
+                        .map_err(|e| e.to_string())
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| match result {
+                Ok((summary, catalog)) => {
+                    view.plugin_catalog = Some(catalog);
+                    flush_mixer_state(&view.service, &default_state_path());
+                    view.sync_from_service(cx);
+                    let mut msg = format!(
+                        "Imported {} plugin(s) from {} onto {}",
+                        summary.matched_plugins.len(),
+                        summary.source_host,
+                        summary.channel_name
+                    );
+                    let missing = &summary.unmatched_plugins;
+                    if !missing.is_empty() {
+                        let shown: Vec<&str> = missing.iter().take(3).map(String::as_str).collect();
+                        msg += &format!(
+                            " · {} not found: {}{}",
+                            missing.len(),
+                            shown.join(", "),
+                            if missing.len() > 3 { "…" } else { "" }
+                        );
+                    }
+                    let kind = if summary.matched_plugins.is_empty() {
+                        ToastKind::Info
+                    } else {
+                        ToastKind::Success
+                    };
+                    view.push_toast(msg, kind, cx);
+                }
+                Err(err) => view.push_toast(
+                    format!("VST chain import failed: {err}"),
+                    ToastKind::Error,
+                    cx,
+                ),
+            });
+        })
+        .detach();
+    }
+
     fn refresh_devices_quiet(&mut self) {
         if let Ok(devices) = self.service.list_devices() {
             self.devices = devices;
@@ -645,6 +1000,7 @@ impl MixerView {
     }
 
     pub(crate) fn refresh_devices(&mut self, cx: &mut Context<Self>) {
+        self.detected_voicemeeter_xmls = detect_voicemeeter_xml_paths();
         match self.service.list_devices() {
             Ok(devices) => {
                 self.devices = devices;
@@ -713,6 +1069,71 @@ impl MixerView {
             .find(|m| m.channel_id == id)
             .map(|m| m.reading)
             .unwrap_or_default()
+    }
+
+    pub(crate) fn reading_for_custom_mix(&self, id: MixId) -> MeterReading {
+        self.meters
+            .custom_mix_meters
+            .iter()
+            .find(|m| m.mix_id == id)
+            .map(|m| m.reading)
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn reading_for_recording_source(&self, source: RecordingSource) -> MeterReading {
+        match source {
+            RecordingSource::Monitor => self.meters.monitor_master,
+            RecordingSource::Stream => self.meters.stream_master,
+            RecordingSource::Both => {
+                let a = self.meters.monitor_master;
+                let b = self.meters.stream_master;
+                MeterReading {
+                    peak_left_db: a.peak_left_db.max(b.peak_left_db),
+                    peak_right_db: a.peak_right_db.max(b.peak_right_db),
+                    rms_left_db: a.rms_left_db.max(b.rms_left_db),
+                    rms_right_db: a.rms_right_db.max(b.rms_right_db),
+                    clipping: a.clipping || b.clipping,
+                    gate_open: a.gate_open || b.gate_open,
+                    comp_gain_reduction_db: a.comp_gain_reduction_db.min(b.comp_gain_reduction_db),
+                }
+            }
+            RecordingSource::Custom { id } => self.reading_for_custom_mix(id),
+        }
+    }
+
+    /// Resolves `self.record_source`, falling back to `Stream` if a targeted custom mix was deleted.
+    pub(crate) fn effective_record_source(&self) -> RecordingSource {
+        match self.record_source {
+            RecordingSource::Custom { id }
+                if !self.state.custom_mixes.iter().any(|m| m.id == id) =>
+            {
+                RecordingSource::Stream
+            }
+            other => other,
+        }
+    }
+
+    fn update_peak_holds(&mut self, snap: &MeterSnapshot) {
+        for ch in &snap.channels {
+            let peak = ch.reading.peak_left_db.max(ch.reading.peak_right_db);
+            let entry = self
+                .channel_peak_hold
+                .entry(ch.channel_id)
+                .or_insert(MIN_GAIN_DB);
+            if peak > *entry {
+                *entry = peak;
+            }
+            if ch.reading.clipping {
+                let cnt = self.channel_clips.entry(ch.channel_id).or_insert(0);
+                *cnt = cnt.saturating_add(1);
+            }
+        }
+    }
+
+    pub(crate) fn reset_channel_peak_hold(&mut self, id: ChannelId, cx: &mut Context<Self>) {
+        self.channel_peak_hold.insert(id, MIN_GAIN_DB);
+        self.channel_clips.insert(id, 0);
+        cx.notify();
     }
 
     pub(crate) fn devices_in(&self, direction: AudioDirection) -> Vec<AudioDeviceInfo> {
@@ -870,6 +1291,22 @@ impl MixerView {
         cx.notify();
     }
 
+    pub(crate) fn commit_channel_rename(&mut self, id: ChannelId, cx: &mut Context<Self>) {
+        let name = self.rename_draft.trim().to_owned();
+        if name.is_empty() {
+            self.push_toast("Channel name must not be empty", ToastKind::Error, cx);
+            return;
+        }
+        let res = self.service.rename_channel(id, &name);
+        if self.commit(res, cx).is_some() {
+            self.focused_field = None;
+            if matches!(self.popover, Some((PopoverKind::ChannelMenu(_), _))) {
+                self.popover = None;
+            }
+            cx.notify();
+        }
+    }
+
     pub(crate) fn set_channel_source(
         &mut self,
         id: ChannelId,
@@ -1006,6 +1443,25 @@ impl MixerView {
         self.commit(res, cx);
     }
 
+    /// Matrix column-0 mute: silences the channel in both My Mix and Stream Mix (or restores both).
+    pub(crate) fn toggle_channel_mute_all(&mut self, id: ChannelId, cx: &mut Context<Self>) {
+        let Some(mute) = self
+            .channel(id)
+            .map(|c| !(c.monitor_muted && c.stream_muted))
+        else {
+            return;
+        };
+        let res = self.service.update_channel(
+            id,
+            ChannelPatch {
+                monitor_muted: Some(mute),
+                stream_muted: Some(mute),
+                ..Default::default()
+            },
+        );
+        self.commit(res, cx);
+    }
+
     pub(crate) fn toggle_channel_link(&mut self, id: ChannelId, cx: &mut Context<Self>) {
         let res = self.service.toggle_channel_link(id);
         self.commit(res, cx);
@@ -1028,6 +1484,53 @@ impl MixerView {
         cx: &mut Context<Self>,
     ) {
         let res = self.service.set_channel_input_mode(id, mode);
+        self.commit(res, cx);
+    }
+
+    pub(crate) fn toggle_channel_phase(&mut self, id: ChannelId, cx: &mut Context<Self>) {
+        let next = self
+            .state
+            .channels
+            .iter()
+            .find(|c| c.id == id)
+            .map(|c| !c.phase_invert)
+            .unwrap_or(false);
+        let res = self.service.update_channel(
+            id,
+            ChannelPatch {
+                phase_invert: Some(next),
+                ..ChannelPatch::default()
+            },
+        );
+        self.commit(res, cx);
+    }
+
+    pub(crate) fn set_channel_input_trim(
+        &mut self,
+        id: ChannelId,
+        trim_db: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let clamped = trim_db.clamp(MIN_INPUT_TRIM_DB, MAX_INPUT_TRIM_DB);
+        let res = self.service.update_channel(
+            id,
+            ChannelPatch {
+                input_gain_db: Some(clamped),
+                ..ChannelPatch::default()
+            },
+        );
+        self.commit(res, cx);
+    }
+
+    pub(crate) fn set_channel_pan(&mut self, id: ChannelId, pan: f32, cx: &mut Context<Self>) {
+        let clamped = pan.clamp(-1.0, 1.0);
+        let res = self.service.update_channel(
+            id,
+            ChannelPatch {
+                pan: Some(clamped),
+                ..ChannelPatch::default()
+            },
+        );
         self.commit(res, cx);
     }
 
@@ -1062,6 +1565,56 @@ impl MixerView {
 
     pub(crate) fn toggle_fx_bypass(&mut self, id: ChannelId, cx: &mut Context<Self>) {
         self.mutate_channel_dsp(id, |d| d.dsp_bypass = !d.dsp_bypass, cx);
+    }
+
+    pub(crate) fn set_builtin_effect_enabled(
+        &mut self,
+        id: ChannelId,
+        kind: BuiltinEffectKind,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if kind == BuiltinEffectKind::ToneAndPan {
+            if let Some(mut pan) = self.channel(id).map(|c| c.intellipan) {
+                pan.enabled = enabled;
+                self.set_intellipan(id, pan, cx);
+                if enabled && self.channel(id).is_some_and(|c| c.dsp_chain.dsp_bypass) {
+                    self.mutate_channel_dsp(id, |d| d.dsp_bypass = false, cx);
+                }
+            }
+            return;
+        }
+        self.mutate_channel_dsp(
+            id,
+            |d| {
+                match kind {
+                    BuiltinEffectKind::AntiFeedback => d.anti_feedback.enabled = enabled,
+                    BuiltinEffectKind::RnNoise => d.noise_suppression.enabled = enabled,
+                    BuiltinEffectKind::Eq => {
+                        d.eq.enabled = enabled;
+                        if !enabled {
+                            d.eq.high_pass.enabled = false;
+                        }
+                    }
+                    BuiltinEffectKind::DeEsser => d.de_esser.enabled = enabled,
+                    BuiltinEffectKind::NoiseGate => d.noise_gate.enabled = enabled,
+                    BuiltinEffectKind::Compressor => d.compressor.enabled = enabled,
+                    BuiltinEffectKind::Limiter => d.limiter.enabled = enabled,
+                    BuiltinEffectKind::Spatial3D => {
+                        d.spatial.mode = if enabled {
+                            SpatialMode::Spatial3D
+                        } else {
+                            SpatialMode::Off
+                        };
+                    }
+                    BuiltinEffectKind::ToneAndPan => {}
+                }
+                if enabled {
+                    d.dsp_bypass = false;
+                }
+            },
+            cx,
+        );
     }
 
     pub(crate) fn apply_voice_preset(
@@ -1143,10 +1696,21 @@ impl MixerView {
         cx: &mut Context<Self>,
     ) {
         let name = plugin.name.clone();
-        let res = self.service.add_channel_plugin(id, plugin);
-        if self.commit(res, cx).is_some() {
-            self.push_toast(format!("Loaded {name}"), ToastKind::Success, cx);
-        }
+        let service = self.service.clone();
+        let bg = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            let res = bg
+                .spawn(async move { service.add_channel_plugin(id, plugin) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.sync_from_service(cx);
+                match res {
+                    Ok(_) => view.push_toast(format!("Loaded {name}"), ToastKind::Success, cx),
+                    Err(err) => view.push_toast(err.to_string(), ToastKind::Error, cx),
+                }
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn toggle_channel_plugin(
@@ -1155,8 +1719,20 @@ impl MixerView {
         slot_id: Uuid,
         cx: &mut Context<Self>,
     ) {
-        let res = self.service.toggle_channel_plugin(ch_id, slot_id);
-        self.commit(res, cx);
+        let service = self.service.clone();
+        let bg = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            let res = bg
+                .spawn(async move { service.toggle_channel_plugin(ch_id, slot_id) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.sync_from_service(cx);
+                if let Err(err) = res {
+                    view.push_toast(err.to_string(), ToastKind::Error, cx);
+                }
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn remove_channel_plugin(
@@ -1165,29 +1741,48 @@ impl MixerView {
         slot_id: Uuid,
         cx: &mut Context<Self>,
     ) {
-        let res = self.service.remove_channel_plugin(ch_id, slot_id);
-        self.commit(res, cx);
+        let service = self.service.clone();
+        let bg = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            let res = bg
+                .spawn(async move { service.remove_channel_plugin(ch_id, slot_id) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.sync_from_service(cx);
+                if let Err(err) = res {
+                    view.push_toast(err.to_string(), ToastKind::Error, cx);
+                }
+            });
+        })
+        .detach();
     }
 
-    pub(crate) fn move_channel_plugin(
+    pub(crate) fn reorder_channel_plugin_to(
         &mut self,
         ch_id: ChannelId,
-        slot_id: Uuid,
-        delta: isize,
+        dragged: Uuid,
+        target: Uuid,
         cx: &mut Context<Self>,
     ) {
         let Some(ch) = self.channel(ch_id) else {
             return;
         };
         let mut ids: Vec<Uuid> = ch.plugins.iter().map(|p| p.slot_id).collect();
-        let Some(pos) = ids.iter().position(|id| *id == slot_id) else {
-            return;
-        };
-        let target = (pos as isize + delta).clamp(0, ids.len().saturating_sub(1) as isize) as usize;
-        if target != pos {
-            ids.swap(pos, target);
-            let res = self.service.reorder_channel_plugins(ch_id, &ids);
-            self.commit(res, cx);
+        if reorder_slice_item(&mut ids, &dragged, &target) {
+            let service = self.service.clone();
+            let bg = cx.background_executor().clone();
+            cx.spawn(async move |this, cx| {
+                let res = bg
+                    .spawn(async move { service.reorder_channel_plugins(ch_id, &ids) })
+                    .await;
+                let _ = this.update(cx, |view, cx| {
+                    view.sync_from_service(cx);
+                    if let Err(err) = res {
+                        view.push_toast(err.to_string(), ToastKind::Error, cx);
+                    }
+                });
+            })
+            .detach();
         }
     }
 
@@ -1197,9 +1792,20 @@ impl MixerView {
         slot_id: Uuid,
         cx: &mut Context<Self>,
     ) {
-        if let Err(err) = self.service.open_plugin_editor(ch_id, slot_id) {
-            self.push_toast(err.to_string(), ToastKind::Error, cx);
-        }
+        let service = self.service.clone();
+        let bg = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            let res = bg
+                .spawn(async move { service.open_plugin_editor(ch_id, slot_id) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.sync_from_service(cx);
+                if let Err(err) = res {
+                    view.push_toast(err.to_string(), ToastKind::Error, cx);
+                }
+            });
+        })
+        .detach();
     }
 
     // --- Soundboard actions ---
@@ -1234,6 +1840,23 @@ impl MixerView {
                 pad.route_to_monitor = !pad.route_to_monitor;
             } else {
                 pad.route_to_stream = !pad.route_to_stream;
+            }
+            self.persist_sound_pads(pads, cx);
+        }
+    }
+
+    pub(crate) fn toggle_sound_pad_custom_mix(
+        &mut self,
+        id: &str,
+        mix_id: MixId,
+        cx: &mut Context<Self>,
+    ) {
+        let mut pads = self.sound_pads.clone();
+        if let Some(pad) = pads.iter_mut().find(|p| p.id == id) {
+            if let Some(pos) = pad.custom_mix_ids.iter().position(|&m| m == mix_id) {
+                pad.custom_mix_ids.remove(pos);
+            } else {
+                pad.custom_mix_ids.push(mix_id);
             }
             self.persist_sound_pads(pads, cx);
         }
@@ -1324,7 +1947,74 @@ impl MixerView {
         if self.commit(res, cx).is_some() {
             self.new_mix_name_draft.clear();
             self.blur_text_field(cx);
+            if matches!(self.popover, Some((PopoverKind::AddMix, _))) {
+                self.popover = None;
+            }
             self.push_toast(format!("Created mix {name}"), ToastKind::Success, cx);
+        }
+    }
+
+    pub(crate) fn rename_builtin_mix(
+        &mut self,
+        bus: OutputBus,
+        name: String,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let res = self.service.rename_builtin_mix(bus, name);
+        self.commit(res, cx).is_some()
+    }
+
+    pub(crate) fn set_builtin_mix_visible(
+        &mut self,
+        bus: OutputBus,
+        visible: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let label = match bus {
+            OutputBus::Monitor => self.state.master.monitor_display_name().to_owned(),
+            OutputBus::Stream => self.state.master.stream_display_name().to_owned(),
+        };
+        let res = self.service.set_builtin_mix_visible(bus, visible);
+        if self.commit(res, cx).is_some() {
+            let msg = if visible {
+                format!("Restored {label}")
+            } else {
+                format!("Removed {label}")
+            };
+            self.push_toast(msg, ToastKind::Info, cx);
+        }
+    }
+
+    pub(crate) fn commit_mix_popover_rename(
+        &mut self,
+        target: MatrixMixTarget,
+        cx: &mut Context<Self>,
+    ) {
+        let name = self.rename_draft.trim().to_owned();
+        if name.is_empty() {
+            self.push_toast("Mix name must not be empty", ToastKind::Error, cx);
+            return;
+        }
+        let ok = match target {
+            MatrixMixTarget::Monitor => self.rename_builtin_mix(OutputBus::Monitor, name, cx),
+            MatrixMixTarget::Stream => self.rename_builtin_mix(OutputBus::Stream, name, cx),
+            MatrixMixTarget::Custom(id) => {
+                let res = self.service.update_mix(
+                    id,
+                    CustomMixPatch {
+                        name: Some(name),
+                        ..Default::default()
+                    },
+                );
+                self.commit(res, cx).is_some()
+            }
+        };
+        if ok {
+            self.focused_field = None;
+            if matches!(self.popover, Some((PopoverKind::MixMenu(_), _))) {
+                self.popover = None;
+            }
+            cx.notify();
         }
     }
 
@@ -1358,6 +2048,26 @@ impl MixerView {
             },
         );
         self.commit(res, cx);
+    }
+
+    pub(crate) fn custom_mix_slider_input(
+        &mut self,
+        id: MixId,
+        input: SliderInput,
+        cx: &mut Context<Self>,
+    ) {
+        let current = self
+            .state
+            .custom_mixes
+            .iter()
+            .find(|m| m.id == id)
+            .map_or(0.0, |m| m.gain_db);
+        let next = match input {
+            SliderInput::Set(r) => ratio_to_gain_db(r),
+            SliderInput::Step(d) => ((current.max(-60.0) + d) * 10.0).round() / 10.0,
+            SliderInput::Reset => 0.0,
+        };
+        self.set_custom_mix_gain(id, next, cx);
     }
 
     pub(crate) fn toggle_custom_mix_mute(&mut self, id: MixId, cx: &mut Context<Self>) {
@@ -1403,6 +2113,32 @@ impl MixerView {
         }
     }
 
+    pub(crate) fn reorder_mix_column_to(
+        &mut self,
+        dragged: MixColumnId,
+        target: MixColumnId,
+        cx: &mut Context<Self>,
+    ) {
+        let mut cols = self.state.ordered_visible_mix_columns();
+        if reorder_slice_item(&mut cols, &dragged, &target) {
+            let res = self.service.reorder_mixes(cols);
+            self.commit(res, cx);
+        }
+    }
+
+    pub(crate) fn reorder_channel_to(
+        &mut self,
+        dragged: ChannelId,
+        target: ChannelId,
+        cx: &mut Context<Self>,
+    ) {
+        let mut ids: Vec<ChannelId> = self.state.channels.iter().map(|c| c.id).collect();
+        if reorder_slice_item(&mut ids, &dragged, &target) {
+            let res = self.service.reorder_channels(ids);
+            self.commit(res, cx);
+        }
+    }
+
     pub(crate) fn toggle_channel_custom_mix(
         &mut self,
         ch_id: ChannelId,
@@ -1413,6 +2149,47 @@ impl MixerView {
         let res = self
             .service
             .set_channel_mix_send(ch_id, mix_id, None, None, Some(routed));
+        self.commit(res, cx);
+    }
+
+    fn custom_send(&self, ch_id: ChannelId, mix_id: MixId) -> Option<ChannelMixSend> {
+        self.channel(ch_id)?
+            .custom_sends
+            .iter()
+            .find(|s| s.mix_id == mix_id)
+            .cloned()
+    }
+
+    pub(crate) fn custom_send_slider_input(
+        &mut self,
+        ch_id: ChannelId,
+        mix_id: MixId,
+        input: SliderInput,
+        cx: &mut Context<Self>,
+    ) {
+        let current = self.custom_send(ch_id, mix_id).map_or(0.0, |s| s.gain_db);
+        let db = match input {
+            SliderInput::Set(r) => ratio_to_gain_db(r),
+            SliderInput::Step(d) => ((current.max(-60.0) + d) * 10.0).round() / 10.0,
+            SliderInput::Reset => 0.0,
+        };
+        let db = db.clamp(MIN_GAIN_DB, MAX_GAIN_DB);
+        let res = self
+            .service
+            .set_channel_mix_send(ch_id, mix_id, Some(db), None, None);
+        self.commit(res, cx);
+    }
+
+    pub(crate) fn toggle_custom_send_mute(
+        &mut self,
+        ch_id: ChannelId,
+        mix_id: MixId,
+        cx: &mut Context<Self>,
+    ) {
+        let muted = self.custom_send(ch_id, mix_id).is_some_and(|s| s.muted);
+        let res = self
+            .service
+            .set_channel_mix_send(ch_id, mix_id, None, Some(!muted), None);
         self.commit(res, cx);
     }
 
@@ -1482,6 +2259,141 @@ impl MixerView {
         }
     }
 
+    /// True when the engine captures System Audio via endpoint loopback (no echo of isolated apps).
+    pub(crate) fn system_loopback_is_isolated(&self) -> bool {
+        system_loopback_isolated(&self.devices, &self.state)
+    }
+
+    pub(crate) fn system_loopback_echo_risk(&self) -> bool {
+        system_loopback_echo_risk(&self.devices, &self.state)
+    }
+
+    /// Pins My Mix (A1) to real speakers/headphones, then makes `sink_id` the Windows default
+    /// so System Audio is captured from that sink alone and isolated apps never echo into it.
+    pub(crate) fn isolate_system_audio(
+        &mut self,
+        sink_id: String,
+        sink_name: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(my_mix) = my_mix_target_for_isolation(&self.devices, &self.state, &sink_id) else {
+            self.push_toast(
+                "Pick your headphones/speakers for My Mix first before isolating System Audio.",
+                ToastKind::Error,
+                cx,
+            );
+            return;
+        };
+        if self.state.master.monitor.output_device_id.as_deref() != Some(my_mix.as_str()) {
+            let res = self.service.update_banana_bus(
+                BananaBus::A1,
+                BusPatch {
+                    output_device_id: Some(my_mix),
+                    ..Default::default()
+                },
+            );
+            if self.commit(res, cx).is_none() {
+                return;
+            }
+        }
+        self.set_windows_default_output(sink_id, cx, move |view, cx| {
+            view.route_system_audio_to_my_mix(cx);
+            view.push_toast(
+                format!(
+                    "System Audio isolated via {sink_name}. Isolated apps like Discord won't echo."
+                ),
+                ToastKind::Success,
+                cx,
+            );
+        });
+    }
+
+    /// Moves the Windows default back to physical speakers/headphones (System Audio unisolated).
+    pub(crate) fn restore_physical_windows_default(&mut self, cx: &mut Context<Self>) {
+        let Some((id, name)) = physical_restore_target(&self.devices, &self.state)
+            .map(|d| (d.id.clone(), d.name.clone()))
+        else {
+            self.push_toast(
+                "No physical speakers or headphones found to restore as the Windows default.",
+                ToastKind::Error,
+                cx,
+            );
+            return;
+        };
+        self.set_windows_default_output(id, cx, move |view, cx| {
+            view.push_toast(
+                format!("Windows default output restored to {name}."),
+                ToastKind::Info,
+                cx,
+            );
+        });
+    }
+
+    /// Switches the Windows default playback device off the UI thread (COM runs on an MTA
+    /// helper inside the backend), then refreshes devices and runs `done` on success.
+    fn set_windows_default_output(
+        &mut self,
+        device_id: String,
+        cx: &mut Context<Self>,
+        done: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
+    ) {
+        let audio = self.audio.clone();
+        let target_id = device_id.clone();
+        let bg = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            let result = bg
+                .spawn(async move {
+                    audio
+                        .set_default_playback_endpoint(&device_id)
+                        .and_then(|()| audio.list_devices())
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| match result {
+                Ok(devices) => {
+                    view.devices = devices;
+                    let _ = view.service.clear_isolated_apps_on_device(&target_id);
+                    view.state = view.service.state_snapshot();
+                    done(view, cx);
+                    cx.notify();
+                }
+                Err(err) => view.push_toast(
+                    format!("Couldn't change the Windows default output: {err}"),
+                    ToastKind::Error,
+                    cx,
+                ),
+            });
+        })
+        .detach();
+    }
+
+    /// Makes sure a System Audio channel exists and is heard on My Mix.
+    fn route_system_audio_to_my_mix(&mut self, cx: &mut Context<Self>) {
+        let channels = &self.state.channels;
+        let existing = channels
+            .iter()
+            .find(|c| c.source == AudioSource::DefaultSystemLoopback)
+            .or_else(|| channels.iter().find(|c| c.kind == ChannelKind::System))
+            .map(|c| c.id);
+        let Some(id) = existing else {
+            self.add_channel_with_source(
+                "System",
+                ChannelKind::System,
+                AudioSource::DefaultSystemLoopback,
+                cx,
+            );
+            return;
+        };
+        let res = self.service.update_channel(
+            id,
+            ChannelPatch {
+                source: Some(AudioSource::DefaultSystemLoopback),
+                route_to_monitor: Some(true),
+                ..Default::default()
+            },
+        );
+        self.commit(res, cx);
+    }
+
     // --- Master bus actions ---
 
     pub(crate) fn set_bus_gain(&mut self, bus: BananaBus, gain_db: f32, cx: &mut Context<Self>) {
@@ -1547,6 +2459,11 @@ impl MixerView {
         self.commit(res, cx);
     }
 
+    pub(crate) fn set_audition_target(&mut self, target: AuditionTarget, cx: &mut Context<Self>) {
+        let res = self.service.set_audition_target(target);
+        self.commit(res, cx);
+    }
+
     pub(crate) fn set_dual_output_mode(&mut self, mode: DualOutputMode, cx: &mut Context<Self>) {
         let res = self.service.set_dual_output_mode(mode);
         if self.commit(res, cx).is_some() {
@@ -1580,9 +2497,9 @@ impl MixerView {
         }
     }
 
-    pub(crate) fn set_horizontal_mixer(&mut self, horizontal: bool, cx: &mut Context<Self>) {
-        if self.settings.horizontal_mixer != horizontal {
-            self.settings.horizontal_mixer = horizontal;
+    pub(crate) fn set_mixer_layout(&mut self, layout: MixerLayout, cx: &mut Context<Self>) {
+        if self.settings.effective_mixer_layout() != layout {
+            self.settings.set_mixer_layout(layout);
             self.save_user_settings();
             cx.notify();
         }
@@ -1702,7 +2619,10 @@ impl MixerView {
         let res = if self.recorder.is_recording {
             self.service.stop_recording()
         } else {
-            self.service.start_recording(self.record_source)
+            let src = self.effective_record_source();
+            self.record_source = src;
+            self.service
+                .start_recording_source(src, self.record_bit_depth)
         };
         if let Some(status) = self.commit(res, cx) {
             if !status.is_recording {
@@ -1737,9 +2657,16 @@ impl MixerView {
         }));
     }
 
-    pub(crate) fn set_record_source(&mut self, bus: OutputBus, cx: &mut Context<Self>) {
+    pub(crate) fn set_record_source(&mut self, source: RecordingSource, cx: &mut Context<Self>) {
         if !self.recorder.is_recording {
-            self.record_source = bus;
+            self.record_source = source;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn set_record_bit_depth(&mut self, depth: WavBitDepth, cx: &mut Context<Self>) {
+        if !self.recorder.is_recording {
+            self.record_bit_depth = depth;
             cx.notify();
         }
     }
@@ -1921,14 +2848,7 @@ impl MixerView {
     pub(crate) fn handle_global_hotkey(&mut self, action: HotkeyAction, cx: &mut Context<Self>) {
         match action {
             HotkeyAction::ToggleMicMute => {
-                let target = self
-                    .state
-                    .channels
-                    .iter()
-                    .find(|c| c.kind == ChannelKind::Mic)
-                    .or_else(|| self.state.channels.first())
-                    .map(|c| c.id);
-                if let Some(id) = target {
+                if let Some(id) = self.mic_or_first_channel_id() {
                     self.toggle_channel_mute(id, OutputBus::Stream, cx);
                 }
             }
@@ -2048,6 +2968,44 @@ impl MixerView {
         cx: &mut Context<Self>,
     ) {
         let needs_apps = matches!(kind, PopoverKind::ChannelSource(_) | PopoverKind::Add);
+        self.focused_field = None;
+        match &kind {
+            PopoverKind::ChannelMenu(id) => {
+                self.rename_draft = self
+                    .channel(*id)
+                    .map(|c| c.name.clone())
+                    .unwrap_or_default();
+            }
+            PopoverKind::MixMenu(target) => {
+                self.rename_draft = match target {
+                    MatrixMixTarget::Monitor => self.state.master.monitor_display_name().to_owned(),
+                    MatrixMixTarget::Stream => self.state.master.stream_display_name().to_owned(),
+                    MatrixMixTarget::Custom(id) => self
+                        .state
+                        .custom_mixes
+                        .iter()
+                        .find(|m| m.id == *id)
+                        .map(|m| m.name.clone())
+                        .unwrap_or_default(),
+                };
+            }
+            PopoverKind::AddMix => {
+                self.new_mix_name_draft.clear();
+                self.focused_field = Some(TextFieldId::NewMixName);
+            }
+            PopoverKind::ChannelEffects(id) => {
+                self.selected_channel = Some(*id);
+                self.plugin_search.clear();
+                if self.plugin_catalog.is_none()
+                    && !self.scanning_plugins
+                    && !self.plugin_auto_scanned
+                {
+                    self.plugin_auto_scanned = true;
+                    self.scan_plugins_async(cx);
+                }
+            }
+            _ => {}
+        }
         self.popover = Some((kind, at));
         self.popover_nonce = self.popover_nonce.wrapping_add(1);
         self.reset_popover_scroll();
@@ -2059,8 +3017,19 @@ impl MixerView {
     }
 
     pub(crate) fn close_popover(&mut self, cx: &mut Context<Self>) {
-        if self.popover.take().is_some() {
-            if self.focused_field == Some(TextFieldId::SourceSearch) {
+        if let Some((closed, _)) = self.popover.take() {
+            if matches!(
+                self.focused_field,
+                Some(
+                    TextFieldId::SourceSearch
+                        | TextFieldId::PluginSearch
+                        | TextFieldId::NewMixName
+                        | TextFieldId::MixRename(_)
+                        | TextFieldId::BuiltinMixRename(_)
+                )
+            ) || (matches!(closed, PopoverKind::ChannelMenu(_))
+                && matches!(self.focused_field, Some(TextFieldId::ChannelRename(_))))
+            {
                 self.focused_field = None;
             }
             cx.notify();
@@ -2123,7 +3092,9 @@ impl MixerView {
         match field {
             TextFieldId::SourceSearch => &mut self.source_search,
             TextFieldId::PluginSearch => &mut self.plugin_search,
-            TextFieldId::ChannelRename(_) | TextFieldId::MixRename(_) => &mut self.rename_draft,
+            TextFieldId::ChannelRename(_)
+            | TextFieldId::MixRename(_)
+            | TextFieldId::BuiltinMixRename(_) => &mut self.rename_draft,
             TextFieldId::PadName => &mut self.pad_name_draft,
             TextFieldId::PadPath => &mut self.pad_path_draft,
             TextFieldId::NewMixName => &mut self.new_mix_name_draft,
@@ -2142,7 +3113,17 @@ impl MixerView {
 
         if key.eq_ignore_ascii_case("escape") {
             self.focused_field = None;
-            if field == TextFieldId::SourceSearch {
+            if self.popover.is_some()
+                && matches!(
+                    field,
+                    TextFieldId::SourceSearch
+                        | TextFieldId::PluginSearch
+                        | TextFieldId::NewMixName
+                        | TextFieldId::ChannelRename(_)
+                        | TextFieldId::MixRename(_)
+                        | TextFieldId::BuiltinMixRename(_)
+                )
+            {
                 self.popover = None;
             }
             cx.notify();
@@ -2151,26 +3132,32 @@ impl MixerView {
         if key.eq_ignore_ascii_case("enter") {
             match field {
                 TextFieldId::ChannelRename(id) => {
-                    let name = self.rename_draft.trim().to_owned();
-                    self.focused_field = None;
-                    if !name.is_empty() {
-                        let res = self.service.rename_channel(id, &name);
-                        self.commit(res, cx);
-                    }
+                    self.commit_channel_rename(id, cx);
                 }
                 TextFieldId::MixRename(id) => {
-                    let name = self.rename_draft.trim().to_owned();
-                    self.focused_field = None;
-                    if !name.is_empty() {
-                        let res = self.service.update_mix(
-                            id,
-                            CustomMixPatch {
-                                name: Some(name),
-                                ..Default::default()
-                            },
-                        );
-                        self.commit(res, cx);
+                    if matches!(self.popover, Some((PopoverKind::MixMenu(_), _))) {
+                        self.commit_mix_popover_rename(MatrixMixTarget::Custom(id), cx);
+                    } else {
+                        let name = self.rename_draft.trim().to_owned();
+                        self.focused_field = None;
+                        if !name.is_empty() {
+                            let res = self.service.update_mix(
+                                id,
+                                CustomMixPatch {
+                                    name: Some(name),
+                                    ..Default::default()
+                                },
+                            );
+                            self.commit(res, cx);
+                        }
                     }
+                }
+                TextFieldId::BuiltinMixRename(bus) => {
+                    let target = match bus {
+                        OutputBus::Monitor => MatrixMixTarget::Monitor,
+                        OutputBus::Stream => MatrixMixTarget::Stream,
+                    };
+                    self.commit_mix_popover_rename(target, cx);
                 }
                 TextFieldId::NewMixName => self.create_mix_from_draft(cx),
                 TextFieldId::PadName => self.focus_text_field(TextFieldId::PadPath, cx),
@@ -2349,6 +3336,114 @@ impl MixerView {
     }
 }
 
+/// Moves `dragged` directly onto `target`'s index in `items`, shifting intervening elements
+/// smoothly (standard drag-and-drop list permutation). Returns `false` if no change occurred.
+pub(crate) fn reorder_slice_item<T: PartialEq>(
+    items: &mut Vec<T>,
+    dragged: &T,
+    target: &T,
+) -> bool {
+    if dragged == target {
+        return false;
+    }
+    let Some(from) = items.iter().position(|x| x == dragged) else {
+        return false;
+    };
+    let Some(to) = items.iter().position(|x| x == target) else {
+        return false;
+    };
+    let item = items.remove(from);
+    items.insert(to, item);
+    true
+}
+
+fn output_devices(devices: &[AudioDeviceInfo]) -> impl Iterator<Item = &AudioDeviceInfo> + Clone {
+    devices
+        .iter()
+        .filter(|d| d.direction == AudioDirection::Output)
+}
+
+/// The device My Mix (A1) really renders to: the pinned output while it exists, else the
+/// Windows default (mirrors the render engine's `open_primary` fallback).
+fn effective_my_mix_output<'a>(
+    devices: &'a [AudioDeviceInfo],
+    state: &MixerState,
+) -> Option<&'a AudioDeviceInfo> {
+    let pinned = state.master.monitor.output_device_id.as_deref();
+    output_devices(devices)
+        .find(|d| Some(d.id.as_str()) == pinned)
+        .or_else(|| output_devices(devices).find(|d| d.is_default))
+}
+
+/// Same rule as the engine's `choose_system_loopback_strategy`: endpoint loopback (isolated)
+/// only when the Windows default output is a different device than My Mix.
+pub(crate) fn system_loopback_isolated(devices: &[AudioDeviceInfo], state: &MixerState) -> bool {
+    let default = output_devices(devices).find(|d| d.is_default);
+    matches!(
+        (default, effective_my_mix_output(devices, state)),
+        (Some(def), Some(a1)) if def.id != a1.id
+    )
+}
+
+/// An audible System Audio channel on My Mix while unisolated re-captures every app.
+pub(crate) fn system_loopback_echo_risk(devices: &[AudioDeviceInfo], state: &MixerState) -> bool {
+    !system_loopback_isolated(devices, state)
+        && state.channels.iter().any(|c| {
+            c.source == AudioSource::DefaultSystemLoopback && c.route_to_monitor && !c.monitor_muted
+        })
+}
+
+/// Real speakers/headphones: the default physical output, else the first physical one.
+fn pick_physical_output(devices: &[AudioDeviceInfo]) -> Option<&AudioDeviceInfo> {
+    let physical = output_devices(devices).filter(|d| classify_virtual_sink(d).is_none());
+    physical
+        .clone()
+        .find(|d| d.is_default)
+        .or_else(|| physical.clone().next())
+}
+
+/// Where My Mix must be pinned before the Windows default moves to `sink_id`: the current
+/// pin when it exists and isn't the sink, else a physical output. `None` = no safe device.
+fn my_mix_target_for_isolation(
+    devices: &[AudioDeviceInfo],
+    state: &MixerState,
+    sink_id: &str,
+) -> Option<String> {
+    let pinned = state.master.monitor.output_device_id.as_deref();
+    output_devices(devices)
+        .find(|d| Some(d.id.as_str()) == pinned && d.id != sink_id)
+        .or_else(|| pick_physical_output(devices).filter(|d| d.id != sink_id))
+        .map(|d| d.id.clone())
+}
+
+/// Physical output to make the Windows default again: My Mix's pin when physical, else any.
+fn physical_restore_target<'a>(
+    devices: &'a [AudioDeviceInfo],
+    state: &MixerState,
+) -> Option<&'a AudioDeviceInfo> {
+    let pinned = state.master.monitor.output_device_id.as_deref();
+    output_devices(devices)
+        .find(|d| Some(d.id.as_str()) == pinned && classify_virtual_sink(d).is_none())
+        .or_else(|| pick_physical_output(devices))
+}
+
+fn voicemeeter_profile_name_for_path(path: &Path) -> String {
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .unwrap_or("");
+    if stem.is_empty()
+        || stem.eq_ignore_ascii_case("VoiceMeeterBananaDefault")
+        || stem.eq_ignore_ascii_case("VoiceMeeterDefault")
+        || stem.eq_ignore_ascii_case("VoiceMeeterPotatoDefault")
+    {
+        "Voicemeeter Import".to_owned()
+    } else {
+        stem.to_owned()
+    }
+}
+
 fn open_path_in_shell(dir: &Path, label: &str, view: &mut MixerView, cx: &mut Context<MixerView>) {
     let opener = if cfg!(windows) {
         "explorer"
@@ -2395,5 +3490,160 @@ mod tests {
             gpui_modifiers_to_hotkey_mask(&mods),
             HOTKEY_MOD_ALT | HOTKEY_MOD_CTRL | HOTKEY_MOD_SHIFT | HOTKEY_MOD_WIN
         );
+    }
+
+    #[test]
+    fn sidebar_auto_collapses_below_1360_and_honors_manual_override() {
+        // Auto mode (`None`): collapsed under 1360px, expanded at >= 1360px.
+        assert!(effective_sidebar_collapsed(None, 1280.0));
+        assert!(effective_sidebar_collapsed(None, 1359.5));
+        assert!(!effective_sidebar_collapsed(None, 1360.0));
+        assert!(!effective_sidebar_collapsed(None, 1920.0));
+        assert_eq!(effective_sidebar_width(None, 1280.0), SIDEBAR_COLLAPSED_PX);
+        assert_eq!(effective_sidebar_width(None, 1920.0), SIDEBAR_WIDTH_PX);
+
+        // Manual override always wins regardless of viewport width.
+        assert!(!effective_sidebar_collapsed(Some(false), 1280.0));
+        assert_eq!(
+            effective_sidebar_width(Some(false), 1280.0),
+            SIDEBAR_WIDTH_PX
+        );
+        assert!(effective_sidebar_collapsed(Some(true), 1920.0));
+        assert_eq!(
+            effective_sidebar_width(Some(true), 1920.0),
+            SIDEBAR_COLLAPSED_PX
+        );
+
+        // Non-finite width safely defaults to collapsed.
+        assert!(effective_sidebar_collapsed(None, f32::NAN));
+    }
+
+    fn out(id: &str, name: &str, is_default: bool) -> AudioDeviceInfo {
+        AudioDeviceInfo {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            direction: AudioDirection::Output,
+            is_default,
+            is_elgato_virtual: false,
+            sample_rate: 48_000,
+            channels: 2,
+        }
+    }
+
+    fn pin_my_mix(state: &mut MixerState, id: Option<&str>) {
+        state.master.monitor.output_device_id = id.map(str::to_owned);
+    }
+
+    #[test]
+    fn system_loopback_isolation_follows_default_vs_effective_my_mix() {
+        let mut state = MixerState::default_studio();
+        let mut devices = vec![
+            out("hp", "Headphones (Realtek)", true),
+            out("sys", "System (AudLink Virtual Audio)", false),
+        ];
+        // Unpinned My Mix follows the default: same endpoint, so not isolated.
+        assert!(!system_loopback_isolated(&devices, &state));
+        // Pinned to the default device: still the same endpoint.
+        pin_my_mix(&mut state, Some("hp"));
+        assert!(!system_loopback_isolated(&devices, &state));
+        // Default moved to the virtual sink while My Mix stays on headphones: isolated.
+        devices[0].is_default = false;
+        devices[1].is_default = true;
+        assert!(system_loopback_isolated(&devices, &state));
+        // A stale pin falls back to the default like the engine does: not isolated.
+        pin_my_mix(&mut state, Some("unplugged"));
+        assert!(!system_loopback_isolated(&devices, &state));
+    }
+
+    #[test]
+    fn echo_risk_needs_an_audible_system_channel_on_my_mix_while_unisolated() {
+        let mut state = MixerState::default_studio();
+        let devices = vec![out("hp", "Headphones", true)];
+        let sys = state
+            .channels
+            .iter()
+            .position(|c| c.source == AudioSource::DefaultSystemLoopback)
+            .expect("studio has a System channel");
+        state.channels[sys].route_to_monitor = false;
+        assert!(!system_loopback_echo_risk(&devices, &state));
+        state.channels[sys].route_to_monitor = true;
+        assert!(system_loopback_echo_risk(&devices, &state));
+        state.channels[sys].monitor_muted = true;
+        assert!(!system_loopback_echo_risk(&devices, &state));
+    }
+
+    #[test]
+    fn isolation_pins_my_mix_to_a_physical_output_and_never_to_the_sink() {
+        let mut state = MixerState::default_studio();
+        let devices = vec![
+            out("vm", "Voicemeeter Input (VB-Audio Voicemeeter VAIO)", false),
+            out("spk", "Speakers (Realtek)", true),
+            out("sys", "System (AudLink Virtual Audio)", false),
+        ];
+        // Unpinned: pick the default physical output.
+        assert_eq!(
+            my_mix_target_for_isolation(&devices, &state, "sys").as_deref(),
+            Some("spk")
+        );
+        // A deliberate pin elsewhere is kept.
+        pin_my_mix(&mut state, Some("vm"));
+        assert_eq!(
+            my_mix_target_for_isolation(&devices, &state, "sys").as_deref(),
+            Some("vm")
+        );
+        // Pinned to the sink itself would loop: fall back to physical.
+        pin_my_mix(&mut state, Some("sys"));
+        assert_eq!(
+            my_mix_target_for_isolation(&devices, &state, "sys").as_deref(),
+            Some("spk")
+        );
+        // Only virtual sinks present: refuse.
+        let virtual_only = vec![out("sys", "System (AudLink Virtual Audio)", true)];
+        pin_my_mix(&mut state, None);
+        assert_eq!(
+            my_mix_target_for_isolation(&virtual_only, &state, "sys"),
+            None
+        );
+    }
+
+    #[test]
+    fn restore_prefers_physical_my_mix_pin_then_any_physical_output() {
+        let mut state = MixerState::default_studio();
+        let devices = vec![
+            out("sys", "System (AudLink Virtual Audio)", true),
+            out("spk", "Speakers (Realtek)", false),
+            out("hp", "Headphones (USB)", false),
+        ];
+        assert_eq!(
+            physical_restore_target(&devices, &state).map(|d| d.id.as_str()),
+            Some("spk")
+        );
+        pin_my_mix(&mut state, Some("hp"));
+        assert_eq!(
+            physical_restore_target(&devices, &state).map(|d| d.id.as_str()),
+            Some("hp")
+        );
+        pin_my_mix(&mut state, Some("sys"));
+        assert_eq!(
+            physical_restore_target(&devices, &state).map(|d| d.id.as_str()),
+            Some("spk")
+        );
+    }
+
+    #[test]
+    fn reorder_slice_item_moves_forward_backward_and_ignores_noops() {
+        let mut items = vec![1, 2, 3, 4];
+        assert!(!reorder_slice_item(&mut items, &2, &2));
+        assert!(!reorder_slice_item(&mut items, &9, &2));
+        assert!(!reorder_slice_item(&mut items, &2, &9));
+        assert_eq!(items, vec![1, 2, 3, 4]);
+
+        // Dragging first item onto third shifts 2 and 3 left.
+        assert!(reorder_slice_item(&mut items, &1, &3));
+        assert_eq!(items, vec![2, 3, 1, 4]);
+
+        // Dragging last item onto first shifts everything right.
+        assert!(reorder_slice_item(&mut items, &4, &2));
+        assert_eq!(items, vec![4, 2, 3, 1]);
     }
 }

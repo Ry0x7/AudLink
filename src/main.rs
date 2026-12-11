@@ -22,9 +22,11 @@ use audlink::storage::{
     create_profile_repository, seed_default_profiles, InMemoryProfileRepository,
 };
 use audlink::system::settings::{default_settings_path, load_settings, UserSettings};
+use audlink::system::single_instance::{SingleInstanceGuard, SingleInstanceStatus};
 use audlink::system::state_store::{
-    default_profiles_dir, default_state_path, flush_mixer_state, load_mixer_state, restore_service,
-    spawn_autosave,
+    default_profiles_dir, default_state_path, flush_mixer_state, load_mixer_state,
+    mark_plugin_restore_done, plugin_sentinel_path, prepare_plugin_startup,
+    restore_deferred_plugins, restore_service, spawn_autosave,
 };
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -108,6 +110,28 @@ fn run() -> audlink::Result<()> {
     }
 
     init_tracing(&config.log_filter);
+    audlink::system::realtime::configure_process_realtime();
+
+    // On normal Windows GUI launches (no custom QA bind address), enforce single-instance
+    // so double-clicking audlink.exe wakes a tray-hidden instance instead of spawning a duplicate.
+    let (_single_instance_guard, activate_rx) =
+        if !config.headless && !env_is_set("AUDLINK_BIND_ADDR") {
+            match SingleInstanceGuard::acquire() {
+                Ok(SingleInstanceStatus::Primary { guard, activate_rx }) => {
+                    (Some(guard), Some(activate_rx))
+                }
+                Ok(SingleInstanceStatus::SecondarySignaled) => {
+                    info!("signaled already-running AudLink instance to activate; exiting");
+                    return Ok(());
+                }
+                Err(err) => {
+                    warn!("single-instance guard unavailable, continuing launch: {err}");
+                    (None, None)
+                }
+            }
+        } else {
+            (None, None)
+        };
 
     let settings = match load_settings(&default_settings_path()) {
         Ok(s) => s,
@@ -116,7 +140,8 @@ fn run() -> audlink::Result<()> {
             UserSettings::default()
         }
     };
-    let start_minimized = cli.minimized || settings.start_minimized;
+    // Manual double-clicks always show the main window; only `--minimized` (login Run key) hides to tray.
+    let start_minimized = cli.minimized;
 
     let audio = create_audio_backend(&config.audio_backend);
     let profiles_dir = config
@@ -164,25 +189,35 @@ fn run() -> audlink::Result<()> {
     };
 
     let state_path = default_state_path();
+    let sentinel_path = plugin_sentinel_path(&state_path);
     let saved = load_mixer_state(&state_path).unwrap_or_else(|err| {
         warn!("could not load saved mixer state, using defaults: {err}");
         None
     });
+    let mut safe_mode_warning: Option<String> = None;
+    let mut deferred_plugins = Vec::new();
     let service = match saved {
         Some(saved) => {
-            let service =
-                restore_service(sync_settings(saved.mixer), audio.clone(), profiles.clone())
-                    .or_else(|err| {
-                        warn!("discarding saved mixer state: {err}");
-                        MixerService::new(fresh_state(), audio.clone(), profiles.clone())
-                    })?;
+            let mut restored_mixer = sync_settings(saved.mixer);
+            let plan = prepare_plugin_startup(&mut restored_mixer, &state_path);
+            safe_mode_warning = plan.safe_mode_warning;
+            deferred_plugins = plan.deferred_plugins;
+            let service = restore_service(restored_mixer, audio.clone(), profiles.clone())
+                .or_else(|err| {
+                    warn!("discarding saved mixer state: {err}");
+                    deferred_plugins.clear();
+                    MixerService::new(fresh_state(), audio.clone(), profiles.clone())
+                })?;
             if let Err(err) = service.set_sound_pads(saved.sound_pads) {
                 warn!("could not restore soundboard pads: {err}");
             }
             info!(path = %state_path.display(), "restored saved mixer state");
             service
         }
-        None => MixerService::new(fresh_state(), audio.clone(), profiles)?,
+        None => {
+            mark_plugin_restore_done(&sentinel_path);
+            MixerService::new(fresh_state(), audio.clone(), profiles)?
+        }
     };
     let service = Arc::new(service);
     if !settings.vst_scan_paths.is_empty() {
@@ -192,7 +227,7 @@ fn run() -> audlink::Result<()> {
         warn!("mixer state autosave unavailable: {err}");
     }
 
-    let startup_error = match audio.start(&engine_cfg, &service.state_snapshot()) {
+    let audio_error = match audio.start(&engine_cfg, &service.state_snapshot()) {
         Ok(()) => {
             info!(
                 backend = audio.backend_name(),
@@ -208,6 +243,29 @@ fn run() -> audlink::Result<()> {
             Some(err.to_string())
         }
     };
+    let startup_error = match (safe_mode_warning, audio_error) {
+        (Some(safe_msg), Some(audio_msg)) => Some(format!("{safe_msg} ({audio_msg})")),
+        (safe_msg, audio_msg) => safe_msg.or(audio_msg),
+    };
+
+    // Load persisted enabled VST/CLAP plugins off the main thread after engine format is active,
+    // guarded per-slot by the crash sentinel so the GPUI window always opens immediately.
+    if !deferred_plugins.is_empty() {
+        let restore_service = service.clone();
+        let restore_sentinel = sentinel_path.clone();
+        if let Err(err) = thread::Builder::new()
+            .name("audlink-plugin-restore".to_owned())
+            .spawn(move || {
+                let _ = restore_deferred_plugins(
+                    &restore_service,
+                    &deferred_plugins,
+                    &restore_sentinel,
+                );
+            })
+        {
+            warn!("could not spawn deferred plugin restore thread: {err}");
+        }
+    }
 
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     let bind_addr = config.bind_addr;
@@ -259,6 +317,7 @@ fn run() -> audlink::Result<()> {
             start_minimized,
             startup_error,
             Some(shutdown_tx),
+            activate_rx,
         )
     };
 

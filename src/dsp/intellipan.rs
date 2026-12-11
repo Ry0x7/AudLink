@@ -76,6 +76,12 @@ impl Intellipan {
         &self.config
     }
 
+    /// True when enabled and at least one axis (Color or Stereo Pan) is non-neutral.
+    #[inline]
+    pub fn is_active(&self) -> bool {
+        self.enabled && (self.color_active || self.pan_active)
+    }
+
     /// Control-rate coefficient update; filter state is preserved while Color EQ stays active.
     pub fn set_config(&mut self, config: &IntellipanConfig, sample_rate: u32) {
         let sr = sample_rate.max(1) as f32;

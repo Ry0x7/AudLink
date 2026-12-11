@@ -5,22 +5,25 @@
 use gpui::assets::IconName;
 use gpui::{
     div, prelude::*, px, Context, Div, ElementId, FontWeight, Hsla, IntoElement, MouseButton,
+    MouseDownEvent,
 };
 
 use crate::domain::models::{
     AudioSource, BananaBus, ChannelKind, ChannelState, InputChannelMode, OutputBus, SpatialMode,
+    MIN_GAIN_DB,
 };
 use crate::ui::components::app_avatar::channel_avatar;
-use crate::ui::components::controls::{icon_button, slider, text_input, toggle_pill, TextFieldId};
+use crate::ui::components::controls::{
+    drag_badge_view, icon_button, icon_button_raw, slider, text_input, toggle_pill, DragChannel,
+    TextFieldId,
+};
 use crate::ui::components::meter_bar::{horizontal_meter, vertical_meter};
 use crate::ui::design::icons::{
-    icon, BROADCAST, CHEVRON_DOWN, GAMEPAD, GLOBE, HEADPHONES, LINK, MICROPHONE, MORE, MUSIC,
-    SHIELD_CHECK, SLIDERS, SPARKLES, SPEAKER, UNLINK, VOLUME, VOLUME_MUTED,
+    icon, BROADCAST, CHEVRON_DOWN, GAMEPAD, GLOBE, GRIP_VERTICAL, HEADPHONES, LINK, MICROPHONE,
+    MORE, MUSIC, SHIELD_CHECK, SLIDERS, SPARKLES, SPEAKER, UNLINK, VOLUME, VOLUME_MUTED,
 };
 use crate::ui::design::theme::{alpha, Palette};
-use crate::ui::design::tokens::{
-    CARD_WIDTH_PRO_PX, CARD_WIDTH_SIMPLE_PX, RADIUS_CARD, RADIUS_CONTROL, RADIUS_PILL,
-};
+use crate::ui::design::tokens::{RADIUS_CARD, RADIUS_CONTROL, RADIUS_PILL};
 use crate::ui::design::typography::{
     tabular_nums, MONO_FONT_FAMILY, TEXT_BODY, TEXT_CAPTION, TEXT_CONTROL,
 };
@@ -65,7 +68,8 @@ pub(crate) fn kind_badge(kind: ChannelKind, size: f32, p: &Palette) -> Div {
 pub(crate) fn fx_active(ch: &ChannelState) -> bool {
     let d = &ch.dsp_chain;
     let builtin = !d.dsp_bypass
-        && (d.eq.enabled
+        && (d.anti_feedback.enabled
+            || d.eq.enabled
             || d.eq.high_pass.enabled
             || d.noise_suppression.enabled
             || d.de_esser.enabled
@@ -133,6 +137,9 @@ fn app_isolation_badge(ch: &ChannelState, p: &Palette, show_sink: bool) -> Optio
         Some(
             div()
                 .flex_none()
+                .min_w(px(0.0))
+                .max_w(px(124.0))
+                .overflow_hidden()
                 .h(px(18.0))
                 .px(px(6.0))
                 .flex()
@@ -146,7 +153,13 @@ fn app_isolation_badge(ch: &ChannelState, p: &Palette, show_sink: bool) -> Optio
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(p.success)
                 .child(icon(SHIELD_CHECK, 10.5, p.success))
-                .child(label),
+                .child(
+                    div()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .whitespace_nowrap()
+                        .child(label),
+                ),
         )
     } else {
         Some(
@@ -163,6 +176,7 @@ fn app_isolation_badge(ch: &ChannelState, p: &Palette, show_sink: bool) -> Optio
                 .text_size(px(10.0))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(p.text_muted)
+                .whitespace_nowrap()
                 .child("Loopback"),
         )
     }
@@ -173,6 +187,7 @@ impl MixerView {
     pub(crate) fn render_channel_card(
         &self,
         ch: &ChannelState,
+        card_width: f32,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let p = self.palette();
@@ -181,7 +196,10 @@ impl MixerView {
         let id = ch.id;
         let selected = self.selected_channel == Some(id);
         let reading = self.reading_for_channel(id);
-        let renaming = self.focused_field == Some(TextFieldId::ChannelRename(id));
+        let renaming = self.focused_field == Some(TextFieldId::ChannelRename(id))
+            && !matches!(self.popover, Some((PopoverKind::ChannelMenu(_), _)));
+        let ch_name = ch.name.clone();
+        let drag_name = ch_name.clone();
 
         let name_slot: gpui::AnyElement = if renaming {
             div()
@@ -199,24 +217,43 @@ impl MixerView {
                 ))
                 .into_any_element()
         } else {
+            let dbl_name = ch_name.clone();
             div()
+                .id(eid("ch-name", ch))
                 .flex_1()
                 .min_w(px(0.0))
                 .truncate()
                 .text_size(px(TEXT_BODY))
                 .font_weight(FontWeight::SEMIBOLD)
-                .child(ch.name.clone())
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |view, ev: &MouseDownEvent, window, cx| {
+                        if ev.click_count >= 2 {
+                            cx.stop_propagation();
+                            window.focus(&view.focus_handle, cx);
+                            view.start_channel_rename(id, &dbl_name, cx);
+                        }
+                    }),
+                )
+                .child(ch_name)
                 .into_any_element()
         };
 
         let header = div()
             .flex()
             .items_center()
-            .gap(px(9.0))
+            .gap(px(7.0))
+            .cursor_grab()
+            .child(
+                div()
+                    .flex_none()
+                    .opacity(0.45)
+                    .child(icon(GRIP_VERTICAL, 12.0, p.text_muted)),
+            )
             .child(channel_avatar(ch, 44.0, &p))
             .child(name_slot)
             .child(Self::popover_opener(
-                icon_button(eid("ch-more", ch), MORE, p.text_secondary, &p),
+                icon_button_raw(eid("ch-more", ch), MORE, p.text_secondary, &p),
                 PopoverKind::ChannelMenu(id),
                 cx,
             ));
@@ -228,6 +265,8 @@ impl MixerView {
         let source_pill = Self::popover_opener(
             div()
                 .id(eid("ch-source", ch))
+                .flex_1()
+                .min_w(px(0.0))
                 .h(px(28.0))
                 .px(px(8.0))
                 .flex()
@@ -270,6 +309,30 @@ impl MixerView {
             PopoverKind::ChannelSource(id),
             cx,
         );
+        let cur_mode = ch.input_mode;
+        let source_row = div()
+            .h(px(28.0))
+            .flex()
+            .items_center()
+            .gap(px(5.0))
+            .child(source_pill)
+            .when(pro && is_hardware_input_channel(ch), |d| {
+                d.child(
+                    toggle_pill(
+                        eid("ch-inmode", ch),
+                        input_mode_label(cur_mode),
+                        cur_mode == InputChannelMode::MonoLeft,
+                        p.accent,
+                        &p,
+                    )
+                    .h(px(28.0))
+                    .px(px(7.0))
+                    .rounded(px(RADIUS_CONTROL))
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.set_channel_input_mode(id, next_input_mode(cur_mode), cx);
+                    })),
+                )
+            });
 
         let faders = div()
             .flex_1()
@@ -316,37 +379,37 @@ impl MixerView {
             buses
         });
 
-        // Pro strip controls: Mono + Solo + Focusrite Input Mode (on Mic/HW input)
+        // Pro strip controls: Mono + Solo + Phase (Ø), Input Trim, Stereo Pan, and clickable Peak-Hold dBFS
+        let peak_hold = self
+            .channel_peak_hold
+            .get(&id)
+            .copied()
+            .unwrap_or(MIN_GAIN_DB)
+            .max(reading.peak_left_db.max(reading.peak_right_db));
+        let clips = self.channel_clips.get(&id).copied().unwrap_or(0);
+        let cur_trim = ch.input_gain_db;
+        let cur_pan = ch.pan;
+        let pan_label = if cur_pan.abs() < 0.04 {
+            "C".to_owned()
+        } else if cur_pan < 0.0 {
+            format!("L{}", (-cur_pan * 100.0).round() as i32)
+        } else {
+            format!("R{}", (cur_pan * 100.0).round() as i32)
+        };
         let pro_section = (pro || vm).then(|| {
-            let cur_mode = ch.input_mode;
-            let hw_in_pill = (pro && is_hardware_input_channel(ch)).then(|| {
-                toggle_pill(
-                    eid("ch-inmode", ch),
-                    input_mode_label(cur_mode),
-                    cur_mode == InputChannelMode::MonoLeft,
-                    p.accent,
-                    &p,
-                )
-                .w_full()
-                .on_click(cx.listener(move |view, _, _, cx| {
-                    view.set_channel_input_mode(id, next_input_mode(cur_mode), cx);
-                }))
-            });
-
             div()
                 .flex()
                 .flex_col()
-                .gap(px(6.0))
+                .gap(px(5.0))
                 .pt(px(8.0))
                 .border_t_1()
                 .border_color(p.bg_subtle)
                 .children(vm_buses)
-                .children(hw_in_pill)
                 .when(pro, |d| {
                     d.child(
                         div()
                             .flex()
-                            .gap(px(6.0))
+                            .gap(px(4.0))
                             .child(
                                 toggle_pill(eid("ch-mono", ch), "Mono", ch.mono, p.accent, &p)
                                     .flex_1()
@@ -360,21 +423,190 @@ impl MixerView {
                                     .on_click(cx.listener(move |view, _, _, cx| {
                                         view.toggle_channel_solo(id, cx)
                                     })),
+                            )
+                            .child(
+                                toggle_pill(
+                                    eid("ch-phase", ch),
+                                    "Ø",
+                                    ch.phase_invert,
+                                    p.danger,
+                                    &p,
+                                )
+                                .px(px(8.0))
+                                .on_click(cx.listener(
+                                    move |view, _, _, cx| view.toggle_channel_phase(id, cx),
+                                )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(4.0))
+                            .text_size(px(10.0))
+                            .font_family(MONO_FONT_FAMILY)
+                            .font_features(tabular_nums())
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(2.0))
+                                    .rounded(px(5.0))
+                                    .bg(p.bg_inset)
+                                    .px(px(3.0))
+                                    .h(px(20.0))
+                                    .child(
+                                        div()
+                                            .id(eid("ch-trim-dn", ch))
+                                            .px(px(3.0))
+                                            .cursor_pointer()
+                                            .text_color(p.text_muted)
+                                            .hover(|s| s.text_color(p.text_primary))
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation()
+                                            })
+                                            .on_click(cx.listener(move |view, _, _, cx| {
+                                                view.set_channel_input_trim(id, cur_trim - 2.0, cx)
+                                            }))
+                                            .child("-"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(eid("ch-trim-val", ch))
+                                            .cursor_pointer()
+                                            .text_color(if cur_trim.abs() > 0.05 {
+                                                p.text_accent
+                                            } else {
+                                                p.text_secondary
+                                            })
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation()
+                                            })
+                                            .on_click(cx.listener(move |view, _, _, cx| {
+                                                view.set_channel_input_trim(id, 0.0, cx)
+                                            }))
+                                            .child(format!("{cur_trim:+.0}dB")),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(eid("ch-trim-up", ch))
+                                            .px(px(3.0))
+                                            .cursor_pointer()
+                                            .text_color(p.text_muted)
+                                            .hover(|s| s.text_color(p.text_primary))
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation()
+                                            })
+                                            .on_click(cx.listener(move |view, _, _, cx| {
+                                                view.set_channel_input_trim(id, cur_trim + 2.0, cx)
+                                            }))
+                                            .child("+"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(2.0))
+                                    .rounded(px(5.0))
+                                    .bg(p.bg_inset)
+                                    .px(px(3.0))
+                                    .h(px(20.0))
+                                    .child(
+                                        div()
+                                            .id(eid("ch-pan-l", ch))
+                                            .px(px(3.0))
+                                            .cursor_pointer()
+                                            .text_color(p.text_muted)
+                                            .hover(|s| s.text_color(p.text_primary))
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation()
+                                            })
+                                            .on_click(cx.listener(move |view, _, _, cx| {
+                                                view.set_channel_pan(id, cur_pan - 0.2, cx)
+                                            }))
+                                            .child("‹"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(eid("ch-pan-val", ch))
+                                            .cursor_pointer()
+                                            .text_color(if cur_pan.abs() > 0.04 {
+                                                p.text_accent
+                                            } else {
+                                                p.text_secondary
+                                            })
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation()
+                                            })
+                                            .on_click(cx.listener(move |view, _, _, cx| {
+                                                view.set_channel_pan(id, 0.0, cx)
+                                            }))
+                                            .child(pan_label),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(eid("ch-pan-r", ch))
+                                            .px(px(3.0))
+                                            .cursor_pointer()
+                                            .text_color(p.text_muted)
+                                            .hover(|s| s.text_color(p.text_primary))
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation()
+                                            })
+                                            .on_click(cx.listener(move |view, _, _, cx| {
+                                                view.set_channel_pan(id, cur_pan + 0.2, cx)
+                                            }))
+                                            .child("›"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id(eid("ch-peak", ch))
+                                    .px(px(5.0))
+                                    .h(px(20.0))
+                                    .flex()
+                                    .items_center()
+                                    .rounded(px(5.0))
+                                    .bg(if clips > 0 {
+                                        alpha(p.danger, 0.20)
+                                    } else {
+                                        p.bg_inset
+                                    })
+                                    .text_color(if clips > 0 {
+                                        p.danger
+                                    } else if peak_hold > -6.0 {
+                                        p.warn
+                                    } else {
+                                        p.text_muted
+                                    })
+                                    .cursor_pointer()
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .on_click(cx.listener(move |view, _, _, cx| {
+                                        view.reset_channel_peak_hold(id, cx)
+                                    }))
+                                    .child(if clips > 0 {
+                                        format!("CLIP {clips}")
+                                    } else {
+                                        format_db(peak_hold)
+                                    }),
                             ),
                     )
                 })
         });
 
         let footer = self.render_strip_footer(ch, pro, &p, cx);
+        let drag_palette = p;
+        let accent = p.accent;
+        let hover_bg = p.bg_hover;
 
         div()
             .id(eid("ch-card", ch))
             .flex_none()
-            .w(px(if pro || vm {
-                CARD_WIDTH_PRO_PX
-            } else {
-                CARD_WIDTH_SIMPLE_PX
-            }))
+            .w(px(card_width))
             .flex()
             .flex_col()
             .gap(px(10.0))
@@ -387,8 +619,25 @@ impl MixerView {
                 MouseButton::Left,
                 cx.listener(move |view, _, _, cx| view.select_channel(id, cx)),
             )
+            .on_drag(
+                DragChannel {
+                    id,
+                    name: drag_name,
+                },
+                move |drag, _, _, cx| drag_badge_view(drag.name.clone(), &drag_palette, cx),
+            )
+            .drag_over::<DragChannel>(move |style, dragged, _, _| {
+                if dragged.id != id {
+                    style.border_2().border_color(accent).bg(hover_bg)
+                } else {
+                    style
+                }
+            })
+            .on_drop(cx.listener(move |view, dragged: &DragChannel, _, cx| {
+                view.reorder_channel_to(dragged.id, id, cx);
+            }))
             .child(header)
-            .child(source_pill)
+            .child(source_row)
             .child(faders)
             .children(pro_section)
             .child(footer)
@@ -406,7 +655,10 @@ impl MixerView {
         let id = ch.id;
         let selected = self.selected_channel == Some(id);
         let reading = self.reading_for_channel(id);
-        let renaming = self.focused_field == Some(TextFieldId::ChannelRename(id));
+        let renaming = self.focused_field == Some(TextFieldId::ChannelRename(id))
+            && !matches!(self.popover, Some((PopoverKind::ChannelMenu(_), _)));
+        let ch_name = ch.name.clone();
+        let drag_name = ch_name.clone();
 
         let name_slot: gpui::AnyElement = if renaming {
             div()
@@ -423,68 +675,129 @@ impl MixerView {
                 ))
                 .into_any_element()
         } else {
+            let dbl_name = ch_name.clone();
             div()
+                .id(eid("hch-name", ch))
                 .truncate()
                 .text_size(px(TEXT_BODY))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(p.text_primary)
-                .child(ch.name.clone())
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |view, ev: &MouseDownEvent, window, cx| {
+                        if ev.click_count >= 2 {
+                            cx.stop_propagation();
+                            window.focus(&view.focus_handle, cx);
+                            view.start_channel_rename(id, &dbl_name, cx);
+                        }
+                    }),
+                )
+                .child(ch_name)
                 .into_any_element()
         };
 
+        let cur_mode = ch.input_mode;
         let source_label = source_display_name(&ch.source, &self.devices);
         let iso_badge = app_isolation_badge(ch, &p, true);
+        let hw_mode_badge = (pro && is_hardware_input_channel(ch)).then(|| {
+            toggle_pill(
+                eid("hch-inmode", ch),
+                input_mode_label(cur_mode),
+                cur_mode == InputChannelMode::MonoLeft,
+                p.accent,
+                &p,
+            )
+            .h(px(20.0))
+            .px(px(6.0))
+            .flex_none()
+            .whitespace_nowrap()
+            .on_click(cx.listener(move |view, _, _, cx| {
+                view.set_channel_input_mode(id, next_input_mode(cur_mode), cx);
+            }))
+        });
 
         let identity_col = div()
-            .w(px(240.0))
+            .w(px(276.0))
             .flex_none()
+            .overflow_hidden()
             .flex()
             .items_center()
-            .gap(px(10.0))
+            .gap(px(8.0))
+            .cursor_grab()
+            .child(
+                div()
+                    .flex_none()
+                    .opacity(0.45)
+                    .child(icon(GRIP_VERTICAL, 12.0, p.text_muted)),
+            )
             .child(channel_avatar(ch, 46.0, &p))
             .child(
                 div()
                     .flex_1()
                     .min_w(px(0.0))
+                    .overflow_hidden()
                     .flex()
                     .flex_col()
-                    .gap(px(3.0))
+                    .gap(px(4.0))
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(div().flex_1().min_w(px(0.0)).child(name_slot))
-                            .children(iso_badge),
+                            .w_full()
+                            .min_w(px(0.0))
+                            .overflow_hidden()
+                            .child(name_slot),
                     )
-                    .child(Self::popover_opener(
+                    .child(
                         div()
-                            .id(eid("hch-source", ch))
-                            .h(px(20.0))
-                            .px(px(6.0))
+                            .w_full()
+                            .min_w(px(0.0))
+                            .overflow_hidden()
                             .flex()
                             .items_center()
-                            .gap(px(4.0))
-                            .rounded(px(5.0))
-                            .bg(p.bg_inset)
-                            .cursor_pointer()
-                            .hover(|s| s.bg(p.bg_hover))
-                            .child(
+                            .gap(px(5.0))
+                            .child(Self::popover_opener(
                                 div()
+                                    .id(eid("hch-source", ch))
                                     .flex_1()
-                                    .min_w(px(0.0))
-                                    .truncate()
-                                    .text_size(px(10.5))
-                                    .text_color(p.text_secondary)
-                                    .child(source_label),
-                            )
-                            .child(icon(CHEVRON_DOWN, 10.0, p.text_muted)),
-                        PopoverKind::ChannelSource(id),
-                        cx,
-                    )),
+                                    .min_w(px(68.0))
+                                    .h(px(20.0))
+                                    .px(px(6.0))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .rounded(px(5.0))
+                                    .bg(p.bg_inset)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(p.bg_hover))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .truncate()
+                                            .whitespace_nowrap()
+                                            .text_size(px(10.5))
+                                            .text_color(p.text_secondary)
+                                            .child(source_label),
+                                    )
+                                    .child(icon(CHEVRON_DOWN, 10.0, p.text_muted)),
+                                PopoverKind::ChannelSource(id),
+                                cx,
+                            ))
+                            .children(iso_badge)
+                            .children(hw_mode_badge),
+                    ),
             );
 
-        // Horizontal fader rows: My Mix + Stream + live stereo meter
+        // Horizontal fader rows: My Mix + Stream (dynamically renamed) + live stereo meter
+        let mon_lbl = if vm {
+            "A1".to_owned()
+        } else {
+            self.state.master.monitor_display_name().to_owned()
+        };
+        let str_lbl = if vm {
+            "B1".to_owned()
+        } else {
+            self.state.master.stream_display_name().to_owned()
+        };
         let mut h_bus_row = |bus: OutputBus| {
             let (gain, muted, routed, icon_data, accent, lbl, tag) = match bus {
                 OutputBus::Monitor => (
@@ -493,7 +806,7 @@ impl MixerView {
                     ch.route_to_monitor,
                     HEADPHONES,
                     p.accent,
-                    if vm { "A1" } else { "My Mix" },
+                    mon_lbl.clone(),
                     "mon",
                 ),
                 OutputBus::Stream => (
@@ -502,7 +815,7 @@ impl MixerView {
                     ch.route_to_stream,
                     BROADCAST,
                     p.success,
-                    if vm { "B1" } else { "Stream" },
+                    str_lbl.clone(),
                     "str",
                 ),
             };
@@ -519,10 +832,11 @@ impl MixerView {
                 .child(
                     div()
                         .id(ElementId::Name(format!("hch-rt-{tag}-{}", id.0).into()))
-                        .w(px(64.0))
+                        .w(px(80.0))
                         .h(px(22.0))
-                        .px(px(6.0))
+                        .px(px(7.0))
                         .flex_none()
+                        .overflow_hidden()
                         .flex()
                         .items_center()
                         .gap(px(4.0))
@@ -551,6 +865,10 @@ impl MixerView {
                         ))
                         .child(
                             div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .truncate()
+                                .whitespace_nowrap()
                                 .text_size(px(10.5))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(if routed { p.text_primary } else { p.text_muted })
@@ -573,8 +891,9 @@ impl MixerView {
                 .child(
                     div()
                         .id(ElementId::Name(format!("hch-val-{tag}-{}", id.0).into()))
-                        .w(px(48.0))
+                        .w(px(60.0))
                         .flex_none()
+                        .whitespace_nowrap()
                         .text_right()
                         .text_size(px(TEXT_CAPTION))
                         .font_family(MONO_FONT_FAMILY)
@@ -617,7 +936,6 @@ impl MixerView {
             .child(h_bus_row(OutputBus::Stream))
             .child(horizontal_meter(reading, &p));
 
-        let cur_mode = ch.input_mode;
         let fx_on = fx_active(ch);
         let plug_count = ch.plugins.iter().filter(|pl| pl.enabled).count();
         let fx_label = if plug_count > 0 {
@@ -655,22 +973,66 @@ impl MixerView {
                 }
                 d.child(pills)
             })
-            .when(pro && is_hardware_input_channel(ch), |d| {
-                d.child(
-                    toggle_pill(
-                        eid("hch-inmode", ch),
-                        input_mode_label(cur_mode),
-                        cur_mode == InputChannelMode::MonoLeft,
-                        p.accent,
-                        &p,
-                    )
-                    .on_click(cx.listener(move |view, _, _, cx| {
-                        view.set_channel_input_mode(id, next_input_mode(cur_mode), cx);
-                    })),
-                )
-            })
             .when(pro, |d| {
+                let h_peak = self
+                    .channel_peak_hold
+                    .get(&id)
+                    .copied()
+                    .unwrap_or(MIN_GAIN_DB)
+                    .max(reading.peak_left_db.max(reading.peak_right_db));
+                let h_clips = self.channel_clips.get(&id).copied().unwrap_or(0);
                 d.child(
+                    div()
+                        .id(eid("hch-peak", ch))
+                        .w(px(68.0))
+                        .flex_none()
+                        .h(px(24.0))
+                        .px(px(6.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .whitespace_nowrap()
+                        .rounded(px(RADIUS_PILL))
+                        .bg(if h_clips > 0 {
+                            alpha(p.danger, 0.20)
+                        } else {
+                            p.bg_inset
+                        })
+                        .border_1()
+                        .border_color(if h_clips > 0 {
+                            alpha(p.danger, 0.45)
+                        } else {
+                            p.border_subtle
+                        })
+                        .text_size(px(10.5))
+                        .font_family(MONO_FONT_FAMILY)
+                        .font_features(tabular_nums())
+                        .text_color(if h_clips > 0 {
+                            p.danger
+                        } else if h_peak > -6.0 {
+                            p.warn
+                        } else {
+                            p.text_secondary
+                        })
+                        .cursor_pointer()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(
+                            cx.listener(move |view, _, _, cx| view.reset_channel_peak_hold(id, cx)),
+                        )
+                        .child(if h_clips > 0 {
+                            format!("CLIP {h_clips}")
+                        } else {
+                            format_db(h_peak)
+                        }),
+                )
+                .child(
+                    toggle_pill(eid("hch-phase", ch), "Ø", ch.phase_invert, p.danger, &p)
+                        .px(px(7.0))
+                        .on_click(
+                            cx.listener(move |view, _, _, cx| view.toggle_channel_phase(id, cx)),
+                        ),
+                )
+                .child(
                     toggle_pill(eid("hch-mono", ch), "Mono", ch.mono, p.accent, &p).on_click(
                         cx.listener(move |view, _, _, cx| view.toggle_channel_mono(id, cx)),
                     ),
@@ -698,11 +1060,15 @@ impl MixerView {
             .child(
                 div()
                     .id(eid("hch-fx", ch))
+                    .w(px(88.0))
+                    .flex_none()
                     .h(px(28.0))
-                    .px(px(11.0))
+                    .px(px(8.0))
                     .flex()
                     .items_center()
-                    .gap(px(5.0))
+                    .justify_center()
+                    .gap(px(4.0))
+                    .whitespace_nowrap()
                     .rounded(px(RADIUS_PILL))
                     .bg(if fx_on {
                         alpha(p.accent, 0.14)
@@ -737,16 +1103,20 @@ impl MixerView {
                     }),
             )
             .child(Self::popover_opener(
-                icon_button(eid("hch-more", ch), MORE, p.text_secondary, &p).size(px(26.0)),
+                icon_button_raw(eid("hch-more", ch), MORE, p.text_secondary, &p).size(px(26.0)),
                 PopoverKind::ChannelMenu(id),
                 cx,
             ));
+
+        let drag_palette = p;
+        let accent = p.accent;
+        let hover_bg = p.bg_hover;
 
         div()
             .id(eid("hch-card", ch))
             .flex_none()
             .w_full()
-            .px(px(16.0))
+            .px(px(14.0))
             .py(px(14.0))
             .rounded(px(RADIUS_CARD))
             .bg(p.bg_surface)
@@ -759,6 +1129,23 @@ impl MixerView {
                 MouseButton::Left,
                 cx.listener(move |view, _, _, cx| view.select_channel(id, cx)),
             )
+            .on_drag(
+                DragChannel {
+                    id,
+                    name: drag_name,
+                },
+                move |drag, _, _, cx| drag_badge_view(drag.name.clone(), &drag_palette, cx),
+            )
+            .drag_over::<DragChannel>(move |style, dragged, _, _| {
+                if dragged.id != id {
+                    style.border_2().border_color(accent).bg(hover_bg)
+                } else {
+                    style
+                }
+            })
+            .on_drop(cx.listener(move |view, dragged: &DragChannel, _, cx| {
+                view.reorder_channel_to(dragged.id, id, cx);
+            }))
             .child(identity_col)
             .child(sliders_col)
             .child(controls_col)
@@ -859,7 +1246,11 @@ impl MixerView {
                 ch.monitor_muted,
                 HEADPHONES,
                 p.accent,
-                if vm { "A1" } else { "My Mix" },
+                if vm {
+                    "A1".to_owned()
+                } else {
+                    self.state.master.monitor_display_name().to_owned()
+                },
                 "mon",
             ),
             OutputBus::Stream => (
@@ -867,7 +1258,11 @@ impl MixerView {
                 ch.stream_muted,
                 BROADCAST,
                 p.success,
-                if vm { "B1" } else { "Stream" },
+                if vm {
+                    "B1".to_owned()
+                } else {
+                    self.state.master.stream_display_name().to_owned()
+                },
                 "str",
             ),
         };

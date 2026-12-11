@@ -9,11 +9,14 @@ use crate::domain::models::{db_to_linear, linear_to_db, DeEsserConfig};
 pub struct DeEsser {
     enabled: bool,
     threshold_db: f32,
+    threshold_linear: f32,
+    inv_threshold_linear: f32,
     range_db: f32,
+    min_gain_linear: f32,
     detector: [Biquad; 2],
     split_lp: [Biquad; 2],
     envelope: f32,
-    gain_db: f32,
+    gain_linear: f32,
     attack: f32,
     release: f32,
 }
@@ -23,11 +26,14 @@ impl DeEsser {
         let mut de = Self {
             enabled: false,
             threshold_db: -24.0,
+            threshold_linear: db_to_linear(-24.0),
+            inv_threshold_linear: 1.0 / db_to_linear(-24.0).max(1e-12),
             range_db: 6.0,
+            min_gain_linear: db_to_linear(-6.0),
             detector: [Biquad::new(); 2],
             split_lp: [Biquad::new(); 2],
             envelope: 0.0,
-            gain_db: 0.0,
+            gain_linear: 1.0,
             attack: 0.0,
             release: 0.0,
         };
@@ -39,7 +45,10 @@ impl DeEsser {
         let sr = sample_rate.max(1) as f32;
         self.enabled = config.enabled;
         self.threshold_db = config.threshold_db;
+        self.threshold_linear = db_to_linear(config.threshold_db).max(1e-12);
+        self.inv_threshold_linear = 1.0 / self.threshold_linear;
         self.range_db = config.range_db.max(0.0);
+        self.min_gain_linear = db_to_linear(-self.range_db);
         let det = BiquadCoefficients::band_pass(config.freq_hz, 2.0, sr);
         let lp = BiquadCoefficients::low_pass(config.freq_hz * 0.7, 0.707, sr);
         for b in &mut self.detector {
@@ -51,11 +60,22 @@ impl DeEsser {
         // ~1 ms attack, ~60 ms release one-pole smoothing.
         self.attack = (-1.0 / (0.001 * sr)).exp();
         self.release = (-1.0 / (0.060 * sr)).exp();
+        if !self.enabled {
+            self.gain_linear = 1.0;
+        }
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.enabled
     }
 
     /// Current attenuation of the sibilant band (dB, <= 0).
     pub fn gain_reduction_db(&self) -> f32 {
-        -self.gain_db
+        if !self.enabled || self.gain_linear >= 1.0 - 1e-6 {
+            0.0
+        } else {
+            linear_to_db(self.gain_linear).min(0.0)
+        }
     }
 
     pub fn reset(&mut self) {
@@ -63,7 +83,7 @@ impl DeEsser {
             b.reset();
         }
         self.envelope = 0.0;
-        self.gain_db = 0.0;
+        self.gain_linear = 1.0;
     }
 
     #[inline]
@@ -81,13 +101,29 @@ impl DeEsser {
         };
         self.envelope = sanitize_sample(coef * self.envelope + (1.0 - coef) * side);
 
-        let over = linear_to_db(self.envelope) - self.threshold_db;
-        // 4:1 above threshold, capped at `range_db`.
-        self.gain_db = (over.max(0.0) * 0.75).min(self.range_db);
-        let g = db_to_linear(-self.gain_db);
+        // 4:1 above threshold (slope 0.75), capped at `range_db`.
+        let g = if self.envelope > self.threshold_linear && self.range_db > 0.0 {
+            (self.envelope * self.inv_threshold_linear)
+                .powf(-0.75)
+                .max(self.min_gain_linear)
+        } else {
+            1.0
+        };
+        self.gain_linear = g;
 
         let low_l = self.split_lp[0].process(l);
         let low_r = self.split_lp[1].process(r);
         (low_l + (l - low_l) * g, low_r + (r - low_r) * g)
+    }
+
+    pub fn process_block(&mut self, left: &mut [f32], right: &mut [f32]) {
+        if !self.enabled {
+            return;
+        }
+        for i in 0..left.len().min(right.len()) {
+            let (l, r) = self.process_sample(left[i], right[i]);
+            left[i] = l;
+            right[i] = r;
+        }
     }
 }

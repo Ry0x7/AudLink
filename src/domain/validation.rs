@@ -1,22 +1,23 @@
 use std::collections::HashSet;
 
 use crate::domain::models::{
-    AudioEngineConfig, AudioSource, BusPatch, ChannelConfig, ChannelId, ChannelMixSend,
-    ChannelPatch, ChannelState, CompressorConfig, CustomMixPatch, CustomMixState, DeEsserConfig,
-    DspChainConfig, EqConfig, HighPassFilterConfig, IntellipanConfig, LimiterConfig,
+    AntiFeedbackConfig, AudioEngineConfig, AudioSource, BusPatch, ChannelConfig, ChannelId,
+    ChannelMixSend, ChannelPatch, ChannelState, CompressorConfig, CustomMixPatch, CustomMixState,
+    DeEsserConfig, DspChainConfig, EqConfig, HighPassFilterConfig, IntellipanConfig, LimiterConfig,
     MasterBusState, MixerSnapshot, NoiseGateConfig, NoiseSuppressionConfig, ParametricEqBand,
-    PluginSlotState, SimpleFxConfig, SoundPad, SpatialConfig, MAX_BUFFER_FRAMES, MAX_CHANNELS,
-    MAX_CHANNEL_PLUGINS, MAX_COMP_ATTACK_MS, MAX_COMP_MAKEUP_DB, MAX_COMP_RATIO,
-    MAX_COMP_RELEASE_MS, MAX_COMP_THRESHOLD_DB, MAX_CUSTOM_MIXES, MAX_EQ_FREQ_HZ, MAX_EQ_GAIN_DB,
-    MAX_EQ_Q, MAX_GAIN_DB, MAX_GATE_ATTACK_MS, MAX_GATE_HOLD_MS, MAX_GATE_RELEASE_MS,
-    MAX_GATE_THRESHOLD_DB, MAX_IDENT_LEN, MAX_LIMITER_CEILING_DB, MAX_LIMITER_RELEASE_MS,
-    MAX_NAME_LEN, MAX_PLUGIN_PARAMS, MAX_SPATIAL_AZIMUTH_DEG, MAX_SPATIAL_CROSSFEED,
-    MAX_SPATIAL_DEPTH, MAX_SPATIAL_ORBIT_RATE_HZ, MAX_SPATIAL_WIDTH, MIN_BUFFER_FRAMES,
-    MIN_COMP_ATTACK_MS, MIN_COMP_MAKEUP_DB, MIN_COMP_RATIO, MIN_COMP_RELEASE_MS,
-    MIN_COMP_THRESHOLD_DB, MIN_EQ_FREQ_HZ, MIN_EQ_GAIN_DB, MIN_EQ_Q, MIN_GAIN_DB,
-    MIN_GATE_ATTACK_MS, MIN_GATE_HOLD_MS, MIN_GATE_RELEASE_MS, MIN_GATE_THRESHOLD_DB,
-    MIN_LIMITER_CEILING_DB, MIN_LIMITER_RELEASE_MS, MIN_SPATIAL_AZIMUTH_DEG, MIN_SPATIAL_CROSSFEED,
-    MIN_SPATIAL_DEPTH, MIN_SPATIAL_ORBIT_RATE_HZ, MIN_SPATIAL_WIDTH, SUPPORTED_SAMPLE_RATES,
+    PluginSlotState, SimpleFxConfig, SoundPad, SpatialConfig, MAX_ANTI_FEEDBACK_SHIFT_HZ,
+    MAX_BUFFER_FRAMES, MAX_CHANNELS, MAX_CHANNEL_PLUGINS, MAX_COMP_ATTACK_MS, MAX_COMP_MAKEUP_DB,
+    MAX_COMP_RATIO, MAX_COMP_RELEASE_MS, MAX_COMP_THRESHOLD_DB, MAX_CUSTOM_MIXES, MAX_EQ_FREQ_HZ,
+    MAX_EQ_GAIN_DB, MAX_EQ_Q, MAX_GAIN_DB, MAX_GATE_ATTACK_MS, MAX_GATE_HOLD_MS,
+    MAX_GATE_RELEASE_MS, MAX_GATE_THRESHOLD_DB, MAX_IDENT_LEN, MAX_INPUT_TRIM_DB,
+    MAX_LIMITER_CEILING_DB, MAX_LIMITER_RELEASE_MS, MAX_NAME_LEN, MAX_PLUGIN_PARAMS,
+    MAX_SPATIAL_AZIMUTH_DEG, MAX_SPATIAL_CROSSFEED, MAX_SPATIAL_DEPTH, MAX_SPATIAL_ORBIT_RATE_HZ,
+    MAX_SPATIAL_WIDTH, MIN_ANTI_FEEDBACK_SHIFT_HZ, MIN_BUFFER_FRAMES, MIN_COMP_ATTACK_MS,
+    MIN_COMP_MAKEUP_DB, MIN_COMP_RATIO, MIN_COMP_RELEASE_MS, MIN_COMP_THRESHOLD_DB, MIN_EQ_FREQ_HZ,
+    MIN_EQ_GAIN_DB, MIN_EQ_Q, MIN_GAIN_DB, MIN_GATE_ATTACK_MS, MIN_GATE_HOLD_MS,
+    MIN_GATE_RELEASE_MS, MIN_GATE_THRESHOLD_DB, MIN_INPUT_TRIM_DB, MIN_LIMITER_CEILING_DB,
+    MIN_LIMITER_RELEASE_MS, MIN_SPATIAL_AZIMUTH_DEG, MIN_SPATIAL_CROSSFEED, MIN_SPATIAL_DEPTH,
+    MIN_SPATIAL_ORBIT_RATE_HZ, MIN_SPATIAL_WIDTH, SUPPORTED_SAMPLE_RATES,
 };
 use crate::error::{AudLinkError, Result};
 
@@ -364,6 +365,16 @@ pub fn validate_spatial(spatial: &SpatialConfig) -> Result<()> {
     )
 }
 
+pub fn validate_anti_feedback(af: &AntiFeedbackConfig) -> Result<()> {
+    validate_range("dsp_chain.anti_feedback.strength", af.strength, 0.0, 1.0)?;
+    validate_range(
+        "dsp_chain.anti_feedback.freq_shift_hz",
+        af.freq_shift_hz,
+        MIN_ANTI_FEEDBACK_SHIFT_HZ,
+        MAX_ANTI_FEEDBACK_SHIFT_HZ,
+    )
+}
+
 pub fn validate_dsp_chain(dsp: &DspChainConfig) -> Result<()> {
     validate_eq(&dsp.eq)?;
     validate_noise_gate(&dsp.noise_gate)?;
@@ -371,7 +382,8 @@ pub fn validate_dsp_chain(dsp: &DspChainConfig) -> Result<()> {
     validate_limiter(&dsp.limiter)?;
     validate_noise_suppression(&dsp.noise_suppression)?;
     validate_de_esser(&dsp.de_esser)?;
-    validate_spatial(&dsp.spatial)
+    validate_spatial(&dsp.spatial)?;
+    validate_anti_feedback(&dsp.anti_feedback)
 }
 
 /// Validates a soundboard pad; exactly one of `file_path` / `builtin_synth` must be set.
@@ -459,6 +471,17 @@ pub fn validate_channel_patch(patch: &ChannelPatch) -> Result<()> {
     if let Some(source) = &patch.source {
         validate_audio_source(source)?;
     }
+    if let Some(trim_db) = patch.input_gain_db {
+        validate_range(
+            "input_gain_db",
+            trim_db,
+            MIN_INPUT_TRIM_DB,
+            MAX_INPUT_TRIM_DB,
+        )?;
+    }
+    if let Some(pan) = patch.pan {
+        validate_range("pan", pan, -1.0, 1.0)?;
+    }
     Ok(())
 }
 
@@ -496,7 +519,21 @@ pub fn validate_master_bus(master: &MasterBusState) -> Result<()> {
     validate_gain_db("master.stream.gain_db", master.stream.gain_db)?;
     validate_gain_db("master.a2.gain_db", master.a2.gain_db)?;
     validate_gain_db("master.a3.gain_db", master.a3.gain_db)?;
-    validate_gain_db("master.b2.gain_db", master.b2.gain_db)
+    validate_gain_db("master.b2.gain_db", master.b2.gain_db)?;
+    for (field, label) in [
+        ("master.monitor_label", master.monitor_label.as_deref()),
+        ("master.stream_label", master.stream_label.as_deref()),
+    ] {
+        if let Some(raw) = label.map(str::trim).filter(|s| !s.is_empty()) {
+            if raw.chars().count() > 40 || raw.chars().any(char::is_control) {
+                return Err(AudLinkError::validation(
+                    field,
+                    "must be at most 40 printable characters",
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn validate_mixer_snapshot(snapshot: &MixerSnapshot) -> Result<()> {

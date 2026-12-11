@@ -15,12 +15,16 @@ fn time_coeff(ms: f32, sample_rate: f32) -> f32 {
 pub struct Compressor {
     enabled: bool,
     threshold_db: f32,
+    threshold_linear: f32,
+    inv_threshold_linear: f32,
     ratio: f32,
+    slope: f32,
     makeup_linear: f32,
+    makeup_db: f32,
+    min_gr_linear: f32,
     attack_coeff: f32,
     release_coeff: f32,
     gain: f32,
-    gain_reduction_db: f32,
 }
 
 impl Default for Compressor {
@@ -34,12 +38,16 @@ impl Compressor {
         let mut c = Self {
             enabled: false,
             threshold_db: -18.0,
+            threshold_linear: db_to_linear(-18.0),
+            inv_threshold_linear: 1.0 / db_to_linear(-18.0).max(1e-12),
             ratio: 3.0,
+            slope: 1.0 - 1.0 / 3.0,
             makeup_linear: 1.0,
+            makeup_db: 0.0,
+            min_gr_linear: db_to_linear(-96.0),
             attack_coeff: 0.0,
             release_coeff: 0.0,
             gain: 1.0,
-            gain_reduction_db: 0.0,
         };
         c.set_config(&CompressorConfig::default(), sample_rate);
         c
@@ -57,20 +65,24 @@ impl Compressor {
         } else {
             -18.0
         };
+        self.threshold_linear = db_to_linear(self.threshold_db).max(1e-12);
+        self.inv_threshold_linear = 1.0 / self.threshold_linear;
         self.ratio = if cfg.ratio.is_finite() && cfg.ratio >= 1.0 {
             cfg.ratio
         } else {
             1.0
         };
+        self.slope = 1.0 - 1.0 / self.ratio;
         self.makeup_linear = db_to_linear(cfg.makeup_gain_db.max(0.0));
         if self.makeup_linear == 0.0 {
             self.makeup_linear = 1.0;
         }
+        self.makeup_db = 20.0 * self.makeup_linear.log10();
+        self.min_gr_linear = db_to_linear(-96.0);
         self.attack_coeff = time_coeff(cfg.attack_ms, sr);
         self.release_coeff = time_coeff(cfg.release_ms, sr);
         if !self.enabled {
             self.gain = 1.0;
-            self.gain_reduction_db = 0.0;
         }
     }
 
@@ -80,16 +92,19 @@ impl Compressor {
 
     /// Current smoothed gain reduction in dB (<= 0 while compressing, 0 when idle/disabled).
     pub fn gain_reduction_db(&self) -> f32 {
-        if self.enabled {
-            self.gain_reduction_db
-        } else {
-            0.0
+        if !self.enabled {
+            return 0.0;
         }
+        let gain_db = if self.gain > 1e-12 {
+            20.0 * self.gain.log10()
+        } else {
+            -96.0
+        };
+        sanitize_sample(gain_db - self.makeup_db).min(0.0)
     }
 
     pub fn reset(&mut self) {
         self.gain = self.makeup_linear;
-        self.gain_reduction_db = 0.0;
     }
 
     #[inline]
@@ -98,21 +113,17 @@ impl Compressor {
         let r = sanitize_sample(r);
         if !self.enabled {
             self.gain = 1.0;
-            self.gain_reduction_db = 0.0;
             return (l, r);
         }
         let peak = l.abs().max(r.abs());
-        let level_db = if peak > 1e-12 {
-            20.0 * peak.log10()
+        let target_gain = if peak > self.threshold_linear && self.slope > 0.0 {
+            let gr_lin = (peak * self.inv_threshold_linear)
+                .powf(-self.slope)
+                .max(self.min_gr_linear);
+            gr_lin * self.makeup_linear
         } else {
-            -240.0
+            self.makeup_linear
         };
-        let gr_db = if level_db > self.threshold_db {
-            -(level_db - self.threshold_db) * (1.0 - 1.0 / self.ratio)
-        } else {
-            0.0
-        };
-        let target_gain = db_to_linear(gr_db.max(-96.0)) * self.makeup_linear;
         // Attack when gain must fall, release when it recovers.
         let coeff = if target_gain < self.gain {
             self.attack_coeff
@@ -120,14 +131,6 @@ impl Compressor {
             self.release_coeff
         };
         self.gain = sanitize_sample(coeff * self.gain + (1.0 - coeff) * target_gain);
-        self.gain_reduction_db = sanitize_sample(
-            (if self.gain > 1e-12 {
-                20.0 * self.gain.log10()
-            } else {
-                -96.0
-            }) - 20.0 * self.makeup_linear.log10(),
-        )
-        .min(0.0);
         (
             sanitize_sample(l * self.gain),
             sanitize_sample(r * self.gain),
@@ -135,6 +138,10 @@ impl Compressor {
     }
 
     pub fn process_block(&mut self, left: &mut [f32], right: &mut [f32]) {
+        if !self.enabled {
+            self.gain = 1.0;
+            return;
+        }
         for i in 0..left.len().min(right.len()) {
             let (l, r) = self.process_sample(left[i], right[i]);
             left[i] = l;

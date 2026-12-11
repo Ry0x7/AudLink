@@ -1,4 +1,4 @@
-//! 60-30-10 studio color system: 16 curated themes resolved into strict semantic roles,
+//! 60-30-10 studio color system: 17 curated themes resolved into strict semantic roles,
 //! accent overrides, WCAG-checked `ink_on`, and elevation shadows.
 
 use gpui::{point, px, rgb, rgba, BoxShadow, Hsla, Rgba};
@@ -32,12 +32,12 @@ pub struct Tokens {
 }
 
 pub const DARK_TOKENS: Tokens = Tokens {
-    canvas: 0x0F1014,
-    titlebar: 0x13151A,
-    card: 0x181A20,
-    elevated: 0x22252D,
-    hover: 0x2B2F39,
-    inset: 0x121419,
+    canvas: 0x101115,
+    titlebar: 0x15171D,
+    card: 0x1C1E26,
+    elevated: 0x262934,
+    hover: 0x2F3340,
+    inset: 0x13151B,
     hairline_rgba: 0xFFFFFF14, // rgba(255,255,255,0.08)
     subtle_rgba: 0xFFFFFF0D,   // rgba(255,255,255,0.05)
     scrim_rgba: 0x05070BC8,
@@ -48,6 +48,26 @@ pub const DARK_TOKENS: Tokens = Tokens {
     mint: 0x30D158,
     amber: 0xFF9F0A,
     red: 0xFF453A,
+};
+
+/// Wave Charcoal: Wave Link 3.0-style neutral matte dark charcoal (zero blue cast).
+pub const WAVE_CHARCOAL_TOKENS: Tokens = Tokens {
+    canvas: 0x1C1C1C,
+    titlebar: 0x141414,
+    card: 0x262626,
+    elevated: 0x333333,
+    hover: 0x3D3D3D,
+    inset: 0x171717,
+    hairline_rgba: 0xFFFFFF18,
+    subtle_rgba: 0xFFFFFF0F,
+    scrim_rgba: 0x000000C8,
+    ink: 0xF2F2F2,
+    ink2: 0xA6A6A6,
+    ink3: 0x737373,
+    blue: 0x22C55E,
+    mint: 0x22C55E,
+    amber: 0xF59E0B,
+    red: 0xDC4C4C,
 };
 
 /// Studio Light, retuned soft & glare-free: dimmed canvas, ink-tinted hairlines, deep accents.
@@ -146,11 +166,11 @@ pub const ROSEWOOD_STUDIO_TOKENS: Tokens = Tokens {
     red: 0xFB7185,
 };
 
-/// Catppuccin Mocha (official flavor hexes).
+/// Catppuccin Mocha (tuned canvas/surface step so borderless tiles pop cleanly off the canvas).
 pub const CATPPUCCIN_MOCHA_TOKENS: Tokens = Tokens {
-    canvas: 0x181825,
+    canvas: 0x14141F,
     titlebar: 0x11111B,
-    card: 0x1E1E2E,
+    card: 0x222336,
     elevated: 0x313244,
     hover: 0x45475A,
     inset: 0x181825,
@@ -346,10 +366,11 @@ pub const EVERFOREST_DARK_TOKENS: Tokens = Tokens {
     red: 0xE67E80,
 };
 
-/// Returns the static color token set for any of the 16 curated themes.
+/// Returns the static color token set for any of the 17 curated themes.
 pub const fn tokens_for_theme(theme: ThemeId) -> &'static Tokens {
     match theme {
         ThemeId::ObsidianPro => &DARK_TOKENS,
+        ThemeId::WaveCharcoal => &WAVE_CHARCOAL_TOKENS,
         ThemeId::StudioLight => &LIGHT_TOKENS,
         ThemeId::MidnightSlate => &MIDNIGHT_SLATE_TOKENS,
         ThemeId::WarmCarbon => &WARM_CARBON_TOKENS,
@@ -396,15 +417,29 @@ pub struct Palette {
     pub accent: Hsla,
     pub accent_hover: Hsla,
     pub accent_subtle: Hsla,
+    /// Accent-hued text/icons sitting on cards (>= 6.5:1 dark, >= 4.5:1 light vs `bg_surface`).
+    pub text_accent: Hsla,
     /// Text/icon color on a solid `accent` fill (WCAG >= 4.5:1, see [`ink_on`]).
     pub accent_fg: Hsla,
     pub success: Hsla,
     pub warn: Hsla,
     pub danger: Hsla,
+    /// Muted routing tile: `bg_surface` tinted toward `danger` (Wave Link's deep-red cell).
+    pub muted_surface: Hsla,
+    /// Outline for the mute-X button on a `muted_surface` tile (>= 3:1 against it).
+    pub muted_border: Hsla,
     /// Crisp white used for slider thumbs and switch knobs; text on accents uses `accent_fg`.
     pub white: Hsla,
     /// `true` for dark canvases; drives modal shadows, rims, and the brand mark.
     pub is_dark: bool,
+}
+
+/// Step `color` toward `toward` in 5% increments until it reaches `target`:1 against `surface`.
+fn nudge_to_contrast(color: Hsla, toward: Hsla, surface: Hsla, target: f32) -> Hsla {
+    (0..=20)
+        .map(|step| mix(color, toward, step as f32 * 0.05))
+        .find(|c| contrast_ratio(*c, surface) >= target)
+        .unwrap_or(toward)
 }
 
 impl Palette {
@@ -427,10 +462,13 @@ impl Palette {
         let (border_default, border_strong) = if is_dark { (0.14, 0.24) } else { (0.20, 0.34) };
         let accent: Hsla = rgb(t.blue).into();
         let bg_elevated: Hsla = rgb(t.elevated).into();
+        let (bg_surface, danger): (Hsla, Hsla) = (rgb(t.card).into(), rgb(t.red).into());
+        let muted_surface = mix(bg_surface, danger, 0.15);
+        let toward: Hsla = rgb(if is_dark { 0xFFFFFF } else { 0x000000 }).into();
         let mut pal = Self {
             bg_canvas: rgb(t.canvas).into(),
             bg_sidebar: rgb(t.titlebar).into(),
-            bg_surface: rgb(t.card).into(),
+            bg_surface,
             bg_elevated,
             bg_hover: rgb(t.hover).into(),
             bg_active: bg_elevated,
@@ -446,10 +484,13 @@ impl Palette {
             accent,
             accent_hover: accent,
             accent_subtle: accent,
+            text_accent: accent,
             accent_fg: accent,
             success: rgb(t.mint).into(),
             warn: rgb(t.amber).into(),
-            danger: rgb(t.red).into(),
+            danger,
+            muted_surface,
+            muted_border: nudge_to_contrast(danger, toward, muted_surface, 3.0),
             white: rgb(0xFFFFFF).into(),
             is_dark,
         };
@@ -468,6 +509,9 @@ impl Palette {
         self.accent_hover = mix(accent, toward, hover_amount);
         self.accent_subtle = alpha(accent, if self.is_dark { 0.16 } else { 0.12 });
         self.accent_fg = ink_on(accent);
+        // Lift (dark) or deepen (light) the accent in 5% steps until it reads as text on cards.
+        let target = if self.is_dark { 6.5 } else { 4.5 };
+        self.text_accent = nudge_to_contrast(accent, toward, self.bg_surface, target);
         self.bg_active = mix(
             self.bg_elevated,
             accent,
@@ -633,7 +677,9 @@ mod tests {
 
     #[test]
     fn apple_palettes_use_system_accents_and_opaque_surfaces() {
-        assert_eq!(Appearance::Dark.tokens().canvas, 0x0F1014);
+        assert_eq!(Appearance::Dark.tokens().canvas, 0x101115);
+        assert_eq!(Appearance::Dark.tokens().card, 0x1C1E26);
+        assert_eq!(Appearance::Dark.tokens().elevated, 0x262934);
         assert_eq!(Appearance::Dark.tokens().blue, 0x006EE6);
         assert_eq!(Appearance::Dark.tokens().red, 0xFF453A);
         assert_eq!(Appearance::Light.tokens().canvas, 0xE3E6EC);
@@ -648,7 +694,7 @@ mod tests {
         assert_eq!(opaque(alpha(dark.bg_surface, 0.3)).a, 1.0);
         assert!((Appearance::Light.palette().border_subtle.a - 0.18).abs() < 0.005);
 
-        // All 16 curated themes have distinct canvases, opaque surfaces, and a matching is_dark.
+        // All 17 curated themes have distinct canvases, opaque surfaces, and a matching is_dark.
         let canvases: Vec<u32> = ThemeId::ALL
             .into_iter()
             .map(|id| {
@@ -667,8 +713,14 @@ mod tests {
     fn catppuccin_flavors_and_accent_overrides_resolve_exact_hexes() {
         let mocha = tokens_for_theme(ThemeId::CatppuccinMocha);
         assert_eq!(
-            (mocha.card, mocha.ink, mocha.blue),
-            (0x1E1E2E, 0xCDD6F4, 0xCBA6F7)
+            (
+                mocha.canvas,
+                mocha.card,
+                mocha.elevated,
+                mocha.ink,
+                mocha.blue
+            ),
+            (0x14141F, 0x222336, 0x313244, 0xCDD6F4, 0xCBA6F7)
         );
         let latte = tokens_for_theme(ThemeId::CatppuccinLatte);
         assert_eq!(
@@ -721,7 +773,54 @@ mod tests {
                 assert_ne!(pal.bg_active, pal.bg_elevated, "{theme:?}/{accent:?}");
                 assert_eq!(pal.accent_hover.a, 1.0);
                 assert!(pal.border_strong.a > pal.border_default.a);
+                // Accent text on cards: >= 6.5:1 on dark canvases, WCAG AA on light ones.
+                let text = contrast_ratio(pal.text_accent, pal.bg_surface);
+                let floor = if pal.is_dark { 6.5 } else { 4.5 };
+                assert!(
+                    text >= floor,
+                    "{theme:?}/{accent:?} text_accent: {text:.2}:1"
+                );
             }
+        }
+    }
+
+    #[test]
+    fn muted_tiles_stay_legible_and_red_tinted_in_every_theme() {
+        for theme in ThemeId::ALL {
+            let pal = Palette::for_theme(theme);
+            assert_eq!(pal.muted_surface.a, 1.0);
+            assert_ne!(pal.muted_surface, pal.bg_surface, "{theme:?}");
+            let ink = contrast_ratio(pal.text_primary, pal.muted_surface);
+            assert!(ink >= 4.5, "{theme:?} text on muted_surface: {ink:.2}:1");
+            let ring = contrast_ratio(pal.muted_border, pal.muted_surface);
+            assert!(ring >= 3.0, "{theme:?} muted_border: {ring:.2}:1");
+        }
+        // Obsidian Pro lands on Wave Link's deep red tile and keeps #006EE6 for fills.
+        let obsidian = Palette::for_theme(ThemeId::ObsidianPro);
+        assert_eq!(obsidian.accent, Hsla::from(rgb(0x006EE6)));
+        let red = obsidian.muted_surface.to_rgb();
+        assert!(red.r > red.g && red.r > red.b && red.r < 0.3, "{red:?}");
+
+        // Wave Charcoal keeps strictly neutral (zero blue cast) matte dark surfaces.
+        let wc = tokens_for_theme(ThemeId::WaveCharcoal);
+        for surface in [
+            wc.canvas,
+            wc.titlebar,
+            wc.card,
+            wc.elevated,
+            wc.hover,
+            wc.inset,
+        ] {
+            let (r, g, b) = (
+                (surface >> 16) & 0xFF,
+                (surface >> 8) & 0xFF,
+                surface & 0xFF,
+            );
+            assert_eq!(
+                (r, g),
+                (g, b),
+                "Wave Charcoal surface 0x{surface:06X} must be neutral"
+            );
         }
     }
 }

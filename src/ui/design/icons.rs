@@ -41,7 +41,8 @@ pub const ROUTING: IconName = IconName::Split;
 pub const GEAR: IconName = IconName::Settings;
 pub const LAYOUT_VERTICAL: IconName = IconName::Columns3;
 pub const LAYOUT_HORIZONTAL: IconName = IconName::Rows3;
-pub const SIDEBAR: IconName = IconName::PanelLeft;
+pub const MENU: IconName = IconName::Menu;
+pub const LAYOUT_MATRIX: IconName = IconName::LayoutGrid;
 pub const MINI_WINDOW: IconName = IconName::PictureInPicture2;
 pub const PLUG: IconName = IconName::Plug;
 pub const PLAY: IconName = IconName::Play;
@@ -72,6 +73,7 @@ pub const HELP_CIRCLE: IconName = IconName::CircleQuestionMark;
 pub const SUN: IconName = IconName::Sun;
 pub const MOON: IconName = IconName::Moon;
 pub const MORE: IconName = IconName::Ellipsis;
+pub const GRIP_VERTICAL: IconName = IconName::GripVertical;
 pub const WIN_MIN: IconName = IconName::Minus;
 pub const WIN_MAX: IconName = IconName::Square;
 pub const WIN_RESTORE: IconName = IconName::Copy;
@@ -104,14 +106,16 @@ gpui::assets::icon_assets!(
         Gamepad2,
         Globe,
         Grid2x2,
+        GripVertical,
         Headphones,
+        LayoutGrid,
         Link,
+        Menu,
         Mic,
         Minus,
         MonitorSpeaker,
         Moon,
         Music,
-        PanelLeft,
         Pencil,
         PictureInPicture2,
         Play,
@@ -227,7 +231,7 @@ mod tests {
     use super::*;
     use gpui::AssetSource;
 
-    const ALL: [IconName; 57] = [
+    const ALL: [IconName; 59] = [
         WAVE,
         HEADPHONES,
         IEM_EARPHONE,
@@ -253,7 +257,8 @@ mod tests {
         GEAR,
         LAYOUT_VERTICAL,
         LAYOUT_HORIZONTAL,
-        SIDEBAR,
+        LAYOUT_MATRIX,
+        MENU,
         MINI_WINDOW,
         PLUG,
         PLAY,
@@ -281,6 +286,7 @@ mod tests {
         SUN,
         MOON,
         MORE,
+        GRIP_VERTICAL,
         WIN_MIN,
         WIN_MAX,
         WIN_RESTORE,

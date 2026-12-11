@@ -27,7 +27,7 @@ Pass `-j 2` to `cargo` build, test, and clippy commands to keep workstation CPU 
 
 ## Architecture & Guardrails
 
-- Primary stack: `Rust + GPUI 0.3` (`gpui` + `gpui_platform`) with embedded `Tokio + Axum 0.8`.
+- Primary stack: `Rust + GPUI 0.3` via `gpui-kit` 0.13 (the `gpui-pre` facade, imported as `gpui`, with bundled Lucide assets) + `gpui-design` tokens, with embedded `Tokio + Axum 0.8`.
 - `AGENTS.md` is the canonical operating contract. Keep `CLAUDE.md` as a thin pointer if present.
 - Before coding, review the skills available to you and read the `SKILL.md` for every one that fits the task.
 - Verify library APIs and setup steps against current documentation instead of relying on memory.

@@ -196,6 +196,30 @@ impl StereoMeter {
         self.finish_block();
     }
 
+    /// O(1) fast-path for a known-silent block of `frames` samples (advances ballistic decay only when non-silent).
+    #[inline]
+    pub fn process_silence(&mut self, frames: usize) {
+        if frames == 0 {
+            return;
+        }
+        if self.committed
+            && self.body_rms_l == 0.0
+            && self.body_rms_r == 0.0
+            && self.body_peak_l == 0.0
+            && self.body_peak_r == 0.0
+            && self.peak_hold_l_db <= MIN_GAIN_DB
+            && self.peak_hold_r_db <= MIN_GAIN_DB
+            && self.block_peak_l == 0.0
+            && self.block_peak_r == 0.0
+        {
+            return;
+        }
+        self.begin_block();
+        self.count = frames;
+        self.committed = false;
+        self.finish_block();
+    }
+
     pub fn set_gate_open(&mut self, open: bool) {
         self.gate_open = open;
     }

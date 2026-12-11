@@ -478,8 +478,12 @@ fn drive_plugin(desc: &PluginDescriptor) -> Result<f32, String> {
 }
 
 #[cfg(windows)]
+static LIVE_PLUGIN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(windows)]
 #[test]
 fn live_scan_and_process_real_vst3_and_vst2_plugins() {
+    let _guard = LIVE_PLUGIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let catalog = scan_plugins(&[]);
     let count = |f: PluginFormat| catalog.iter().filter(|d| d.format == f).count();
     println!(
@@ -569,5 +573,72 @@ fn live_scan_and_process_real_vst3_and_vst2_plugins() {
                 .any(|(_, r)| r.as_ref().is_ok_and(|rms| *rms > 1e-3)),
             "at least one {label} effect must pass non-silent audio"
         );
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn live_plugin_host_opens_and_closes_real_vst3_and_vst2_editors_without_hanging() {
+    let _guard = LIVE_PLUGIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    use audlink::domain::models::{ChannelConfig, ChannelKind, MixerState, PluginSlotState};
+    use audlink::plugins::PluginHostManager;
+
+    let catalog = scan_plugins(&[]);
+    let sample_vst3 = catalog
+        .iter()
+        .find(|d| {
+            d.format == PluginFormat::Vst3
+                && ["elgatoeq", "elgatocompressor", "musefx"]
+                    .iter()
+                    .any(|n| d.path.to_lowercase().contains(n))
+        })
+        .cloned();
+    let sample_vst2 = catalog
+        .iter()
+        .find(|d| {
+            d.format == PluginFormat::Vst2
+                && ["reaeq-standalone", "reacomp-standalone"]
+                    .iter()
+                    .any(|n| d.path.to_lowercase().contains(n))
+        })
+        .cloned();
+
+    let host = PluginHostManager::new(SR, 256);
+    let mut state = MixerState::empty();
+    let mut ch = audlink::domain::models::ChannelState::from_config(
+        ChannelConfig {
+            name: "Mic".into(),
+            kind: ChannelKind::Mic,
+            input_device_id: None,
+            color_accent: None,
+            source: None,
+        },
+        0,
+    );
+    let ch_id = ch.id;
+    let mut slots = Vec::new();
+    for desc in sample_vst3.into_iter().chain(sample_vst2) {
+        let slot = PluginSlotState::from(desc.clone());
+        slots.push((desc.format, desc.name.clone(), slot.slot_id));
+        ch.plugins.push(slot);
+    }
+    if slots.is_empty() {
+        return;
+    }
+    state.channels.push(ch);
+
+    host.sync_state(&state).expect("sync real VST3/VST2 slots");
+    for (fmt, name, slot_id) in &slots {
+        let t0 = std::time::Instant::now();
+        host.open_plugin_editor(ch_id, *slot_id)
+            .unwrap_or_else(|e| panic!("opening {fmt:?} `{name}` editor failed: {e}"));
+        let elapsed = t0.elapsed();
+        println!("    opened {fmt:?} `{name}` native editor in {elapsed:?}");
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "{fmt:?} `{name}` editor took too long ({elapsed:?})"
+        );
+        host.close_plugin_editor(*slot_id)
+            .unwrap_or_else(|e| panic!("closing {fmt:?} `{name}` editor failed: {e}"));
     }
 }

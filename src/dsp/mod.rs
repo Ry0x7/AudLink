@@ -4,6 +4,7 @@
 //! `process_block` performs no heap allocation: all state lives in fixed fields and
 //! coefficient updates happen in `update_config` (control rate), preserving filter state.
 
+pub mod anti_feedback;
 pub mod biquad;
 pub mod compressor;
 pub mod de_esser;
@@ -15,6 +16,7 @@ pub mod noise_suppressor;
 pub mod spatial;
 pub mod spectrum;
 
+pub use anti_feedback::AntiFeedbackProcessor;
 pub use biquad::{sanitize_sample, Biquad, BiquadCoefficients};
 pub use compressor::Compressor;
 pub use de_esser::DeEsser;
@@ -40,11 +42,11 @@ struct StereoBand {
 }
 
 impl StereoBand {
-    fn process(&mut self, l: f32, r: f32) -> (f32, f32) {
+    #[inline]
+    fn process_block(&mut self, left: &mut [f32], right: &mut [f32]) {
         if self.enabled {
-            (self.left.process(l), self.right.process(r))
-        } else {
-            (l, r)
+            self.left.process_block(left);
+            self.right.process_block(right);
         }
     }
 }
@@ -85,6 +87,7 @@ pub struct ChannelDspProcessor {
     hpf_left: Biquad,
     hpf_right: Biquad,
     bands: [StereoBand; EQ_BAND_COUNT],
+    anti_feedback: AntiFeedbackProcessor,
     noise: NoiseSuppressor,
     de_esser: DeEsser,
     gate: NoiseGate,
@@ -122,6 +125,7 @@ impl ChannelDspProcessor {
             hpf_left: Biquad::new(),
             hpf_right: Biquad::new(),
             bands: [band; EQ_BAND_COUNT],
+            anti_feedback: AntiFeedbackProcessor::new(sr),
             noise: NoiseSuppressor::new(sr),
             de_esser: DeEsser::new(sr),
             gate: NoiseGate::new(sr),
@@ -177,6 +181,7 @@ impl ChannelDspProcessor {
             slot.enabled = config.eq.enabled && band_cfg.enabled;
         }
 
+        self.anti_feedback.set_config(&config.anti_feedback, sr_u32);
         self.noise.set_sample_rate(sr_u32);
         self.noise.set_config(&config.noise_suppression);
         self.de_esser.set_config(&config.de_esser, sr_u32);
@@ -197,6 +202,18 @@ impl ChannelDspProcessor {
 
     pub fn is_bypassed(&self) -> bool {
         self.bypass
+    }
+
+    pub fn anti_feedback(&self) -> &AntiFeedbackProcessor {
+        &self.anti_feedback
+    }
+
+    pub fn active_feedback_notches(&self) -> usize {
+        if self.bypass {
+            0
+        } else {
+            self.anti_feedback.active_notches()
+        }
     }
 
     pub fn noise_suppressor(&self) -> &NoiseSuppressor {
@@ -256,6 +273,7 @@ impl ChannelDspProcessor {
             b.left.reset();
             b.right.reset();
         }
+        self.anti_feedback.reset();
         self.noise.reset();
         self.de_esser.reset();
         self.gate.reset();
@@ -268,6 +286,17 @@ impl ChannelDspProcessor {
 
     /// Processes one stereo block in place. Zero allocations; sanitizes non-finite/subnormal input.
     pub fn process_block(&mut self, left: &mut [f32], right: &mut [f32]) {
+        self.process_block_with_ref(left, right, None);
+    }
+
+    /// Processes one stereo block in place with an optional mono non-mic speaker reference
+    /// for live acoustic echo cancellation inside `AntiFeedbackProcessor`.
+    pub fn process_block_with_ref(
+        &mut self,
+        left: &mut [f32],
+        right: &mut [f32],
+        speaker_ref: Option<&[f32]>,
+    ) {
         let n = left.len().min(right.len());
         self.meter.begin_block();
         if self.bypass {
@@ -280,37 +309,41 @@ impl ChannelDspProcessor {
             self.last_reading = self.meter.reading();
             return;
         }
-        if self.noise.is_active() {
-            for i in 0..n {
-                left[i] = sanitize_sample(left[i]);
-                right[i] = sanitize_sample(right[i]);
-            }
-            self.noise.process_block(&mut left[..n], &mut right[..n]);
+        if self.anti_feedback.is_active() {
+            self.anti_feedback
+                .process_block(&mut left[..n], &mut right[..n], speaker_ref);
         }
         for i in 0..n {
-            let mut l = sanitize_sample(left[i]);
-            let mut r = sanitize_sample(right[i]);
-            if self.eq_enabled {
-                if self.hpf_enabled {
-                    l = self.hpf_left.process(l);
-                    r = self.hpf_right.process(r);
-                }
-                for band in &mut self.bands {
-                    let (bl, br) = band.process(l, r);
-                    l = bl;
-                    r = br;
-                }
-            }
-            let (l, r) = self.de_esser.process_sample(l, r);
-            let (gl, gr) = self.gate.process_sample(l, r);
-            let (cl, cr) = self.compressor.process_sample(gl, gr);
-            let (sl, sr) = self.spatial.process_sample(cl, cr);
-            let (ll, lr) = self.limiter.process_sample(sl, sr);
-            left[i] = ll;
-            right[i] = lr;
-            self.meter.process_sample(ll, lr);
+            left[i] = sanitize_sample(left[i]);
+            right[i] = sanitize_sample(right[i]);
         }
-        self.meter.finish_block();
+        if self.noise.is_active() {
+            self.noise.process_block(&mut left[..n], &mut right[..n]);
+        }
+        if self.eq_enabled {
+            if self.hpf_enabled {
+                self.hpf_left.process_block(&mut left[..n]);
+                self.hpf_right.process_block(&mut right[..n]);
+            }
+            for band in &mut self.bands {
+                band.process_block(&mut left[..n], &mut right[..n]);
+            }
+        }
+        if self.de_esser.is_enabled() {
+            self.de_esser.process_block(&mut left[..n], &mut right[..n]);
+        }
+        if self.gate.is_enabled() {
+            self.gate.process_block(&mut left[..n], &mut right[..n]);
+        }
+        if self.compressor.is_enabled() {
+            self.compressor
+                .process_block(&mut left[..n], &mut right[..n]);
+        }
+        self.spatial.process_block(&mut left[..n], &mut right[..n]);
+        if self.limiter.is_enabled() {
+            self.limiter.process_block(&mut left[..n], &mut right[..n]);
+        }
+        self.meter.process_block(&left[..n], &right[..n]);
         self.meter.set_gate_open(self.gate.is_open());
         self.meter
             .set_gain_reduction_db(self.compressor.gain_reduction_db());

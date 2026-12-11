@@ -184,6 +184,7 @@ pub fn apply_voice_preset(
         },
         de_esser: current_dsp.de_esser,
         spatial: current_dsp.spatial,
+        anti_feedback: current_dsp.anti_feedback,
     };
     dsp.compressor.attack_ms = s.attack_ms;
     dsp.compressor.release_ms = s.release_ms;

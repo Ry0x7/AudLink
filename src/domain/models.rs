@@ -16,6 +16,8 @@ pub const MAX_NAME_LEN: usize = 48;
 
 pub const MIN_GAIN_DB: f32 = -96.0;
 pub const MAX_GAIN_DB: f32 = 12.0;
+pub const MIN_INPUT_TRIM_DB: f32 = -24.0;
+pub const MAX_INPUT_TRIM_DB: f32 = 24.0;
 
 pub const MIN_EQ_FREQ_HZ: f32 = 20.0;
 pub const MAX_EQ_FREQ_HZ: f32 = 20_000.0;
@@ -59,6 +61,10 @@ pub const MIN_SPATIAL_CROSSFEED: f32 = 0.0;
 pub const MAX_SPATIAL_CROSSFEED: f32 = 1.0;
 pub const MIN_SPATIAL_ORBIT_RATE_HZ: f32 = 0.05;
 pub const MAX_SPATIAL_ORBIT_RATE_HZ: f32 = 1.5;
+
+pub const MIN_ANTI_FEEDBACK_SHIFT_HZ: f32 = 0.0;
+pub const MAX_ANTI_FEEDBACK_SHIFT_HZ: f32 = 10.0;
+pub const DEFAULT_ANTI_FEEDBACK_SHIFT_HZ: f32 = 4.0;
 
 pub const SUPPORTED_SAMPLE_RATES: [u32; 5] = [44_100, 48_000, 88_200, 96_000, 192_000];
 pub const DEFAULT_SAMPLE_RATE: u32 = 48_000;
@@ -210,6 +216,16 @@ impl From<OutputBus> for AuditionMode {
             OutputBus::Stream => Self::Stream,
         }
     }
+}
+
+/// Resolved listening target across built-in mixes, non-doubling `Both`, and dynamic Custom Mixes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AuditionTarget {
+    Monitor,
+    Stream,
+    Both,
+    Custom { id: MixId },
 }
 
 /// Active physical listening destination(s) when Dual Output (Headset/IEM + Speakers) is enabled.
@@ -935,6 +951,35 @@ impl Default for SpatialConfig {
     }
 }
 
+/// Live speaker anti-feedback and karaoke shield: subtle SSB frequency shift to
+/// break acoustic phase lock, adaptive multi-notch howling suppressor, non-mic
+/// speaker echo cancellation (PBFDAF), and low-latency mic capture bypass.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AntiFeedbackConfig {
+    pub enabled: bool,
+    /// Suppression aggressiveness in `[0.0, 1.0]` (controls notch sensitivity and cut depth).
+    pub strength: f32,
+    /// Subtle SSB frequency shift in Hz (`0.0..=10.0`, default `4.0 Hz`) to prevent acoustic phase lock.
+    pub freq_shift_hz: f32,
+    /// Cancels non-mic speaker playback (backing tracks / desktop audio) bleeding into this mic.
+    pub echo_cancel: bool,
+    /// Bypasses the ~20 ms capture jitter cushion on this channel for tight live karaoke monitoring.
+    pub low_latency_mic: bool,
+}
+
+impl Default for AntiFeedbackConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            strength: 0.75,
+            freq_shift_hz: DEFAULT_ANTI_FEEDBACK_SHIFT_HZ,
+            echo_cancel: true,
+            low_latency_mic: true,
+        }
+    }
+}
+
 /// Fixed-topology real-time DSP chain attached to each channel strip.
 #[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 pub struct DspChainConfig {
@@ -949,6 +994,8 @@ pub struct DspChainConfig {
     pub de_esser: DeEsserConfig,
     #[serde(default)]
     pub spatial: SpatialConfig,
+    #[serde(default)]
+    pub anti_feedback: AntiFeedbackConfig,
 }
 
 /// Where a channel strip pulls live audio from.
@@ -1029,6 +1076,15 @@ pub struct ChannelConfig {
 
 /// Stable id of a user-created custom mix.
 pub type MixId = Uuid;
+
+/// Stable identifier for any mix column (built-in Monitor/Stream or a dynamic custom mix).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum MixColumnId {
+    Monitor,
+    Stream,
+    Custom { id: MixId },
+}
 
 /// Custom mix flavor: `Hardware` renders to a physical endpoint, `Virtual` feeds a virtual device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -1182,6 +1238,15 @@ pub struct ChannelPatch {
     pub source: Option<AudioSource>,
     #[serde(default)]
     pub input_mode: Option<InputChannelMode>,
+    /// Pro pre-DSP input trim gain (`-24.0..=+24.0 dB`).
+    #[serde(default)]
+    pub input_gain_db: Option<f32>,
+    /// Pro 180-degree polarity invert (`Ø`) applied pre-DSP.
+    #[serde(default)]
+    pub phase_invert: Option<bool>,
+    /// Pro equal-power stereo balance/pan (`-1.0` full left .. `0.0` center .. `+1.0` full right).
+    #[serde(default)]
+    pub pan: Option<f32>,
 }
 
 /// Full runtime state of a single dual-bus mixer channel strip.
@@ -1227,6 +1292,15 @@ pub struct ChannelState {
     /// Input stereo/mono extraction (`ChannelKind::Mic` defaults to `MonoLeft`).
     #[serde(default)]
     pub input_mode: InputChannelMode,
+    /// Pro pre-DSP input trim gain (`-24.0..=+24.0 dB`, `0.0` = unity).
+    #[serde(default)]
+    pub input_gain_db: f32,
+    /// Pro 180-degree polarity invert (`Ø`) applied pre-DSP.
+    #[serde(default)]
+    pub phase_invert: bool,
+    /// Pro equal-power stereo balance/pan (`-1.0..=+1.0`, `0.0` = center).
+    #[serde(default)]
+    pub pan: f32,
 }
 
 impl ChannelState {
@@ -1267,6 +1341,9 @@ impl ChannelState {
             custom_sends: Vec::new(),
             plugins: Vec::new(),
             input_mode,
+            input_gain_db: 0.0,
+            phase_invert: false,
+            pan: 0.0,
         };
         match config.source {
             Some(source) => state.set_source(source),
@@ -1382,6 +1459,9 @@ pub struct MasterBusState {
     /// Selects whether Monitor (`My Mix`), `Stream`, or a non-doubling union (`Both`) is auditioned.
     #[serde(default)]
     pub audition_mode: AuditionMode,
+    /// When `Some(id)`, the top-bar "Listening to" selector targets that custom mix instead of a built-in bus.
+    #[serde(default)]
+    pub audition_custom_mix_id: Option<MixId>,
     /// Selects which physical listening output(s) play the audition mix (`Primary` A1, `Secondary` A2, or `Both`).
     #[serde(default)]
     pub dual_output_mode: DualOutputMode,
@@ -1394,6 +1474,14 @@ pub struct MasterBusState {
     pub a3: BusState,
     #[serde(default)]
     pub b2: BusState,
+    #[serde(default)]
+    pub monitor_label: Option<String>,
+    #[serde(default)]
+    pub stream_label: Option<String>,
+    #[serde(default)]
+    pub hide_monitor_mix: bool,
+    #[serde(default)]
+    pub hide_stream_mix: bool,
 }
 
 impl Default for MasterBusState {
@@ -1403,16 +1491,39 @@ impl Default for MasterBusState {
             stream: BusState::default(),
             monitor_output_mix: OutputBus::Monitor,
             audition_mode: AuditionMode::Monitor,
+            audition_custom_mix_id: None,
             dual_output_mode: DualOutputMode::Primary,
             dual_output_mirror_audition: true,
             a2: BusState::default(),
             a3: BusState::default(),
             b2: BusState::default(),
+            monitor_label: None,
+            stream_label: None,
+            hide_monitor_mix: false,
+            hide_stream_mix: false,
         }
     }
 }
 
 impl MasterBusState {
+    /// Display label for the built-in Monitor bus (`"My Mix"` when unset or blank).
+    pub fn monitor_display_name(&self) -> &str {
+        self.monitor_label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("My Mix")
+    }
+
+    /// Display label for the built-in Stream bus (`"Stream Mix"` when unset or blank).
+    pub fn stream_display_name(&self) -> &str {
+        self.stream_label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Stream Mix")
+    }
+
     /// Resolves the effective audition mode while honoring direct legacy `monitor_output_mix` mutations.
     pub const fn effective_audition_mode(&self) -> AuditionMode {
         match (self.audition_mode, self.monitor_output_mix) {
@@ -1420,6 +1531,21 @@ impl MasterBusState {
             (AuditionMode::Stream, _) => AuditionMode::Stream,
             (AuditionMode::Monitor, OutputBus::Stream) => AuditionMode::Stream,
             (AuditionMode::Monitor, OutputBus::Monitor) => AuditionMode::Monitor,
+        }
+    }
+
+    /// Resolves the effective listening target, preferring a valid `audition_custom_mix_id`
+    /// over the built-in `AuditionMode`.
+    pub fn effective_audition_target(&self, custom_mixes: &[CustomMixState]) -> AuditionTarget {
+        if let Some(id) = self.audition_custom_mix_id {
+            if custom_mixes.iter().any(|m| m.id == id) {
+                return AuditionTarget::Custom { id };
+            }
+        }
+        match self.effective_audition_mode() {
+            AuditionMode::Monitor => AuditionTarget::Monitor,
+            AuditionMode::Stream => AuditionTarget::Stream,
+            AuditionMode::Both => AuditionTarget::Both,
         }
     }
 
@@ -1444,14 +1570,99 @@ impl MasterBusState {
     }
 }
 
+/// Dynamic recording tap target for the Studio Recorder (built-in buses, combined `Both`, or any Custom Mix).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RecordingSource {
+    Monitor,
+    #[default]
+    Stream,
+    Both,
+    Custom {
+        id: MixId,
+    },
+}
+
+impl From<OutputBus> for RecordingSource {
+    fn from(bus: OutputBus) -> Self {
+        match bus {
+            OutputBus::Monitor => Self::Monitor,
+            OutputBus::Stream => Self::Stream,
+        }
+    }
+}
+
+impl RecordingSource {
+    pub const fn legacy_bus(self) -> OutputBus {
+        match self {
+            Self::Monitor => OutputBus::Monitor,
+            Self::Stream | Self::Both | Self::Custom { .. } => OutputBus::Stream,
+        }
+    }
+}
+
+/// WAV sample format / bit depth supported by the Studio Recorder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WavBitDepth {
+    #[default]
+    Pcm16,
+    Pcm24,
+    Float32,
+}
+
+impl WavBitDepth {
+    pub const fn bits_per_sample(self) -> u16 {
+        match self {
+            Self::Pcm16 => 16,
+            Self::Pcm24 => 24,
+            Self::Float32 => 32,
+        }
+    }
+
+    pub const fn bytes_per_sample(self) -> u16 {
+        self.bits_per_sample() / 8
+    }
+
+    /// RIFF/WAVE `wFormatTag`: `1` = integer PCM, `3` = IEEE 32-bit float.
+    pub const fn format_tag(self) -> u16 {
+        match self {
+            Self::Pcm16 | Self::Pcm24 => 1,
+            Self::Float32 => 3,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Pcm16 => "16-bit PCM",
+            Self::Pcm24 => "24-bit PCM",
+            Self::Float32 => "32-bit Float",
+        }
+    }
+
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::Pcm16 => "16-bit",
+            Self::Pcm24 => "24-bit",
+            Self::Float32 => "32f",
+        }
+    }
+}
+
 /// Live status of the 1-click WAV tape recorder.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecorderStatus {
     pub is_recording: bool,
     pub source_bus: OutputBus,
+    #[serde(default)]
+    pub source: RecordingSource,
+    #[serde(default)]
+    pub bit_depth: WavBitDepth,
     pub sample_rate: u32,
     pub elapsed_ms: u64,
     pub frames_written: u64,
+    #[serde(default)]
+    pub dropped_frames: u64,
     pub active_file: Option<String>,
     pub last_file: Option<String>,
     pub recordings_dir: String,
@@ -1462,9 +1673,12 @@ impl Default for RecorderStatus {
         Self {
             is_recording: false,
             source_bus: OutputBus::Stream,
+            source: RecordingSource::Stream,
+            bit_depth: WavBitDepth::Pcm16,
             sample_rate: DEFAULT_SAMPLE_RATE,
             elapsed_ms: 0,
             frames_written: 0,
+            dropped_frames: 0,
             active_file: None,
             last_file: None,
             recordings_dir: String::new(),
@@ -1485,6 +1699,9 @@ pub struct SoundPad {
     pub volume_db: f32,
     pub route_to_monitor: bool,
     pub route_to_stream: bool,
+    /// Optional custom output mixes (e.g., `MicFX`) this pad also fires into.
+    #[serde(default)]
+    pub custom_mix_ids: Vec<MixId>,
 }
 
 impl Default for SoundPad {
@@ -1499,6 +1716,7 @@ impl Default for SoundPad {
             volume_db: -6.0,
             route_to_monitor: true,
             route_to_stream: true,
+            custom_mix_ids: Vec::new(),
         }
     }
 }
@@ -1606,6 +1824,14 @@ pub struct AudioEngineStatus {
     pub sample_rate: u32,
     pub buffer_frames: u32,
     pub xrun_count: u64,
+    #[serde(default)]
+    pub exclusive_active: bool,
+    #[serde(default)]
+    pub output_format: String,
+    /// True when at least one virtual mix (such as `MicFX`) opened in Exclusive isolation so
+    /// Windows `PROCESS_LOOPBACK` (Discord Entire-Screen Share) cannot tap its audio.
+    #[serde(default)]
+    pub virtual_mic_isolated: bool,
 }
 
 /// Per-channel or per-bus real-time metering sample.
@@ -1662,6 +1888,13 @@ impl Default for SpectrumData {
     }
 }
 
+/// Custom-mix scoped meter reading entry inside a `MeterSnapshot`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct MixMeter {
+    pub mix_id: MixId,
+    pub reading: MeterReading,
+}
+
 /// Bounded-rate metering snapshot published only while audio is active.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct MeterSnapshot {
@@ -1670,6 +1903,8 @@ pub struct MeterSnapshot {
     pub channels: Vec<ChannelMeter>,
     pub monitor_master: MeterReading,
     pub stream_master: MeterReading,
+    #[serde(default)]
+    pub custom_mix_meters: Vec<MixMeter>,
     #[serde(default)]
     pub master_spectrum: SpectrumData,
     #[serde(default)]
@@ -1684,6 +1919,8 @@ pub struct MixerSnapshot {
     pub engine: AudioEngineConfig,
     #[serde(default)]
     pub custom_mixes: Vec<CustomMixState>,
+    #[serde(default)]
+    pub mix_order: Vec<MixColumnId>,
 }
 
 /// Saved named mixer profile.
@@ -1722,6 +1959,8 @@ pub struct MixerState {
     pub revision: u64,
     #[serde(default)]
     pub custom_mixes: Vec<CustomMixState>,
+    #[serde(default)]
+    pub mix_order: Vec<MixColumnId>,
     /// Channel whose live 32-band FFT spectrum is published in `MeterSnapshot::selected_spectrum`.
     #[serde(default)]
     pub selected_spectrum_channel: Option<ChannelId>,
@@ -1776,6 +2015,7 @@ impl MixerState {
             active_profile: None,
             revision: 0,
             custom_mixes: Vec::new(),
+            mix_order: Vec::new(),
             selected_spectrum_channel: None,
         }
     }
@@ -1802,12 +2042,50 @@ impl MixerState {
         a1 == Some(b1)
     }
 
+    /// Number of currently visible mix columns across built-in Monitor/Stream and `custom_mixes`.
+    pub fn visible_mix_count(&self) -> usize {
+        usize::from(!self.master.hide_monitor_mix)
+            + usize::from(!self.master.hide_stream_mix)
+            + self.custom_mixes.len()
+    }
+
+    /// Visible mix columns in user-configured order: respects `mix_order`, skips hidden built-ins
+    /// and deleted custom mixes, and appends any unlisted visible mixes in default order.
+    pub fn ordered_visible_mix_columns(&self) -> Vec<MixColumnId> {
+        let mut defaults = Vec::with_capacity(self.custom_mixes.len() + 2);
+        if !self.master.hide_monitor_mix {
+            defaults.push(MixColumnId::Monitor);
+        }
+        if !self.master.hide_stream_mix {
+            defaults.push(MixColumnId::Stream);
+        }
+        defaults.extend(
+            self.custom_mixes
+                .iter()
+                .map(|m| MixColumnId::Custom { id: m.id }),
+        );
+
+        let mut ordered = Vec::with_capacity(defaults.len());
+        for &col in &self.mix_order {
+            if defaults.contains(&col) && !ordered.contains(&col) {
+                ordered.push(col);
+            }
+        }
+        for col in defaults {
+            if !ordered.contains(&col) {
+                ordered.push(col);
+            }
+        }
+        ordered
+    }
+
     pub fn to_snapshot(&self) -> MixerSnapshot {
         MixerSnapshot {
             channels: self.channels.clone(),
             master: self.master.clone(),
             engine: self.engine,
             custom_mixes: self.custom_mixes.clone(),
+            mix_order: self.mix_order.clone(),
         }
     }
 }
@@ -1838,7 +2116,7 @@ pub enum MixerEvent {
     },
     MasterUpdated {
         revision: u64,
-        master: MasterBusState,
+        master: Box<MasterBusState>,
     },
     DevicesChanged {
         devices: Vec<AudioDeviceInfo>,

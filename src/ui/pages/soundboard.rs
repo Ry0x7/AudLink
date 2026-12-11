@@ -23,6 +23,7 @@ use crate::ui::design::typography::{
     TEXT_SECTION,
 };
 use crate::ui::model::{format_db, format_percent, gain_db_to_ratio, ratio_to_gain_db};
+use crate::ui::pages::{page_column, page_scaffold};
 use crate::ui::state::MixerView;
 
 /// Apple-Pro accent swatches offered when adding a custom WAV pad.
@@ -86,7 +87,11 @@ impl MixerView {
                                 div()
                                     .text_size(px(TEXT_CONTROL))
                                     .text_color(p.text_secondary)
-                                    .child("One-click audio pads routed to My Mix or Stream"),
+                                    .child(format!(
+                                        "One-click audio pads routed to {}, {}, or any Custom Mix (like MicFX for Discord)",
+                                        self.state.master.monitor_display_name(),
+                                        self.state.master.stream_display_name()
+                                    )),
                             ),
                     ),
             )
@@ -187,19 +192,13 @@ impl MixerView {
             grid.into_any_element()
         };
 
-        div()
-            .id("soundboard-page")
-            .flex_1()
-            .min_h(px(0.0))
-            .w_full()
-            .overflow_y_scroll()
-            .p(px(20.0))
-            .flex()
-            .flex_col()
-            .gap(px(16.0))
-            .child(header)
-            .children(add_form)
-            .child(pads_body)
+        page_scaffold(
+            "soundboard-page",
+            page_column()
+                .child(header)
+                .children(add_form)
+                .child(pads_body),
+        )
     }
 
     fn render_add_pad_form(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
@@ -226,7 +225,7 @@ impl MixerView {
         }
 
         div()
-            .p(px(14.0))
+            .p(px(18.0))
             .rounded(px(RADIUS_CARD))
             .bg(p.bg_surface)
             .border_1()
@@ -397,8 +396,6 @@ impl MixerView {
                                         .items_center()
                                         .rounded(px(RADIUS_PILL))
                                         .bg(p.bg_elevated)
-                                        .border_1()
-                                        .border_color(p.border_subtle)
                                         .text_size(px(10.5))
                                         .text_color(p.text_secondary)
                                         .child(hk),
@@ -471,66 +468,90 @@ impl MixerView {
                                     .child(vol_readout),
                             ),
                     )
-                    .child(
+                    .child({
+                        let mon_name = self.state.master.monitor_display_name().to_owned();
+                        let str_name = self.state.master.stream_display_name().to_owned();
+                        let mut route_pills = div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(5.0))
+                            .child(
+                                toggle_pill(
+                                    ElementId::Name(format!("pad-mon-{}", pad.id).into()),
+                                    mon_name,
+                                    pad.route_to_monitor,
+                                    p.accent,
+                                    p,
+                                )
+                                .gap(px(4.0))
+                                .child(icon(
+                                    HEADPHONES,
+                                    11.0,
+                                    if pad.route_to_monitor {
+                                        p.white
+                                    } else {
+                                        p.text_muted
+                                    },
+                                ))
+                                .on_click(cx.listener(
+                                    move |view, _, _, cx| {
+                                        view.toggle_sound_pad_route(&id_mon, true, cx);
+                                    },
+                                )),
+                            )
+                            .child(
+                                toggle_pill(
+                                    ElementId::Name(format!("pad-str-{}", pad.id).into()),
+                                    str_name,
+                                    pad.route_to_stream,
+                                    p.success,
+                                    p,
+                                )
+                                .gap(px(4.0))
+                                .child(icon(
+                                    BROADCAST,
+                                    11.0,
+                                    if pad.route_to_stream {
+                                        p.white
+                                    } else {
+                                        p.text_muted
+                                    },
+                                ))
+                                .on_click(cx.listener(
+                                    move |view, _, _, cx| {
+                                        view.toggle_sound_pad_route(&id_str, false, cx);
+                                    },
+                                )),
+                            );
+                        for mix in &self.state.custom_mixes {
+                            let mix_id = mix.id;
+                            let active = pad.custom_mix_ids.contains(&mix_id);
+                            let mix_tint = parse_hex_color(&mix.color_accent, p.warn);
+                            let pad_id_c = pad.id.clone();
+                            route_pills = route_pills.child(
+                                toggle_pill(
+                                    ElementId::Name(format!("pad-cmix-{}-{mix_id}", pad.id).into()),
+                                    mix.name.clone(),
+                                    active,
+                                    mix_tint,
+                                    p,
+                                )
+                                .on_click(cx.listener(
+                                    move |view, _, _, cx| {
+                                        view.toggle_sound_pad_custom_mix(&pad_id_c, mix_id, cx);
+                                    },
+                                )),
+                            );
+                        }
                         div()
                             .flex()
                             .items_center()
                             .justify_between()
                             .gap(px(6.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(5.0))
-                                    .child(
-                                        toggle_pill(
-                                            ElementId::Name(format!("pad-mon-{}", pad.id).into()),
-                                            "My Mix",
-                                            pad.route_to_monitor,
-                                            p.accent,
-                                            p,
-                                        )
-                                        .gap(px(4.0))
-                                        .child(icon(
-                                            HEADPHONES,
-                                            11.0,
-                                            if pad.route_to_monitor {
-                                                p.white
-                                            } else {
-                                                p.text_muted
-                                            },
-                                        ))
-                                        .on_click(
-                                            cx.listener(move |view, _, _, cx| {
-                                                view.toggle_sound_pad_route(&id_mon, true, cx);
-                                            }),
-                                        ),
-                                    )
-                                    .child(
-                                        toggle_pill(
-                                            ElementId::Name(format!("pad-str-{}", pad.id).into()),
-                                            "Stream",
-                                            pad.route_to_stream,
-                                            p.success,
-                                            p,
-                                        )
-                                        .gap(px(4.0))
-                                        .child(icon(
-                                            BROADCAST,
-                                            11.0,
-                                            if pad.route_to_stream {
-                                                p.white
-                                            } else {
-                                                p.text_muted
-                                            },
-                                        ))
-                                        .on_click(
-                                            cx.listener(move |view, _, _, cx| {
-                                                view.toggle_sound_pad_route(&id_str, false, cx);
-                                            }),
-                                        ),
-                                    ),
-                            )
+                            .child(route_pills)
                             .child(
                                 icon_button(
                                     ElementId::Name(format!("pad-del-{}", pad.id).into()),
@@ -545,8 +566,8 @@ impl MixerView {
                                         view.delete_sound_pad(&id_del, cx);
                                     },
                                 )),
-                            ),
-                    ),
+                            )
+                    }),
             )
             .children(flash_overlay)
     }

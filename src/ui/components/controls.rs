@@ -6,17 +6,90 @@ use std::time::Duration;
 
 use gpui::assets::IconName;
 use gpui::{
-    canvas, div, ease_out_quint, prelude::*, px, relative, Animation, AnimationExt, Bounds,
-    Context, Div, ElementId, FontWeight, Hsla, IntoElement, MouseButton, MouseDownEvent,
-    MouseMoveEvent, Pixels, ScrollDelta, ScrollEvent, SharedString, Stateful,
+    canvas, div, ease_out_quint, prelude::*, px, relative, Animation, AnimationExt, App, Bounds,
+    Context, Div, ElementId, Entity, FontWeight, Hsla, IntoElement, MouseButton, MouseDownEvent,
+    MouseMoveEvent, Pixels, Render, ScrollDelta, ScrollEvent, SharedString, Stateful, Window,
 };
+use uuid::Uuid;
 
-use crate::domain::models::{ChannelId, MixId};
-use crate::ui::design::icons::{icon, CHECK};
+use crate::domain::models::{ChannelId, MixColumnId, MixId, OutputBus};
+use crate::ui::design::icons::{icon, CHECK, GRIP_VERTICAL};
 use crate::ui::design::theme::{alpha, ink_on, Palette};
 use crate::ui::design::tokens::{CONTROL_SM_PX, RADIUS_CARD, RADIUS_CONTROL, RADIUS_PILL, SPACE_3};
 use crate::ui::design::typography::{TEXT_CAPTION, TEXT_CONTROL};
 use crate::ui::state::MixerView;
+
+/// Drag payload for reordering mixer channels via native GPUI drag-and-drop.
+#[derive(Debug, Clone)]
+pub struct DragChannel {
+    pub id: ChannelId,
+    pub name: String,
+}
+
+/// Drag payload for reordering output mix columns across Matrix Mixer and Routing.
+#[derive(Debug, Clone)]
+pub struct DragMixColumn {
+    pub col: MixColumnId,
+    pub name: String,
+}
+
+/// Drag payload for reordering audio plugin chain slots on a channel.
+#[derive(Debug, Clone)]
+pub struct DragPluginSlot {
+    pub channel_id: ChannelId,
+    pub slot_id: Uuid,
+    pub name: String,
+}
+
+/// Compact floating pill rendered under the pointer while dragging a channel, mix, or plugin slot.
+pub struct DragBadge {
+    label: SharedString,
+    bg: Hsla,
+    border: Hsla,
+    text: Hsla,
+    accent: Hsla,
+}
+
+impl Render for DragBadge {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(px(10.0))
+            .py(px(6.0))
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .rounded(px(RADIUS_CONTROL))
+            .bg(self.bg)
+            .border_1()
+            .border_color(self.border)
+            .shadow_md()
+            .text_size(px(TEXT_CONTROL))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(self.text)
+            .child(icon(GRIP_VERTICAL, 13.0, self.accent))
+            .child(self.label.clone())
+    }
+}
+
+/// Constructs a floating [`DragBadge`] entity for a GPUI `.on_drag(...)` callback.
+pub fn drag_badge_view(
+    label: impl Into<SharedString>,
+    p: &Palette,
+    cx: &mut App,
+) -> Entity<DragBadge> {
+    let label = label.into();
+    let bg = alpha(p.bg_elevated, 0.94);
+    let border = p.accent;
+    let text = p.text_primary;
+    let accent = p.accent;
+    cx.new(move |_| DragBadge {
+        label,
+        bg,
+        border,
+        text,
+        accent,
+    })
+}
 
 /// Identifies which single-line text input inside `MixerView` currently owns keyboard typing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,6 +101,7 @@ pub enum TextFieldId {
     PadPath,
     NewMixName,
     MixRename(MixId),
+    BuiltinMixRename(OutputBus),
     VstScanPath,
 }
 
@@ -36,7 +110,7 @@ pub enum TextFieldId {
 pub enum SliderInput {
     /// Absolute travel in `[0, 1]` from a click or drag.
     Set(f32),
-    /// Wheel notch: `+1.0` up/right, `-1.0` down/left.
+    /// Shift + Scroll notch: `+1.0` up/right, `-1.0` down/left.
     Step(f32),
     /// Double-click: return to the control's default (unity / center).
     Reset,
@@ -48,7 +122,7 @@ pub type ViewAction = Rc<dyn Fn(&mut MixerView, &mut Context<MixerView>)>;
 const THUMB: f32 = 16.0;
 const TRACK: f32 = 8.0;
 
-/// Pill slider (8px track, accent fill, 16px white thumb). Click, drag, scroll, double-click reset.
+/// Pill slider (8px track, accent fill, 16px white thumb). Click, drag, Shift + Scroll, double-click reset.
 /// Vertical sliders stretch to their parent's height; horizontal ones to its width.
 pub fn slider(
     id: impl Into<ElementId>,
@@ -82,8 +156,6 @@ pub fn slider(
         })
     };
 
-    let (h_down, b_down) = (handler.clone(), bounds.clone());
-    let (h_move, b_move) = (handler.clone(), bounds.clone());
     let b_paint = bounds.clone();
 
     let track = div()
@@ -149,36 +221,75 @@ pub fn slider(
         outer.h(px(22.0)).w_full().px(px(THUMB / 2.0))
     };
 
-    outer
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |view, ev: &MouseDownEvent, _, cx| {
-                cx.stop_propagation();
-                if ev.click_count >= 2 {
-                    h_down(view, SliderInput::Reset, cx);
-                } else if let Some(r) = to_ratio(b_down.get(), ev.position) {
-                    h_down(view, SliderInput::Set(r), cx);
-                }
-            }),
-        )
-        .on_mouse_move(cx.listener(move |view, ev: &MouseMoveEvent, _, cx| {
-            if ev.dragging() {
-                if let Some(r) = to_ratio(b_move.get(), ev.position) {
-                    h_move(view, SliderInput::Set(r), cx);
+    slider_gestures(outer, handler, bounds, to_ratio, cx).child(inner)
+}
+
+/// Maps a scroll delta to a slider unit step (`±1.0`) only when `Shift` is held.
+/// Bare wheel events return `None` so vertical page and popover scrolling is never hijacked.
+pub(crate) fn slider_wheel_step(shift: bool, delta_y: f32) -> Option<f32> {
+    if !shift || !delta_y.is_finite() || delta_y.abs() <= 0.01 {
+        return None;
+    }
+    Some(delta_y.signum())
+}
+
+/// Shared fader gestures: click/drag -> `Set(to_ratio)`, double-click -> `Reset`, Shift + Scroll ->
+/// `Step(±1)`. `bounds` is the painted track rect, captured each frame by a `canvas` prepaint.
+pub(crate) fn slider_gestures(
+    el: Stateful<Div>,
+    handler: SliderHandler,
+    bounds: Rc<Cell<Bounds<Pixels>>>,
+    to_ratio: impl Fn(Bounds<Pixels>, gpui::Point<Pixels>) -> Option<f32> + Clone + 'static,
+    cx: &mut Context<MixerView>,
+) -> Stateful<Div> {
+    let (h_down, b_down, r_down) = (handler.clone(), bounds.clone(), to_ratio.clone());
+    let h_move = handler.clone();
+    el.on_mouse_down(
+        MouseButton::Left,
+        cx.listener(move |view, ev: &MouseDownEvent, _, cx| {
+            cx.stop_propagation();
+            if ev.click_count >= 2 {
+                h_down(view, SliderInput::Reset, cx);
+            } else if let Some(r) = r_down(b_down.get(), ev.position) {
+                h_down(view, SliderInput::Set(r), cx);
+            }
+        }),
+    )
+    .on_mouse_move(cx.listener(move |view, ev: &MouseMoveEvent, _, cx| {
+        if ev.dragging() {
+            if let Some(r) = to_ratio(bounds.get(), ev.position) {
+                h_move(view, SliderInput::Set(r), cx);
+            }
+        }
+    }))
+    .on_scroll(cx.listener(move |view, ev: &ScrollEvent, _, cx| {
+        if !ev.modifiers.shift {
+            return;
+        }
+        // Windows GPUI translates Shift+WM_MOUSEWHEEL into horizontal `delta.x` (`delta.y == 0`),
+        // so fall back to `x` when `y` is zero.
+        let d = match ev.delta {
+            ScrollDelta::Lines(pt) => {
+                if pt.y.abs() > 0.01 {
+                    pt.y
+                } else {
+                    pt.x
                 }
             }
-        }))
-        .on_scroll(cx.listener(move |view, ev: &ScrollEvent, _, cx| {
-            let d = match ev.delta {
-                ScrollDelta::Lines(pt) => pt.y,
-                ScrollDelta::Pixels(pt) => pt.y.as_f32() / 24.0,
-            };
-            if d.abs() > 0.01 {
-                cx.stop_propagation();
-                handler(view, SliderInput::Step(d.signum()), cx);
+            ScrollDelta::Pixels(pt) => {
+                let y = pt.y.as_f32() / 24.0;
+                if y.abs() > 0.01 {
+                    y
+                } else {
+                    pt.x.as_f32() / 24.0
+                }
             }
-        }))
-        .child(inner)
+        };
+        if let Some(step) = slider_wheel_step(ev.modifiers.shift, d) {
+            cx.stop_propagation();
+            handler(view, SliderInput::Step(step), cx);
+        }
+    }))
 }
 
 /// iOS-style capsule switch (34×20).
@@ -251,7 +362,7 @@ fn segmented_sized(
         .rounded(px(RADIUS_CONTROL + 1.0))
         .bg(p.bg_inset)
         .border_1()
-        .border_color(p.bg_subtle);
+        .border_color(p.border_subtle);
     for (idx, (label, active, action)) in items.into_iter().enumerate() {
         row = row.child(
             div()
@@ -275,11 +386,12 @@ fn segmented_sized(
                     p.text_secondary
                 })
                 .when(active, |d| {
-                    d.bg(p.bg_elevated).border_color(p.border_default)
+                    d.bg(alpha(p.accent, 0.22))
+                        .border_color(alpha(p.accent, 0.55))
                 })
                 .when(!active, |d| {
                     d.border_color(gpui::transparent_black())
-                        .hover(|s| s.text_color(p.text_primary))
+                        .hover(|s| s.bg(p.bg_hover).text_color(p.text_primary))
                 })
                 .cursor_pointer()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -290,8 +402,8 @@ fn segmented_sized(
     row
 }
 
-/// 28×28 borderless icon button with a hover plate; callers attach `on_click`.
-pub fn icon_button(
+/// 28×28 borderless icon button without a pre-attached `on_mouse_down` (for `popover_opener`).
+pub fn icon_button_raw(
     id: impl Into<ElementId>,
     data: IconName,
     tint: Hsla,
@@ -307,8 +419,18 @@ pub fn icon_button(
         .rounded(px(RADIUS_CONTROL))
         .cursor_pointer()
         .hover(|s| s.bg(p.bg_hover))
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .child(icon(data, 16.0, tint))
+}
+
+/// 28×28 borderless icon button with a hover plate; callers attach `on_click`.
+pub fn icon_button(
+    id: impl Into<ElementId>,
+    data: IconName,
+    tint: Hsla,
+    p: &Palette,
+) -> Stateful<Div> {
+    icon_button_raw(id, data, tint, p)
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
 }
 
 /// Capsule toggle pill (bus routes, Mono/Solo). Active = solid accent with contrast-safe ink.
@@ -346,8 +468,8 @@ pub fn toggle_pill(
         .child(label.into())
 }
 
-/// Bordered 28px control-radius button with an optional leading icon; callers attach handlers.
-pub fn button(
+/// Bordered 28px control-radius button without a pre-attached `on_mouse_down` (for `popover_opener`).
+pub fn button_raw(
     id: impl Into<ElementId>,
     leading: Option<IconName>,
     label: impl Into<SharedString>,
@@ -370,11 +492,21 @@ pub fn button(
         .text_color(p.text_primary)
         .cursor_pointer()
         .hover(|s| s.bg(p.bg_hover))
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .when_some(leading, |d, data| {
             d.child(icon(data, 16.0, p.text_secondary))
         })
         .child(label.into())
+}
+
+/// Bordered 28px control-radius button with an optional leading icon; callers attach handlers.
+pub fn button(
+    id: impl Into<ElementId>,
+    leading: Option<IconName>,
+    label: impl Into<SharedString>,
+    p: &Palette,
+) -> Stateful<Div> {
+    button_raw(id, leading, label, p)
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
 }
 
 /// Solid accent call-to-action button.
@@ -464,8 +596,9 @@ pub fn text_input(
         .cursor_text()
         .on_mouse_down(
             MouseButton::Left,
-            cx.listener(move |view, _, _, cx| {
+            cx.listener(move |view, _, window, cx| {
                 cx.stop_propagation();
+                window.focus(&view.focus_handle, cx);
                 view.focus_text_field(field, cx);
             }),
         )
@@ -582,4 +715,35 @@ pub fn caption(text: impl Into<SharedString>, p: &Palette) -> Div {
 /// 1px hairline divider.
 pub fn divider(p: &Palette) -> Div {
     div().my(px(4.0)).h(px(1.0)).w_full().bg(p.border_subtle)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slider_wheel_step_requires_shift_and_ignores_trivial_or_non_finite_deltas() {
+        for delta in [
+            -10.0,
+            -1.0,
+            -0.02,
+            0.0,
+            0.02,
+            1.0,
+            10.0,
+            f32::NAN,
+            f32::INFINITY,
+        ] {
+            assert_eq!(slider_wheel_step(false, delta), None, "delta={delta}");
+        }
+        assert_eq!(slider_wheel_step(true, 0.0), None);
+        assert_eq!(slider_wheel_step(true, 0.01), None);
+        assert_eq!(slider_wheel_step(true, -0.01), None);
+        assert_eq!(slider_wheel_step(true, f32::NAN), None);
+        assert_eq!(slider_wheel_step(true, f32::INFINITY), None);
+        assert_eq!(slider_wheel_step(true, 0.02), Some(1.0));
+        assert_eq!(slider_wheel_step(true, 3.0), Some(1.0));
+        assert_eq!(slider_wheel_step(true, -0.02), Some(-1.0));
+        assert_eq!(slider_wheel_step(true, -3.0), Some(-1.0));
+    }
 }

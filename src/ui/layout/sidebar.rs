@@ -1,24 +1,24 @@
-//! Collapsible studio sidebar (`224px` full / `68px` icon rail) with 6 studio pages, live
-//! profile selector, and quick Setup Wizard access. Active row = `bg_active` + 1px border.
+//! Slim studio rail (`56px` icons / `224px` labeled) with 6 studio pages and quick Profile,
+//! Setup Wizard, and Help access at the bottom. Active row = borderless `bg_active` tile.
 
 use gpui::assets::IconName;
 use gpui::{
-    div, prelude::*, px, Context, Div, ElementId, FontWeight, MouseButton, SharedString, Stateful,
+    div, prelude::*, px, AnyElement, Context, Div, ElementId, FontWeight, MouseButton,
+    SharedString, Stateful, Window,
 };
 
-use crate::ui::components::controls::icon_button;
 use crate::ui::design::icons::{
-    icon, CHEVRON_DOWN, EQ_BANDS, GEAR, MIXER, PAD_GRID, ROUTING, SIDEBAR, SPARKLES, TAPE_REEL,
+    icon, EQ_BANDS, GEAR, HELP_CIRCLE, MIXER, PAD_GRID, ROUTING, SLIDERS, SPARKLES, TAPE_REEL,
 };
 use crate::ui::design::theme::Palette;
-use crate::ui::design::tokens::{
-    CONTROL_MD_PX, CONTROL_SM_PX, NAV_ROW_PX, RADIUS_CONTROL, RADIUS_PILL, SIDEBAR_COLLAPSED_PX,
-    SIDEBAR_WIDTH_PX, SPACE_1, SPACE_2, SPACE_3,
-};
-use crate::ui::design::typography::{TEXT_BODY, TEXT_CONTROL};
+use crate::ui::design::tokens::{NAV_ROW_PX, RADIUS_CONTROL, RADIUS_PILL, SPACE_2, SPACE_3};
+use crate::ui::design::typography::TEXT_BODY;
 use crate::ui::model::NavPage;
 use crate::ui::overlays::popovers::PopoverKind;
 use crate::ui::state::MixerView;
+
+/// Vertical rhythm between rail tiles.
+const RAIL_GAP_PX: f32 = 8.0;
 
 pub(crate) const fn nav_icon(page: NavPage) -> IconName {
     match page {
@@ -31,17 +31,48 @@ pub(crate) const fn nav_icon(page: NavPage) -> IconName {
     }
 }
 
-impl MixerView {
-    pub(crate) fn render_sidebar(&self, cx: &mut Context<Self>) -> Stateful<Div> {
-        let p = self.palette();
-        let collapsed = self.sidebar_collapsed;
-        let width = if collapsed {
-            SIDEBAR_COLLAPSED_PX
-        } else {
-            SIDEBAR_WIDTH_PX
-        };
+/// Borderless rail tile: icon-only (centered) when collapsed, icon + label when expanded.
+fn rail_tile(
+    id: impl Into<ElementId>,
+    leading: AnyElement,
+    label: impl Into<SharedString>,
+    collapsed: bool,
+    p: &Palette,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .w_full()
+        .h(px(NAV_ROW_PX))
+        .px(px(if collapsed { 0.0 } else { SPACE_3 }))
+        .flex()
+        .items_center()
+        .when(collapsed, |d| d.justify_center())
+        .gap(px(SPACE_3))
+        .rounded(px(RADIUS_CONTROL))
+        .text_color(p.text_secondary)
+        .cursor_pointer()
+        .hover(|s| s.bg(p.bg_hover).text_color(p.text_primary))
+        .child(leading)
+        .when(!collapsed, |d| {
+            d.child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .truncate()
+                    .text_size(px(TEXT_BODY))
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(label.into()),
+            )
+        })
+}
 
-        let mut nav_col = div().flex().flex_col().gap(px(SPACE_1));
+impl MixerView {
+    pub(crate) fn render_sidebar(&self, window: &Window, cx: &mut Context<Self>) -> Stateful<Div> {
+        let p = self.palette();
+        let collapsed = self.is_sidebar_collapsed(window);
+        let width = self.sidebar_width(window);
+
+        let mut nav_col = div().flex().flex_col().gap(px(RAIL_GAP_PX));
         for page in NavPage::ALL {
             nav_col = nav_col.child(self.render_nav_row(page, collapsed, &p, cx));
         }
@@ -51,108 +82,85 @@ impl MixerView {
             .active_profile
             .clone()
             .unwrap_or_else(|| "Studio".to_owned());
-
-        let footer = if collapsed {
+        let profile_btn = if collapsed {
             div()
+                .id("sb-profile")
+                .relative()
+                .size(px(36.0))
+                .mx_auto()
                 .flex()
-                .flex_col()
                 .items_center()
-                .gap(px(6.0))
-                .pt(px(8.0))
-                .border_t_1()
-                .border_color(p.border_subtle)
-                .child(Self::popover_opener(
-                    icon_button("sb-prof-rail", SPARKLES, p.accent, &p),
-                    PopoverKind::Menu,
-                    cx,
-                ))
+                .justify_center()
+                .rounded(px(RADIUS_CONTROL))
+                .bg(p.bg_surface)
+                .cursor_pointer()
+                .hover(|s| s.bg(p.bg_hover))
+                .child(icon(SLIDERS, 18.0, p.text_secondary))
                 .child(
-                    icon_button("sb-collapse-rail", SIDEBAR, p.text_secondary, &p)
-                        .on_click(cx.listener(|view, _, _, cx| view.toggle_sidebar(cx))),
+                    div()
+                        .absolute()
+                        .top(px(5.0))
+                        .right(px(5.0))
+                        .size(px(6.0))
+                        .rounded(px(RADIUS_PILL))
+                        .bg(p.accent),
                 )
         } else {
-            div()
+            let profile_icon = div()
+                .relative()
+                .size(px(20.0))
                 .flex()
-                .flex_col()
-                .gap(px(SPACE_2))
-                .pt(px(SPACE_3))
-                .border_t_1()
-                .border_color(p.border_subtle)
-                .child(Self::popover_opener(
-                    div()
-                        .id("sb-profile-pill")
-                        .w_full()
-                        .h(px(CONTROL_MD_PX))
-                        .px(px(SPACE_3))
-                        .flex()
-                        .items_center()
-                        .gap(px(SPACE_2))
-                        .rounded(px(RADIUS_CONTROL))
-                        .bg(p.bg_elevated)
-                        .border_1()
-                        .border_color(p.border_default)
-                        .cursor_pointer()
-                        .hover(|s| s.bg(p.bg_hover))
-                        .child(
-                            div()
-                                .size(px(7.0))
-                                .flex_none()
-                                .rounded(px(RADIUS_PILL))
-                                .bg(p.accent),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .truncate()
-                                .text_size(px(TEXT_CONTROL))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(p.text_primary)
-                                .child(profile_name),
-                        )
-                        .child(icon(CHEVRON_DOWN, 16.0, p.text_muted)),
-                    PopoverKind::Menu,
-                    cx,
-                ))
+                .items_center()
+                .justify_center()
+                .child(icon(SLIDERS, 18.0, p.text_secondary))
                 .child(
                     div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(6.0))
-                        .child(
-                            div()
-                                .id("sb-wizard")
-                                .flex_1()
-                                .h(px(CONTROL_SM_PX))
-                                .px(px(SPACE_2))
-                                .flex()
-                                .items_center()
-                                .gap(px(SPACE_2))
-                                .rounded(px(RADIUS_CONTROL))
-                                .text_size(px(TEXT_CONTROL))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(p.text_secondary)
-                                .cursor_pointer()
-                                .hover(|s| s.bg(p.bg_hover).text_color(p.text_primary))
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_click(cx.listener(|view, _, _, cx| view.open_onboarding(cx)))
-                                .child(icon(SPARKLES, 16.0, p.text_muted))
-                                .child("Setup Wizard"),
-                        )
-                        .child(
-                            icon_button("sb-collapse", SIDEBAR, p.text_secondary, &p)
-                                .on_click(cx.listener(|view, _, _, cx| view.toggle_sidebar(cx))),
-                        ),
+                        .absolute()
+                        .top(px(0.0))
+                        .right(px(0.0))
+                        .size(px(6.0))
+                        .rounded(px(RADIUS_PILL))
+                        .bg(p.accent),
                 )
+                .into_any_element();
+            rail_tile("sb-profile", profile_icon, profile_name, false, &p).bg(p.bg_surface)
         };
+
+        let footer = div()
+            .flex()
+            .flex_col()
+            .gap(px(RAIL_GAP_PX))
+            .child(Self::popover_opener(profile_btn, PopoverKind::Menu, cx))
+            .child(
+                rail_tile(
+                    "sb-wizard",
+                    icon(SPARKLES, 20.0, p.text_muted).into_any_element(),
+                    "Setup Wizard",
+                    collapsed,
+                    &p,
+                )
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(|view, _, _, cx| view.open_onboarding(cx))),
+            )
+            .child(
+                rail_tile(
+                    "sb-help",
+                    icon(HELP_CIRCLE, 20.0, p.text_muted).into_any_element(),
+                    "Help & Guide",
+                    collapsed,
+                    &p,
+                )
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(|view, _, _, cx| view.toggle_help(cx))),
+            );
 
         div()
             .id("apple-sidebar")
             .flex_none()
             .w(px(width))
             .h_full()
-            .p(px(if collapsed { SPACE_2 } else { SPACE_3 }))
+            .px(px(if collapsed { SPACE_2 } else { SPACE_3 }))
+            .py(px(SPACE_3))
             .flex()
             .flex_col()
             .justify_between()
@@ -173,7 +181,7 @@ impl MixerView {
         let active = self.active_page == page;
         let rec_live = page == NavPage::Recorder && self.recorder.is_recording;
         let tint = if active {
-            p.accent
+            p.text_accent
         } else if rec_live {
             p.danger
         } else {
@@ -193,16 +201,12 @@ impl MixerView {
             .when(collapsed, |d| d.justify_center())
             .gap(px(SPACE_3))
             .rounded(px(RADIUS_CONTROL))
-            .border_1()
             .cursor_pointer()
             .map(|d| {
                 if active {
-                    d.bg(p.bg_active)
-                        .border_color(p.border_default)
-                        .text_color(p.text_primary)
+                    d.bg(p.bg_active).text_color(p.text_primary)
                 } else {
-                    d.border_color(gpui::transparent_black())
-                        .text_color(p.text_secondary)
+                    d.text_color(p.text_secondary)
                         .hover(|s| s.bg(p.bg_hover).text_color(p.text_primary))
                 }
             })

@@ -55,6 +55,26 @@ const SYSTEM_PROCESSES: &[&str] = &[
     "msmpeng",
     "securityhealthservice",
     "audlink",
+    "audiorist",
+];
+
+/// Non-audio utility / shell / crashpad child executables that must never receive a
+/// persisted `AudioPolicyConfig` override when walking an isolated app's process tree.
+const NON_ISOLABLE_CHILD_PROCESSES: &[&str] = &[
+    "cmd",
+    "powershell",
+    "pwsh",
+    "explorer",
+    "werfault",
+    "wermgr",
+    "crashpad_handler",
+    "crashreporter",
+    "crashhandler",
+    "crashhandler64",
+    "elevation_service",
+    "updater",
+    "taskkill",
+    "reg",
 ];
 
 /// Canonical brand names for common audio sources (lowercase stem → display).
@@ -120,7 +140,11 @@ pub fn build_app_list(
     let mut best: HashMap<String, (bool, bool, &ProcessEntry)> = HashMap::new();
     for p in processes {
         let stem = &stems[&p.pid];
-        if p.pid <= 4 || p.pid == own_pid || stem.is_empty() || SYSTEM_PROCESSES.contains(&&**stem)
+        if p.pid <= 4
+            || p.pid == own_pid
+            || is_self_or_ancestor(processes, p.pid, own_pid)
+            || stem.is_empty()
+            || SYSTEM_PROCESSES.contains(&&**stem)
         {
             continue;
         }
@@ -180,6 +204,138 @@ pub fn resolve_pid(
         .find(|p| !named.iter().any(|q| q.pid == p.parent_pid))
         .or(named.first())
         .map(|p| p.pid)
+}
+
+/// True when `candidate_pid` is `own_pid` or an ancestor process of `own_pid`.
+///
+/// Running `PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE` on an ancestor
+/// (such as `explorer.exe`, a terminal, or a parent launcher) would capture
+/// AudLink's own render streams — including the user's mic — causing an instant loop.
+pub fn is_self_or_ancestor(processes: &[ProcessEntry], candidate_pid: u32, own_pid: u32) -> bool {
+    if candidate_pid == 0 || own_pid == 0 {
+        return false;
+    }
+    if candidate_pid == own_pid {
+        return true;
+    }
+    let mut cur = own_pid;
+    for _ in 0..64 {
+        let Some(parent) = processes
+            .iter()
+            .find(|p| p.pid == cur)
+            .map(|p| p.parent_pid)
+        else {
+            break;
+        };
+        if parent == 0 || parent == cur {
+            break;
+        }
+        if parent == candidate_pid {
+            return true;
+        }
+        cur = parent;
+    }
+    false
+}
+
+/// Resolves the safe process-tree root PID for `process_name` so `INCLUDE_TARGET_PROCESS_TREE`
+/// covers multi-process apps (Chrome/Discord/Spotify audio subprocesses) while strictly
+/// refusing `own_pid` or any ancestor of `own_pid`.
+pub fn resolve_app_tree_pid(
+    processes: &[ProcessEntry],
+    process_name: &str,
+    pid: Option<u32>,
+    own_pid: u32,
+) -> Option<u32> {
+    let stem = process_stem(process_name);
+    let mut target = resolve_pid(processes, process_name, pid)?;
+    // Climb parent links ONLY within the same executable stem so e.g. a Chrome audio
+    // subprocess promotes to its own browser root without climbing into `explorer.exe`.
+    for _ in 0..32 {
+        let Some(entry) = processes.iter().find(|p| p.pid == target) else {
+            break;
+        };
+        let parent_pid = entry.parent_pid;
+        if parent_pid == 0 || parent_pid == target {
+            break;
+        }
+        let same_stem_parent = processes
+            .iter()
+            .find(|p| p.pid == parent_pid && process_stem(&p.exe_name) == stem);
+        let Some(parent) = same_stem_parent else {
+            break;
+        };
+        if is_self_or_ancestor(processes, parent.pid, own_pid) {
+            break;
+        }
+        target = parent.pid;
+    }
+    if is_self_or_ancestor(processes, target, own_pid) {
+        return None;
+    }
+    Some(target)
+}
+
+/// Collects one representative PID per unique non-system executable in `root_pid`'s process tree
+/// (starting with `root_pid` itself), skipping `own_pid`, ancestors of `own_pid`, and OS helper
+/// shells/crashpad processes.
+///
+/// Used so Windows `AudioPolicyConfig` isolates helper child executables that actually play an
+/// app's audio (e.g. `spotifast.exe` -> `soloist.exe`, WebView2 `msedgewebview2.exe`, game
+/// launchers -> `*-Win64-Shipping.exe`, `DiscordHookHelper64.exe`).
+pub fn collect_app_tree_policy_pids(
+    processes: &[ProcessEntry],
+    root_pid: u32,
+    own_pid: u32,
+) -> Vec<(u32, String)> {
+    if root_pid <= 4 || is_self_or_ancestor(processes, root_pid, own_pid) {
+        return Vec::new();
+    }
+    let Some(root) = processes.iter().find(|p| p.pid == root_pid) else {
+        return Vec::new();
+    };
+    let mut out: Vec<(u32, String)> = Vec::new();
+    let mut seen_stems: HashSet<String> = HashSet::new();
+    let mut visited_pids: HashSet<u32> = HashSet::new();
+    let mut queue: std::collections::VecDeque<(u32, u8)> = std::collections::VecDeque::new();
+
+    visited_pids.insert(root.pid);
+    queue.push_back((root.pid, 0));
+
+    let root_stem = process_stem(&root.exe_name);
+    if !root_stem.is_empty()
+        && !SYSTEM_PROCESSES.contains(&root_stem.as_str())
+        && !NON_ISOLABLE_CHILD_PROCESSES.contains(&root_stem.as_str())
+    {
+        seen_stems.insert(root_stem.clone());
+        out.push((root.pid, root_stem));
+    }
+
+    while let Some((parent, depth)) = queue.pop_front() {
+        if depth >= 8 {
+            continue;
+        }
+        for child in processes.iter().filter(|p| p.parent_pid == parent) {
+            if child.pid <= 4
+                || !visited_pids.insert(child.pid)
+                || is_self_or_ancestor(processes, child.pid, own_pid)
+            {
+                continue;
+            }
+            queue.push_back((child.pid, depth + 1));
+            let stem = process_stem(&child.exe_name);
+            if stem.is_empty()
+                || SYSTEM_PROCESSES.contains(&stem.as_str())
+                || NON_ISOLABLE_CHILD_PROCESSES.contains(&stem.as_str())
+            {
+                continue;
+            }
+            if seen_stems.insert(stem.clone()) {
+                out.push((child.pid, stem));
+            }
+        }
+    }
+    out
 }
 
 /// True when `pid` is alive and still runs `process_name` (PIDs get recycled).
@@ -338,5 +494,75 @@ mod tests {
         assert_eq!(resolve_pid(&procs, "chrome.exe", Some(300)), Some(200));
         assert_eq!(resolve_pid(&procs, "missing.exe", None), None);
         assert!(!is_running(&procs, 300, "chrome.exe"));
+    }
+
+    #[test]
+    fn self_and_ancestor_processes_are_excluded_from_app_list_and_tree_capture() {
+        // explorer(10) -> WindowsTerminal(20) -> audlink(30)
+        // explorer(10) -> chrome(100) -> chrome(101 audio service)
+        let procs = [
+            p(10, 4, "explorer.exe"),
+            p(20, 10, "WindowsTerminal.exe"),
+            p(30, 20, "audlink.exe"),
+            p(100, 10, "chrome.exe"),
+            p(101, 100, "chrome.exe"),
+            p(200, 10, "Spotify.exe"),
+        ];
+        assert!(is_self_or_ancestor(&procs, 30, 30));
+        assert!(is_self_or_ancestor(&procs, 20, 30));
+        assert!(is_self_or_ancestor(&procs, 10, 30));
+        assert!(!is_self_or_ancestor(&procs, 100, 30));
+        assert!(!is_self_or_ancestor(&procs, 101, 30));
+
+        // Ancestors (explorer, WindowsTerminal) and self (audlink) are omitted from the app picker.
+        let sessions: HashSet<u32> = [101, 200].into_iter().collect();
+        let apps = build_app_list(&procs, &sessions, 30);
+        let names: Vec<_> = apps.iter().map(|a| a.display_name.as_str()).collect();
+        assert_eq!(names, ["Chrome", "Spotify"]);
+
+        // `resolve_app_tree_pid` promotes Chrome's audio child (101) to Chrome's own root (100)
+        // without climbing into explorer (10), and strictly refuses any ancestor of audlink.
+        assert_eq!(
+            resolve_app_tree_pid(&procs, "chrome.exe", Some(101), 30),
+            Some(100)
+        );
+        assert_eq!(
+            resolve_app_tree_pid(&procs, "WindowsTerminal.exe", Some(20), 30),
+            None
+        );
+        assert_eq!(
+            resolve_app_tree_pid(&procs, "explorer.exe", Some(10), 30),
+            None
+        );
+        assert_eq!(
+            resolve_app_tree_pid(&procs, "audlink.exe", Some(30), 30),
+            None
+        );
+    }
+
+    #[test]
+    fn collect_app_tree_policy_pids_includes_audio_child_exes_and_skips_system_helpers() {
+        // explorer(10) -> spotifast(20388) -> soloist(6104) -> soloist(2112) + conhost(27604)
+        //                                  -> crashpad_handler(9999)
+        let procs = [
+            p(10, 4, "explorer.exe"),
+            p(30, 10, "audlink.exe"),
+            p(20388, 10, "spotifast.exe"),
+            p(6104, 20388, "soloist.exe"),
+            p(2112, 6104, "soloist.exe"),
+            p(27604, 6104, "conhost.exe"),
+            p(9999, 20388, "crashpad_handler.exe"),
+        ];
+        let tree = collect_app_tree_policy_pids(&procs, 20388, 30);
+        assert_eq!(
+            tree,
+            vec![
+                (20388, "spotifast".to_owned()),
+                (6104, "soloist".to_owned()),
+            ]
+        );
+        // Never isolates self or ancestors.
+        assert!(collect_app_tree_policy_pids(&procs, 30, 30).is_empty());
+        assert!(collect_app_tree_policy_pids(&procs, 10, 30).is_empty());
     }
 }

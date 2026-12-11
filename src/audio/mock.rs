@@ -12,11 +12,11 @@ use uuid::Uuid;
 
 use crate::domain::models::{
     AudioAppInfo, AudioDeviceInfo, AudioDirection, AudioEngineConfig, AudioEngineStatus, ChannelId,
-    ChannelKind, MeterSnapshot, MixerState, OutputBus, RecorderStatus, SoundPad,
-    DEFAULT_BUFFER_FRAMES, DEFAULT_SAMPLE_RATE, MAX_CHANNELS,
+    ChannelKind, MeterSnapshot, MixerState, OutputBus, RecorderStatus, RecordingSource, SoundPad,
+    WavBitDepth, DEFAULT_BUFFER_FRAMES, DEFAULT_SAMPLE_RATE, MAX_CHANNELS,
 };
 use crate::domain::ports::AudioBackend;
-use crate::error::Result;
+use crate::error::{AudLinkError, Result};
 
 use super::extras::BackendExtras;
 use super::mixer_engine::AudioMixerEngine;
@@ -32,11 +32,14 @@ struct MockInner {
     channels_synthesized: Vec<Vec<f32>>,
     channels_synthesized_r: Vec<Vec<f32>>,
     tap: Option<RecorderTap>,
+    /// Mock "Windows default playback" output device id.
+    default_output_id: String,
 }
 
 impl MockInner {
     fn new() -> Self {
         Self {
+            default_output_id: "mock-headphones".to_owned(),
             running: false,
             config: AudioEngineConfig::default(),
             state: MixerState::default_studio(),
@@ -117,6 +120,7 @@ impl MockAudioBackend {
             channels: Vec::new(),
             monitor_master: Default::default(),
             stream_master: Default::default(),
+            custom_mix_meters: Vec::new(),
             master_spectrum: Default::default(),
             selected_spectrum: Default::default(),
         });
@@ -210,7 +214,13 @@ impl MockAudioBackend {
             &mut stream_r,
         );
         if let Some(tap) = inner.tap.as_mut() {
-            tap.push_buses((&monitor_l, &monitor_r), (&stream_l, &stream_r));
+            let both = inner.engine.both_output();
+            tap.push_mix_block(
+                (&monitor_l, &monitor_r),
+                (&stream_l, &stream_r),
+                both,
+                |id| inner.engine.custom_mix_output(id),
+            );
         }
         // Physical monitor playback carries the auditioned bus (Monitor or Stream).
         let mut audition_l = vec![0.0; frames];
@@ -236,6 +246,7 @@ impl MockAudioBackend {
                     .collect(),
                 monitor_master: Default::default(),
                 stream_master: Default::default(),
+                custom_mix_meters: Vec::new(),
                 master_spectrum: Default::default(),
                 selected_spectrum: Default::default(),
             }
@@ -397,6 +408,12 @@ impl AudioBackend for MockAudioBackend {
                 true,
             ),
         ];
+        let default_output_id = self
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .default_output_id
+            .clone();
         Ok(names
             .into_iter()
             .map(
@@ -404,13 +421,35 @@ impl AudioBackend for MockAudioBackend {
                     id: id.to_owned(),
                     name: name.to_owned(),
                     direction,
-                    is_default,
+                    is_default: match direction {
+                        AudioDirection::Output => id == default_output_id,
+                        AudioDirection::Input => is_default,
+                    },
                     is_elgato_virtual,
                     sample_rate: DEFAULT_SAMPLE_RATE,
                     channels: 2,
                 },
             )
             .collect())
+    }
+
+    fn set_default_playback_endpoint(&self, device_id: &str) -> Result<()> {
+        let id = device_id.trim();
+        if id.is_empty() {
+            return Err(AudLinkError::validation("device_id", "must not be empty"));
+        }
+        let is_output = self
+            .list_devices()?
+            .iter()
+            .any(|d| d.direction == AudioDirection::Output && d.id == id);
+        if !is_output {
+            return Err(AudLinkError::not_found("output device", id));
+        }
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .default_output_id = id.to_owned();
+        Ok(())
     }
 
     fn start(&self, config: &AudioEngineConfig, initial_state: &MixerState) -> Result<()> {
@@ -450,6 +489,7 @@ impl AudioBackend for MockAudioBackend {
                         .collect(),
                     monitor_master: Default::default(),
                     stream_master: Default::default(),
+                    custom_mix_meters: Vec::new(),
                     master_spectrum: Default::default(),
                     selected_spectrum: Default::default(),
                 }
@@ -514,17 +554,33 @@ impl AudioBackend for MockAudioBackend {
             sample_rate: inner.config.sample_rate,
             buffer_frames: inner.config.buffer_frames,
             xrun_count: 0,
+            exclusive_active: inner.config.exclusive_mode,
+            output_format: if inner.config.exclusive_mode {
+                "32-bit Float Exclusive".to_owned()
+            } else {
+                "32-bit Float Shared".to_owned()
+            },
+            virtual_mic_isolated: false,
         }
     }
 
     fn start_recording(&self, source_bus: OutputBus) -> Result<RecorderStatus> {
+        self.start_recording_source(source_bus.into(), WavBitDepth::Pcm16)
+    }
+
+    fn start_recording_source(
+        &self,
+        source: RecordingSource,
+        bit_depth: WavBitDepth,
+    ) -> Result<RecorderStatus> {
         let sample_rate = self
             .inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .config
             .sample_rate;
-        self.recorder.start(source_bus, sample_rate)
+        self.recorder
+            .start_with_options(source, bit_depth, sample_rate)
     }
 
     fn stop_recording(&self) -> Result<RecorderStatus> {
@@ -572,6 +628,7 @@ impl MockAudioBackend {
                     .collect(),
                 monitor_master: Default::default(),
                 stream_master: Default::default(),
+                custom_mix_meters: Vec::new(),
                 master_spectrum: Default::default(),
                 selected_spectrum: Default::default(),
             };
@@ -686,6 +743,37 @@ mod tests {
         assert!(backend.status().running);
         backend.stop().unwrap();
         assert!(!backend.status().running);
+    }
+
+    #[test]
+    fn set_default_playback_endpoint_moves_single_output_default() {
+        let backend = MockAudioBackend::new();
+        let default_outputs = |b: &MockAudioBackend| -> Vec<String> {
+            b.list_devices()
+                .unwrap()
+                .into_iter()
+                .filter(|d| d.is_default && d.direction == AudioDirection::Output)
+                .map(|d| d.id)
+                .collect()
+        };
+        assert_eq!(default_outputs(&backend), ["mock-headphones"]);
+
+        backend
+            .set_default_playback_endpoint("mock-speakers")
+            .unwrap();
+        assert_eq!(default_outputs(&backend), ["mock-speakers"]);
+        // Input defaults are untouched.
+        assert!(backend
+            .list_devices()
+            .unwrap()
+            .iter()
+            .any(|d| d.is_default && d.id == "mock-mic"));
+
+        // Unknown, input-only, or empty ids are rejected and leave the default as-is.
+        assert!(backend.set_default_playback_endpoint("mock-mic").is_err());
+        assert!(backend.set_default_playback_endpoint("nope").is_err());
+        assert!(backend.set_default_playback_endpoint("  ").is_err());
+        assert_eq!(default_outputs(&backend), ["mock-speakers"]);
     }
 
     #[test]

@@ -39,7 +39,7 @@ impl Render for MixerView {
         }
 
         let page_inner = match self.active_page {
-            NavPage::Mixer => self.render_mixer_page(cx).into_any_element(),
+            NavPage::Mixer => self.render_mixer_page(window, cx).into_any_element(),
             NavPage::Soundboard => self.render_soundboard_page(cx).into_any_element(),
             NavPage::Recorder => self.render_recorder_page(cx).into_any_element(),
             NavPage::Effects => self.render_effects_page(cx).into_any_element(),
@@ -72,7 +72,10 @@ impl Render for MixerView {
             }))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|view, _, _, cx| view.blur_text_field(cx)),
+                cx.listener(|view, _, window, cx| {
+                    window.focus(&view.focus_handle, cx);
+                    view.blur_text_field(cx);
+                }),
             )
             .relative()
             .size_full()
@@ -90,7 +93,7 @@ impl Render for MixerView {
                     .w_full()
                     .flex()
                     .flex_row()
-                    .child(self.render_sidebar(cx))
+                    .child(self.render_sidebar(window, cx))
                     .child(
                         div()
                             .flex_1()

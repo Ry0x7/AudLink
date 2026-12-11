@@ -218,7 +218,7 @@ pub fn app_icon_badge(process_name: &str, pid: Option<u32>, size: f32, p: &Palet
         .border_color(alpha(p.accent, 0.30))
         .text_size(px((size * 0.42).round()))
         .font_weight(FontWeight::SEMIBOLD)
-        .text_color(p.accent)
+        .text_color(p.text_accent)
         .child(initial)
 }
 

@@ -37,13 +37,14 @@ mod win32_window {
     use gpui::Window;
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use windows::core::PCWSTR;
-    use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, WPARAM};
+    use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, RECT, WPARAM};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetSystemMetrics, IsIconic, IsWindowVisible, IsZoomed, LoadImageW, PostMessageW,
-        SendMessageW, SetClassLongPtrW, SetForegroundWindow, ShowWindow, GCLP_HICON, GCLP_HICONSM,
-        ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_SHARED, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE,
-        SM_CXICON, SM_CXSMICON, SW_HIDE, SW_RESTORE, SW_SHOW, WM_SETICON, WM_SYSCOMMAND,
+        GetForegroundWindow, GetSystemMetrics, GetWindowRect, IsIconic, IsWindowVisible, IsZoomed,
+        LoadImageW, PostMessageW, SendMessageW, SetClassLongPtrW, SetForegroundWindow, ShowWindow,
+        GCLP_HICON, GCLP_HICONSM, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_SHARED, SC_MAXIMIZE,
+        SC_MINIMIZE, SC_RESTORE, SM_CXICON, SM_CXSMICON, SW_HIDE, SW_RESTORE, SW_SHOW, WM_SETICON,
+        WM_SYSCOMMAND,
     };
 
     pub fn window_hwnd(window: &Window) -> isize {
@@ -63,6 +64,37 @@ mod win32_window {
         let h = HWND(hwnd as *mut core::ffi::c_void);
         // SAFETY: `h` is a live top-level Win32 window handle owned by this process.
         unsafe { IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() }
+    }
+
+    pub fn window_render_tier(hwnd: isize) -> super::WindowRenderTier {
+        if hwnd == 0 {
+            return super::WindowRenderTier::Foreground;
+        }
+        let h = HWND(hwnd as *mut core::ffi::c_void);
+        // SAFETY: read-only Win32 window state / rect queries on live HWNDs.
+        unsafe {
+            if !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() {
+                return super::WindowRenderTier::Hidden;
+            }
+            let fg = GetForegroundWindow();
+            if fg == h {
+                return super::WindowRenderTier::Foreground;
+            }
+            if !fg.0.is_null() && IsWindowVisible(fg).as_bool() && !IsIconic(fg).as_bool() {
+                let mut our_r = RECT::default();
+                let mut fg_r = RECT::default();
+                if GetWindowRect(h, &mut our_r).is_ok()
+                    && GetWindowRect(fg, &mut fg_r).is_ok()
+                    && super::rect_covers(
+                        (fg_r.left, fg_r.top, fg_r.right, fg_r.bottom),
+                        (our_r.left, our_r.top, our_r.right, our_r.bottom),
+                    )
+                {
+                    return super::WindowRenderTier::Hidden;
+                }
+            }
+            super::WindowRenderTier::Background
+        }
     }
 
     pub fn is_hwnd_maximized(hwnd: isize) -> bool {
@@ -180,6 +212,37 @@ mod win32_window {
             );
             let _ = SetForegroundWindow(h);
         }
+    }
+}
+
+/// Visibility/focus tier governing how aggressively UI VU meters repaint the D3D11 swapchain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WindowRenderTier {
+    /// Minimized, hidden to tray, or fully covered behind a fullscreen game: 0 meter redraws.
+    Hidden,
+    /// Visible (e.g. on a second monitor) while another app/game has focus: throttled ~15 Hz meters.
+    Background,
+    /// Active foreground window: smooth ~30 Hz meters.
+    Foreground,
+}
+
+/// True when `outer` (`left, top, right, bottom`) completely encloses `inner` with positive area.
+pub(crate) fn rect_covers(outer: (i32, i32, i32, i32), inner: (i32, i32, i32, i32)) -> bool {
+    let (ol, ot, or, ob) = outer;
+    let (il, it, ir, ib) = inner;
+    ir > il && ib > it && ol <= il && ot <= it && or >= ir && ob >= ib
+}
+
+/// Queries the native window's visibility & occlusion tier without blocking or allocating.
+pub(crate) fn window_render_tier(hwnd: isize) -> WindowRenderTier {
+    #[cfg(windows)]
+    {
+        win32_window::window_render_tier(hwnd)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = hwnd;
+        WindowRenderTier::Foreground
     }
 }
 
@@ -342,6 +405,7 @@ pub fn run_with_application(
     start_minimized: bool,
     startup_error: Option<String>,
     shutdown_tx: Option<oneshot::Sender<()>>,
+    activate_rx: Option<tokio::sync::mpsc::UnboundedReceiver<()>>,
 ) {
     let shutdown_slot = Rc::new(RefCell::new(shutdown_tx));
     let shutdown_on_quit = shutdown_slot.clone();
@@ -477,6 +541,7 @@ pub fn run_with_application(
                 true
             });
 
+            let hwnd_for_view = hwnd_slot_open.clone();
             let entity = cx.new(|cx| {
                 let view = MixerView::new(
                     service,
@@ -485,6 +550,7 @@ pub fn run_with_application(
                     settings,
                     tray_available,
                     close_flag_open,
+                    hwnd_for_view,
                     hotkeys_for_view,
                     startup_error,
                     cx,
@@ -500,6 +566,30 @@ pub fn run_with_application(
         .detach_and_log_err(cx);
 
         #[cfg(windows)]
+        fn show_and_focus_window(
+            win_hwnd: &Cell<isize>,
+            win_handle: &RefCell<Option<AnyWindowHandle>>,
+            view_entity: &RefCell<Option<Entity<MixerView>>>,
+            cx: &mut gpui::AsyncApp,
+        ) {
+            let hwnd = win_hwnd.get();
+            win32_window::show_hwnd(hwnd);
+            if let Some(handle) = *win_handle.borrow() {
+                let ent = view_entity.borrow().clone();
+                let _ = handle.update(cx, |_, window, cx| {
+                    window.activate_window();
+                    if let Some(v) = ent {
+                        v.update(cx, |view, cx| {
+                            view.focus_handle().focus(window, cx);
+                            cx.notify();
+                        });
+                    }
+                    cx.activate(true);
+                });
+            }
+        }
+
+        #[cfg(windows)]
         fn toggle_window_visibility(
             win_hwnd: &Cell<isize>,
             win_handle: &RefCell<Option<AnyWindowHandle>>,
@@ -510,18 +600,21 @@ pub fn run_with_application(
             if win32_window::is_visible_unminimized(hwnd) {
                 win32_window::hide_hwnd(hwnd);
             } else {
-                win32_window::show_hwnd(hwnd);
-                if let Some(handle) = *win_handle.borrow() {
-                    let ent = view_entity.borrow().clone();
-                    let _ = handle.update(cx, |_, window, cx| {
-                        window.activate_window();
-                        if let Some(v) = ent {
-                            v.read(cx).focus_handle().focus(window, cx);
-                        }
-                        cx.activate(true);
-                    });
-                }
+                show_and_focus_window(win_hwnd, win_handle, view_entity, cx);
             }
+        }
+
+        #[cfg(windows)]
+        if let Some(mut rx) = activate_rx {
+            let win_handle = main_window_handle.clone();
+            let view_entity = main_view_entity.clone();
+            let win_hwnd = main_window_hwnd.clone();
+            cx.spawn(async move |cx| {
+                while rx.recv().await.is_some() {
+                    show_and_focus_window(&win_hwnd, &win_handle, &view_entity, cx);
+                }
+            })
+            .detach();
         }
 
         #[cfg(windows)]
@@ -592,6 +685,7 @@ pub fn run_with_application(
             &main_window_handle,
             &main_view_entity,
             &main_window_hwnd,
+            activate_rx,
         );
 
         if !effective_minimized {
@@ -608,6 +702,7 @@ pub fn run_with_application(
 
 /// Launches the native GPUI desktop application (`gpui::platform::application()`) with the
 /// embedded Lucide icon set registered as its asset source.
+#[allow(clippy::too_many_arguments)]
 pub fn run_app(
     service: Arc<MixerService>,
     audio: Arc<dyn AudioBackend>,
@@ -616,6 +711,7 @@ pub fn run_app(
     start_minimized: bool,
     startup_error: Option<String>,
     shutdown_tx: Option<oneshot::Sender<()>>,
+    activate_rx: Option<tokio::sync::mpsc::UnboundedReceiver<()>>,
 ) -> Result<()> {
     run_with_application(
         gpui::platform::application().with_assets(design::icons::AppIcons),
@@ -626,6 +722,7 @@ pub fn run_app(
         start_minimized,
         startup_error,
         shutdown_tx,
+        activate_rx,
     );
     Ok(())
 }
@@ -712,5 +809,17 @@ mod tests {
             service.state_snapshot().master.dual_output_mode,
             DualOutputMode::Primary
         );
+    }
+
+    #[test]
+    fn rect_covers_detects_same_monitor_fullscreen_vs_second_monitor() {
+        // Fullscreen game on Monitor 1 covers AudLink on Monitor 1.
+        assert!(rect_covers((0, 0, 1920, 1080), (320, 150, 1600, 930)));
+        // Fullscreen game on Monitor 1 does NOT cover AudLink sitting on Monitor 2.
+        assert!(!rect_covers((0, 0, 1920, 1080), (1985, 207, 3281, 995)));
+        // Partial overlap does NOT hide AudLink.
+        assert!(!rect_covers((0, 0, 1200, 1080), (320, 150, 1600, 930)));
+        // Degenerate zero-area inner rect is never treated as covered.
+        assert!(!rect_covers((0, 0, 1920, 1080), (100, 100, 100, 100)));
     }
 }

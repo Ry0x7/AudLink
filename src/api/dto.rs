@@ -9,8 +9,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::domain::models::{
-    AuditionMode, ChannelId, DualOutputMode, MeterSnapshot, MixKind, MixerEvent, MixerState,
-    OutputBus, VoicePreset,
+    AuditionMode, ChannelId, DualOutputMode, MeterSnapshot, MixId, MixKind, MixerEvent, MixerState,
+    OutputBus, RecordingSource, VoicePreset, WavBitDepth,
 };
 use crate::error::AudLinkError;
 
@@ -72,10 +72,13 @@ pub struct ReorderRequest {
     pub channel_ids: Vec<ChannelId>,
 }
 
-/// Body of `PUT /api/v1/master/audition` (`"monitor" | "stream" | "both"`).
+/// Body of `PUT /api/v1/master/audition` (`{"bus": "monitor"|"stream"|"both"}` or `{"custom_mix_id": "<uuid>"}`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuditionRequest {
-    pub bus: AuditionMode,
+    #[serde(default)]
+    pub bus: Option<AuditionMode>,
+    #[serde(default)]
+    pub custom_mix_id: Option<MixId>,
 }
 
 /// Body of `PUT /api/v1/master/dual-output` (`"primary" | "secondary" | "both"`).
@@ -92,11 +95,15 @@ pub struct PresetRequest {
     pub preset: VoicePreset,
 }
 
-/// Body of `POST /api/v1/recorder/start` (empty body or `{}` records the Stream bus).
+/// Body of `POST /api/v1/recorder/start` (empty body or `{}` records the Stream bus in 16-bit PCM).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecorderStartRequest {
     #[serde(default)]
     pub source_bus: Option<OutputBus>,
+    #[serde(default)]
+    pub source: Option<RecordingSource>,
+    #[serde(default)]
+    pub bit_depth: Option<WavBitDepth>,
 }
 
 /// Body of `POST /api/v1/mixes`.
