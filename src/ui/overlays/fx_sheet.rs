@@ -11,17 +11,15 @@ use gpui::{
 };
 
 use crate::domain::models::{
-    ChannelState, IntellipanMode, MeterReading, SpatialMode, SpatialPreset, VoicePreset,
-    MAX_COMP_MAKEUP_DB, MAX_COMP_RATIO, MAX_COMP_THRESHOLD_DB, MAX_EQ_FREQ_HZ, MAX_EQ_GAIN_DB,
-    MAX_GATE_THRESHOLD_DB, MAX_LIMITER_CEILING_DB, MIN_COMP_MAKEUP_DB, MIN_COMP_RATIO,
-    MIN_COMP_THRESHOLD_DB, MIN_EQ_FREQ_HZ, MIN_EQ_GAIN_DB, MIN_GATE_THRESHOLD_DB,
-    MIN_LIMITER_CEILING_DB,
+    ChannelState, IntellipanMode, SpatialMode, SpatialPreset, VoicePreset, MAX_COMP_MAKEUP_DB,
+    MAX_COMP_RATIO, MAX_COMP_THRESHOLD_DB, MAX_EQ_FREQ_HZ, MAX_EQ_GAIN_DB, MAX_GATE_THRESHOLD_DB,
+    MAX_LIMITER_CEILING_DB, MIN_COMP_MAKEUP_DB, MIN_COMP_RATIO, MIN_COMP_THRESHOLD_DB,
+    MIN_EQ_FREQ_HZ, MIN_EQ_GAIN_DB, MIN_GATE_THRESHOLD_DB, MIN_LIMITER_CEILING_DB,
 };
 use crate::ui::components::app_avatar::channel_avatar;
 use crate::ui::components::controls::{
     button, icon_button, segmented, slider, switch, toggle_pill, SliderInput, ViewAction,
 };
-use crate::ui::components::meter_bar::gr_bar;
 use crate::ui::design::icons::WIN_CLOSE;
 use crate::ui::design::theme::{alpha, modal_shadows, opaque, specular_top_rim, Palette};
 use crate::ui::design::tokens::{RADIUS_CARD, RADIUS_CONTROL, RADIUS_PILL};
@@ -91,7 +89,6 @@ impl MixerView {
     pub(crate) fn render_fx_sheet(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let (id, tab) = self.fx_sheet?;
         let ch = self.channel(id)?.clone();
-        let reading = self.reading_for_channel(id);
         let p = self.palette();
         let fx_on = !ch.dsp_chain.dsp_bypass;
 
@@ -167,10 +164,8 @@ impl MixerView {
             );
 
         let body = match tab {
-            FxTab::Easy => self.render_easy_fx(&ch, reading, &p, cx).into_any_element(),
-            FxTab::Advanced => self
-                .render_advanced_dsp(&ch, reading, &p, cx)
-                .into_any_element(),
+            FxTab::Easy => self.render_easy_fx(&ch, &p, cx).into_any_element(),
+            FxTab::Advanced => self.render_advanced_dsp(&ch, &p, cx).into_any_element(),
         };
 
         let dark = self.is_dark();
@@ -261,13 +256,7 @@ impl MixerView {
         )
     }
 
-    fn render_easy_fx(
-        &self,
-        ch: &ChannelState,
-        reading: MeterReading,
-        p: &Palette,
-        cx: &mut Context<Self>,
-    ) -> Div {
+    fn render_easy_fx(&self, ch: &ChannelState, p: &Palette, cx: &mut Context<Self>) -> Div {
         let id = ch.id;
         let dsp_engaged = ch.dsp_chain.eq.enabled
             || ch.dsp_chain.compressor.enabled
@@ -405,33 +394,7 @@ impl MixerView {
                                     .flex()
                                     .items_center()
                                     .gap(px(8.0))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(5.0))
-                                            .child(div().size(px(6.0)).rounded(px(RADIUS_PILL)).bg(
-                                                if reading.gate_open {
-                                                    p.success
-                                                } else {
-                                                    p.text_muted
-                                                },
-                                            ))
-                                            .child(
-                                                div()
-                                                    .text_size(px(TEXT_CAPTION))
-                                                    .text_color(if reading.gate_open {
-                                                        p.success
-                                                    } else {
-                                                        p.text_muted
-                                                    })
-                                                    .child(if reading.gate_open {
-                                                        "Voice Active"
-                                                    } else {
-                                                        "Quiet"
-                                                    }),
-                                            ),
-                                    )
+                                    .child(self.meter_cache.live_gate_badge(id, cx))
                                     .child(
                                         div()
                                             .text_size(px(TEXT_CONTROL))
@@ -1010,7 +973,6 @@ impl MixerView {
     fn render_advanced_dsp(
         &self,
         ch: &ChannelState,
-        reading: MeterReading,
         p: &Palette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -1230,37 +1192,7 @@ impl MixerView {
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child("Noise Gate"),
                             )
-                            .child(
-                                div()
-                                    .px(px(7.0))
-                                    .h(px(18.0))
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(4.0))
-                                    .rounded(px(RADIUS_PILL))
-                                    .bg(p.bg_inset)
-                                    .child(div().size(px(5.0)).rounded(px(RADIUS_PILL)).bg(
-                                        if reading.gate_open {
-                                            p.success
-                                        } else {
-                                            p.text_muted
-                                        },
-                                    ))
-                                    .child(
-                                        div()
-                                            .text_size(px(10.5))
-                                            .text_color(if reading.gate_open {
-                                                p.success
-                                            } else {
-                                                p.text_muted
-                                            })
-                                            .child(if reading.gate_open {
-                                                "Open"
-                                            } else {
-                                                "Closed"
-                                            }),
-                                    ),
-                            ),
+                            .child(self.meter_cache.live_gate_badge(id, cx)),
                     )
                     .child(switch(
                         "dsp-gate-sw",
@@ -1427,19 +1359,7 @@ impl MixerView {
                             .text_color(p.text_muted)
                             .child("Reduction"),
                     )
-                    .child(
-                        div()
-                            .flex_1()
-                            .child(gr_bar(reading.comp_gain_reduction_db, p)),
-                    )
-                    .child(
-                        div()
-                            .w(px(54.0))
-                            .text_right()
-                            .text_size(px(TEXT_CAPTION))
-                            .text_color(p.warn)
-                            .child(format!("-{:.1} dB", reading.comp_gain_reduction_db.abs())),
-                    ),
+                    .child(div().flex_1().child(self.meter_cache.live_gr_bar(id, cx))),
             );
 
         // 5. Brickwall Limiter

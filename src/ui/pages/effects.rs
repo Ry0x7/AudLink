@@ -14,25 +14,22 @@ use gpui::{
 
 use crate::domain::models::{
     AudioSource, ChannelId, ChannelKind, ChannelState, EqBandKind, EqConfig, EqPreset,
-    InputChannelMode, MeterReading, OrbitPattern, PluginDescriptor, PluginFormat, PluginSlotState,
-    SpatialConfig, SpatialMode, SpatialPreset, VoicePreset, DEFAULT_ANTI_FEEDBACK_SHIFT_HZ,
-    EQ_BAND_COUNT, MAX_ANTI_FEEDBACK_SHIFT_HZ, MAX_COMP_MAKEUP_DB, MAX_COMP_RATIO,
-    MAX_COMP_THRESHOLD_DB, MAX_EQ_FREQ_HZ, MAX_EQ_GAIN_DB, MAX_EQ_Q, MAX_GATE_RELEASE_MS,
-    MAX_GATE_THRESHOLD_DB, MAX_LIMITER_CEILING_DB, MAX_SPATIAL_AZIMUTH_DEG, MAX_SPATIAL_CROSSFEED,
-    MAX_SPATIAL_DEPTH, MAX_SPATIAL_ORBIT_RATE_HZ, MAX_SPATIAL_WIDTH, MIN_ANTI_FEEDBACK_SHIFT_HZ,
-    MIN_COMP_MAKEUP_DB, MIN_COMP_RATIO, MIN_COMP_THRESHOLD_DB, MIN_EQ_FREQ_HZ, MIN_EQ_GAIN_DB,
-    MIN_EQ_Q, MIN_GATE_RELEASE_MS, MIN_GATE_THRESHOLD_DB, MIN_LIMITER_CEILING_DB,
-    MIN_SPATIAL_AZIMUTH_DEG, MIN_SPATIAL_CROSSFEED, MIN_SPATIAL_DEPTH, MIN_SPATIAL_ORBIT_RATE_HZ,
-    MIN_SPATIAL_WIDTH,
+    InputChannelMode, OrbitPattern, PluginDescriptor, PluginFormat, PluginSlotState, SpatialConfig,
+    SpatialMode, SpatialPreset, VoicePreset, DEFAULT_ANTI_FEEDBACK_SHIFT_HZ, EQ_BAND_COUNT,
+    MAX_ANTI_FEEDBACK_SHIFT_HZ, MAX_COMP_MAKEUP_DB, MAX_COMP_RATIO, MAX_COMP_THRESHOLD_DB,
+    MAX_EQ_FREQ_HZ, MAX_EQ_GAIN_DB, MAX_EQ_Q, MAX_GATE_RELEASE_MS, MAX_GATE_THRESHOLD_DB,
+    MAX_LIMITER_CEILING_DB, MAX_SPATIAL_AZIMUTH_DEG, MAX_SPATIAL_CROSSFEED, MAX_SPATIAL_DEPTH,
+    MAX_SPATIAL_ORBIT_RATE_HZ, MAX_SPATIAL_WIDTH, MIN_ANTI_FEEDBACK_SHIFT_HZ, MIN_COMP_MAKEUP_DB,
+    MIN_COMP_RATIO, MIN_COMP_THRESHOLD_DB, MIN_EQ_FREQ_HZ, MIN_EQ_GAIN_DB, MIN_EQ_Q,
+    MIN_GATE_RELEASE_MS, MIN_GATE_THRESHOLD_DB, MIN_LIMITER_CEILING_DB, MIN_SPATIAL_AZIMUTH_DEG,
+    MIN_SPATIAL_CROSSFEED, MIN_SPATIAL_DEPTH, MIN_SPATIAL_ORBIT_RATE_HZ, MIN_SPATIAL_WIDTH,
 };
 use crate::dsp::evaluate_eq_response_db;
 use crate::ui::components::app_avatar::channel_avatar;
 use crate::ui::components::controls::{
-    button, drag_badge_view, gated_skeleton_rows, icon_button, segmented, segmented_compact,
+    button, danger_icon_button, drag_badge_view, gated_skeleton_rows, segmented, segmented_compact,
     switch, text_input, toggle_pill, DragPluginSlot, TextFieldId, ViewAction,
 };
-use crate::ui::components::meter_bar::gr_bar;
-use crate::ui::components::spectrum_view::paint_spectrum_bands;
 use crate::ui::design::icons::{
     icon, EQ_BANDS, FOLDER, GLOBE, GRIP_VERTICAL, MICROPHONE, PLUG, PLUS, REFRESH, SEARCH, SLIDERS,
     SPARKLES, TRASH,
@@ -478,7 +475,6 @@ impl MixerView {
         };
 
         let id = ch.id;
-        let reading = self.reading_for_channel(id);
         let fx_on = !ch.dsp_chain.dsp_bypass;
 
         let header = div()
@@ -561,7 +557,7 @@ impl MixerView {
                         .gap(px(22.0))
                         .when(!fx_on, |d| d.opacity(0.62))
                         .child(self.render_visual_eq_card(&ch, &p, cx))
-                        .child(self.render_voice_and_dynamics(&ch, reading, &p, cx))
+                        .child(self.render_voice_and_dynamics(&ch, &p, cx))
                         .child(self.render_spatial_audio_card(&ch, &p, cx)),
                 )
                 .child(self.render_plugin_rack_card(&ch, &p, cx)),
@@ -691,8 +687,8 @@ impl MixerView {
             canvas_bounds.clone(),
         );
         let eq_for_paint = eq;
-        let spectrum_for_paint = self.meters.selected_spectrum;
         let p_paint = *p;
+        let spectrum_backdrop = self.meter_cache.eq_spectrum_backdrop.clone();
 
         let graph = div()
             .id("eq-curve-canvas")
@@ -709,6 +705,7 @@ impl MixerView {
             })
             .overflow_hidden()
             .cursor_pointer()
+            .child(div().absolute().inset_0().child(spectrum_backdrop))
             .child(
                 canvas(
                     move |b, _, _| {
@@ -720,21 +717,6 @@ impl MixerView {
                         let h = f32::from(b.size.height).max(1.0);
                         let ox = f32::from(b.origin.x);
                         let oy = f32::from(b.origin.y);
-
-                        // Live 32-band logarithmic FFT spectrum rendered directly behind the EQ curve
-                        paint_spectrum_bands(
-                            b,
-                            &spectrum_for_paint,
-                            if eq_for_paint.enabled {
-                                p_paint.accent
-                            } else {
-                                p_paint.success
-                            },
-                            &p_paint,
-                            false,
-                            true,
-                            window,
-                        );
 
                         // Vertical log-frequency grid lines
                         for &hz in &EQ_GRID_HZ {
@@ -1313,7 +1295,6 @@ impl MixerView {
     fn render_voice_and_dynamics(
         &self,
         ch: &ChannelState,
-        reading: MeterReading,
         p: &Palette,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -1768,37 +1749,7 @@ impl MixerView {
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child("Noise Gate"),
                             )
-                            .child(
-                                div()
-                                    .px(px(7.0))
-                                    .h(px(18.0))
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(4.0))
-                                    .rounded(px(RADIUS_PILL))
-                                    .bg(p.bg_inset)
-                                    .child(div().size(px(5.0)).rounded(px(RADIUS_PILL)).bg(
-                                        if reading.gate_open {
-                                            p.success
-                                        } else {
-                                            p.text_muted
-                                        },
-                                    ))
-                                    .child(
-                                        div()
-                                            .text_size(px(10.5))
-                                            .text_color(if reading.gate_open {
-                                                p.success
-                                            } else {
-                                                p.text_muted
-                                            })
-                                            .child(if reading.gate_open {
-                                                "Open"
-                                            } else {
-                                                "Closed"
-                                            }),
-                                    ),
-                            ),
+                            .child(self.meter_cache.live_gate_badge(id, cx)),
                     )
                     .child(switch(
                         "eff-gate-sw",
@@ -1991,21 +1942,7 @@ impl MixerView {
                             .text_color(p.text_muted)
                             .child("Reduction"),
                     )
-                    .child(
-                        div()
-                            .flex_1()
-                            .child(gr_bar(reading.comp_gain_reduction_db, p)),
-                    )
-                    .child(
-                        div()
-                            .w(px(58.0))
-                            .text_right()
-                            .text_size(px(TEXT_CAPTION))
-                            .font_family(MONO_FONT_FAMILY)
-                            .font_features(tabular_nums())
-                            .text_color(p.warn)
-                            .child(format!("-{:.1} dB", reading.comp_gain_reduction_db.abs())),
-                    ),
+                    .child(div().flex_1().child(self.meter_cache.live_gr_bar(id, cx))),
             );
 
         // Brickwall Limiter
@@ -3057,14 +2994,13 @@ impl MixerView {
                 })),
             )
             .child(
-                icon_button(
+                danger_icon_button(
                     ElementId::Name(format!("plug-rm-{slot_id}").into()),
                     TRASH,
                     p.text_muted,
                     p,
                 )
                 .size(px(24.0))
-                .hover(|s| s.bg(alpha(p.danger, 0.14)))
                 .on_click(cx.listener(move |view, _, _, cx| {
                     view.remove_channel_plugin(ch_id, slot_id, cx);
                 })),

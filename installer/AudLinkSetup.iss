@@ -1,11 +1,11 @@
 ; AudLinkSetup.iss -- Inno Setup 6 script for AudLink
 ; Produces dist\AudLink-Setup-<ver>-x64.exe (build via build-installer.ps1, or
-; ISCC "/DMyAppVersion=0.2.0" installer\AudLinkSetup.iss).
+; ISCC "/DMyAppVersion=0.2.1" installer\AudLinkSetup.iss).
 ; Installs per-user (%LOCALAPPDATA%\Programs\AudLink, no UAC) by default; the dialog
 ; lets the user choose an all-users install instead.
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.2.0"
+  #define MyAppVersion "0.2.1"
 #endif
 #define MyAppName "AudLink"
 #define MyAppExeName "audlink.exe"

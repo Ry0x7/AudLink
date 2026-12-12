@@ -16,8 +16,8 @@ use crate::system::updater::{
     check_for_update, current_install_mode, download_and_apply_update, UpdateCheckOutcome,
 };
 use crate::ui::components::controls::{
-    button, icon_button, primary_button, segmented, switch, text_input, toggle_pill, TextFieldId,
-    ViewAction,
+    button, danger_icon_button, primary_button, segmented, switch, text_input, toggle_pill,
+    TextFieldId, ViewAction,
 };
 use crate::ui::design::icons::{
     icon, CHECK, CHEVRON_DOWN, FOLDER, GEAR, LINK, PLUS, REFRESH, SHIELD_CHECK, SPARKLES,
@@ -296,16 +296,23 @@ impl MixerView {
             || self.draft_exclusive_mode != self.state.engine.exclusive_mode;
 
         let outputs = self.devices_in(AudioDirection::Output);
-        let secondary_configured = s
-            .secondary_speakers_device_id
+        let secondary_id = self
+            .state
+            .master
+            .a2
+            .output_device_id
             .as_deref()
-            .is_some_and(|id| !id.trim().is_empty());
-        let secondary_distinct = self.has_secondary_speakers();
-        let secondary_name = device_display_name(
-            s.secondary_speakers_device_id.as_deref(),
-            &outputs,
-            "Disabled (Single Output)",
-        );
+            .filter(|id| !id.trim().is_empty())
+            .or_else(|| {
+                s.secondary_speakers_device_id
+                    .as_deref()
+                    .filter(|id| !id.trim().is_empty())
+            });
+        let secondary_configured = secondary_id.is_some();
+        let secondary_connected = secondary_id.is_some_and(|id| outputs.iter().any(|d| d.id == id));
+        let secondary_active = self.has_secondary_speakers();
+        let secondary_name =
+            device_display_name(secondary_id, &outputs, "Disabled (Single Output)");
         let primary_label = self.state.master.monitor_display_name().to_owned();
         let compact_sec_label = |raw: &str| -> String {
             let trimmed = raw
@@ -325,6 +332,7 @@ impl MixerView {
             }
         };
         let secondary_short = compact_sec_label(&secondary_name);
+        let secondary_conflict = secondary_configured && !secondary_active;
         let secondary_picker = Self::popover_opener(
             div()
                 .id("set-sec-speakers")
@@ -337,10 +345,22 @@ impl MixerView {
                 .rounded(px(RADIUS_CONTROL))
                 .bg(p.bg_elevated)
                 .border_1()
-                .border_color(p.border_subtle)
+                .border_color(if secondary_conflict {
+                    alpha(p.warn, 0.55)
+                } else {
+                    p.border_subtle
+                })
                 .cursor_pointer()
                 .hover(|st| st.bg(p.bg_hover).border_color(p.border_default))
-                .child(icon(SPEAKERS_DUAL, 14.0, p.text_accent))
+                .child(icon(
+                    SPEAKERS_DUAL,
+                    14.0,
+                    if secondary_conflict {
+                        p.warn
+                    } else {
+                        p.text_accent
+                    },
+                ))
                 .child(
                     div()
                         .flex_1()
@@ -472,22 +492,32 @@ impl MixerView {
             .child(div().h(px(1.0)).w_full().bg(p.bg_subtle))
             .child(setting_row(
                 "Secondary Speakers (Dual Physical Output)",
-                "Switch instantly below, via Ctrl+Shift+O, or in the Matrix / Master Dock",
-                secondary_picker,
-                &p,
-            ))
-            .when(secondary_configured, |d| {
-                let desc = if self.is_voicemeeter() {
-                    "Voicemeeter Bus Matrix is active (A2 is independent); disable it to mirror My Mix onto Secondary Speakers".to_owned()
-                } else if !secondary_distinct {
+                if secondary_active {
                     format!(
-                        "Currently matches `{primary_label}`'s output device: pick a different second hardware output (or Disabled) to enable dual-output switching."
+                        "Mirrors {primary_label} onto a second physical output; switch below, via Ctrl+Shift+O, or in the Mixer"
+                    )
+                } else if secondary_configured && !self.state.master.dual_output_mirror_audition {
+                    format!(
+                        "Dual-output mirroring is paused via API (A2 is independent); pick a device here to re-enable mirroring for {primary_label}"
+                    )
+                } else if secondary_configured && !secondary_connected {
+                    "Selected output is currently disconnected; reconnect it or pick another second physical output (or Disabled)".to_owned()
+                } else if secondary_configured {
+                    format!(
+                        "Matches {primary_label}'s current output device; pick a different second physical output (or Disabled) to mirror {primary_label}"
                     )
                 } else {
                     format!(
-                        "Live physical output routing for `{primary_label}` ({primary_label}, {secondary_short}, or Both)"
+                        "Optional second physical speaker/headset to mirror {primary_label} with instant 1-click switching (Ctrl+Shift+O)"
                     )
-                };
+                },
+                secondary_picker,
+                &p,
+            ))
+            .when(secondary_active, |d| {
+                let desc = format!(
+                    "Live physical output routing for {primary_label} ({primary_label}, {secondary_short}, or Both)"
+                );
                 d.child(setting_row(
                     "Active Listening Output",
                     desc,
@@ -581,14 +611,13 @@ impl MixerView {
                             .child(path.clone()),
                     )
                     .child(
-                        icon_button(
+                        danger_icon_button(
                             ElementId::Name(format!("set-vst-rm-{idx}").into()),
                             TRASH,
                             p.text_muted,
                             &p,
                         )
                         .size(px(24.0))
-                        .hover(|s| s.bg(alpha(p.danger, 0.14)))
                         .on_click(cx.listener(move |view, _, _, cx| {
                             view.remove_vst_scan_path(&path_rm, cx);
                         })),
@@ -1141,25 +1170,23 @@ impl MixerView {
                 &p,
             ))
             .child(setting_row(
-                "Mixer Layout",
-                "Matrix routes every channel to every mix in one grid; Vertical and Horizontal show console strips",
+                "Mixer Look",
+                "Wave Link shows every channel against every mix in one routing grid; Console uses tactile hardware channel strips",
                 segmented(
                     "set-mixer-layout",
                     vec![
                         (
-                            "Matrix".into(),
+                            "Wave Link".into(),
                             layout == MixerLayout::Matrix,
                             layout_act(MixerLayout::Matrix),
                         ),
                         (
-                            "Vertical".into(),
-                            layout == MixerLayout::Vertical,
-                            layout_act(MixerLayout::Vertical),
-                        ),
-                        (
-                            "Horizontal".into(),
-                            layout == MixerLayout::Horizontal,
-                            layout_act(MixerLayout::Horizontal),
+                            "Console".into(),
+                            layout != MixerLayout::Matrix,
+                            Rc::new(|v, cx| {
+                                let target = v.settings.last_console_layout();
+                                v.set_mixer_layout(target, cx);
+                            }),
                         ),
                     ],
                     &p,
@@ -1167,20 +1194,31 @@ impl MixerView {
                 ),
                 &p,
             ))
-            .child(div().h(px(1.0)).w_full().bg(p.bg_subtle))
-            .child(setting_row(
-                "Voicemeeter Bus Matrix (A1–A3 / B1–B2)",
-                "Opt-in: enables A1–A3 / B1–B2 bus switches across strips and Routing (Potato A4/A5/B3 import as Custom Mixes)",
-                switch(
-                    "set-voicemeeter-mode",
-                    s.voicemeeter_mode,
-                    p.warn,
+            .when(layout != MixerLayout::Matrix, |d| {
+                d.child(setting_row(
+                    "Console Orientation",
+                    "Vertical puts input strips side-by-side with a right Master Rack; Horizontal stacks slim rows above a Master Bar",
+                    segmented(
+                        "set-console-orient",
+                        vec![
+                            (
+                                "Vertical".into(),
+                                layout == MixerLayout::Vertical,
+                                layout_act(MixerLayout::Vertical),
+                            ),
+                            (
+                                "Horizontal".into(),
+                                layout == MixerLayout::Horizontal,
+                                layout_act(MixerLayout::Horizontal),
+                            ),
+                        ],
+                        &p,
+                        cx,
+                    ),
                     &p,
-                    cx,
-                    |view, cx| view.set_voicemeeter_mode(!view.settings.voicemeeter_mode, cx),
-                ),
-                &p,
-            ))
+                ))
+            })
+            .child(div().h(px(1.0)).w_full().bg(p.bg_subtle))
             .child(setting_row(
                 "Setup Wizard",
                 "Re-configure headphones/speakers, Audiophile Mode, microphone XLR channel, and workspace mode",
@@ -1215,7 +1253,7 @@ impl MixerView {
         let mut card = settings_group("Migration & Voicemeeter Import", p)
             .child(setting_row(
                 "Import Voicemeeter Banana / Potato (.xml)",
-                "Saves as a new profile & backs up your current mix first",
+                "Imports strips, DSP, and extra buses (A2/A3/B2/A4/A5/B3) as Custom Mixes; backs up your current mix first",
                 button(
                     "set-vm-import-browse",
                     Some(FOLDER),

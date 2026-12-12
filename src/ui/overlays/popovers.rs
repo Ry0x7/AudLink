@@ -18,17 +18,22 @@ use crate::domain::models::{
 };
 use crate::ui::components::app_avatar::{app_icon_badge, channel_avatar};
 use crate::ui::components::controls::{
-    button, caption, divider, gated_skeleton_rows, icon_button, menu_item, primary_button,
-    segmented, segmented_compact, switch, text_input, TextFieldId, ViewAction,
+    button, caption, danger_icon_button, divider, gated_skeleton_rows, icon_button, menu_item,
+    primary_button, segmented, segmented_compact, slider, switch, text_input, TextFieldId,
+    ViewAction,
 };
 use crate::ui::design::icons::{
-    icon, BROADCAST, CHECK, EYE, EYE_OFF, HEADPHONES, MICROPHONE, PENCIL, PLUS, REFRESH, SEARCH,
-    SLIDERS, SPARKLES, SPEAKER, STOP_SQUARE, TRASH, VOLUME, WAVE, WIN_CLOSE,
+    icon, BROADCAST, CHECK, EYE, EYE_OFF, HEADPHONES, LINK, MICROPHONE, PENCIL, PLUS, REFRESH,
+    SEARCH, SLIDERS, SPARKLES, SPEAKER, STOP_SQUARE, TRASH, UNLINK, VOLUME, VOLUME_MUTED, WAVE,
+    WIN_CLOSE,
 };
 use crate::ui::design::theme::{alpha, modal_shadows, opaque, specular_top_rim, Palette};
 use crate::ui::design::tokens::{RADIUS_CARD, RADIUS_CONTROL, RADIUS_PILL};
 use crate::ui::design::typography::{tabular_nums, MONO_FONT_FAMILY, TEXT_CAPTION, TEXT_CONTROL};
-use crate::ui::model::{channel_kind_label, device_display_name, ADDABLE_KINDS};
+use crate::ui::model::{
+    channel_kind_label, device_display_name, format_db, format_percent, gain_db_to_ratio,
+    ADDABLE_KINDS,
+};
 use crate::ui::pages::channel_card::kind_visual;
 use crate::ui::pages::effects::{filter_plugin_catalog, format_pill, PluginFormatFilter};
 use crate::ui::state::{clamp_scroll_y, MixerView};
@@ -169,10 +174,10 @@ pub enum PopoverKind {
     ChannelMenu(ChannelId),
     ChannelSource(ChannelId),
     ChannelEffects(ChannelId),
+    ChannelTrims(ChannelId),
     OutputDevice(BananaBus),
     ListeningMix,
     SecondarySpeakers,
-    VoicemeeterOutputs,
     CustomMixOutputDevice(MixId),
     MixMenu(MatrixMixTarget),
     AddMix,
@@ -302,10 +307,10 @@ impl MixerView {
             PopoverKind::ChannelMenu(id) => self.popover_channel_menu(id, &p, cx)?,
             PopoverKind::ChannelSource(id) => self.popover_channel_source(id, &p, cx)?,
             PopoverKind::ChannelEffects(id) => self.popover_channel_effects(id, &p, cx)?,
+            PopoverKind::ChannelTrims(id) => self.popover_channel_trims(id, &p, cx)?,
             PopoverKind::OutputDevice(bus) => self.popover_output_device(bus, &p, cx),
             PopoverKind::ListeningMix => self.popover_listening_mix(&p, cx),
             PopoverKind::SecondarySpeakers => self.popover_secondary_speakers(&p, cx),
-            PopoverKind::VoicemeeterOutputs => self.popover_voicemeeter_outputs(&p, cx),
             PopoverKind::CustomMixOutputDevice(mix_id) => {
                 self.popover_custom_mix_device(mix_id, &p, cx)?
             }
@@ -1250,22 +1255,12 @@ impl MixerView {
     ) -> (f32, f32, Div) {
         let current = self.state.master.bus(bus).output_device_id.clone();
         let outputs = self.devices_in(AudioDirection::Output);
-        let vm = self.is_voicemeeter();
-        let title: SharedString = match (bus, vm) {
-            (BananaBus::A1, true) => "My Mix Output (A1)".into(),
-            (BananaBus::A2, true) => "Speakers Output (A2)".into(),
-            (BananaBus::A3, true) => "Aux Output (A3)".into(),
-            (BananaBus::B1, true) => "Stream Output (B1)".into(),
-            (BananaBus::B2, true) => "Voice / Rec Output (B2)".into(),
-            (BananaBus::A1, false) => {
-                format!("{} Output", self.state.master.monitor_display_name()).into()
-            }
-            (BananaBus::A2, false) => "Secondary Speakers Output".into(),
-            (BananaBus::A3, false) => "Aux Output".into(),
-            (BananaBus::B1, false) => {
-                format!("{} Output", self.state.master.stream_display_name()).into()
-            }
-            (BananaBus::B2, false) => "Voice / Rec Output".into(),
+        let title: SharedString = match bus {
+            BananaBus::A1 => format!("{} Output", self.state.master.monitor_display_name()).into(),
+            BananaBus::A2 => "Secondary Speakers Output".into(),
+            BananaBus::A3 => "Aux Output".into(),
+            BananaBus::B1 => format!("{} Output", self.state.master.stream_display_name()).into(),
+            BananaBus::B2 => "Voice / Rec Output".into(),
         };
         let mut col = div()
             .flex()
@@ -1479,7 +1474,22 @@ impl MixerView {
     }
 
     fn popover_secondary_speakers(&self, p: &Palette, cx: &mut Context<Self>) -> (f32, f32, Div) {
-        let current = self.settings.secondary_speakers_device_id.clone();
+        let current = self
+            .state
+            .master
+            .a2
+            .output_device_id
+            .as_deref()
+            .filter(|id| !id.trim().is_empty())
+            .or_else(|| {
+                self.settings
+                    .secondary_speakers_device_id
+                    .as_deref()
+                    .filter(|id| !id.trim().is_empty())
+            })
+            .map(str::to_owned);
+        let primary_id = self.resolved_primary_output_id().map(str::to_owned);
+        let primary_label = self.state.master.monitor_display_name().to_owned();
         let outputs = self.devices_in(AudioDirection::Output);
         let mut col = div()
             .flex()
@@ -1504,13 +1514,23 @@ impl MixerView {
         for (idx, dev) in outputs.iter().enumerate() {
             let dev_id = dev.id.clone();
             let active = current.as_deref() == Some(dev_id.as_str());
+            let is_primary = primary_id.as_deref() == Some(dev_id.as_str());
+            let label = if is_primary {
+                format!("{} (same as {primary_label})", dev.name)
+            } else {
+                dev.name.clone()
+            };
             col = col.child(
                 menu_item(
                     ElementId::Name(format!("pop-sec-out-{idx}").into()),
                     Some(SPEAKER),
-                    dev.name.clone(),
+                    label,
                     active,
-                    p.text_primary,
+                    if is_primary {
+                        p.text_muted
+                    } else {
+                        p.text_primary
+                    },
                     p,
                 )
                 .on_click(cx.listener(move |view, _, _, cx| {
@@ -1521,56 +1541,7 @@ impl MixerView {
         }
 
         let est_h = (outputs.len() as f32 + 2.0) * 32.0 + 28.0;
-        (280.0, est_h.min(360.0), col)
-    }
-
-    fn popover_voicemeeter_outputs(&self, p: &Palette, cx: &mut Context<Self>) -> (f32, f32, Div) {
-        let mut col = div()
-            .flex()
-            .flex_col()
-            .gap(px(10.0))
-            .child(caption("Voicemeeter Outputs (A2 / A3 / B2)", p));
-
-        for (bus, icon_data, label) in [
-            (BananaBus::A2, SPEAKER, "A2 · Speakers"),
-            (BananaBus::A3, SLIDERS, "A3 · Aux Out"),
-            (BananaBus::B2, MICROPHONE, "B2 · Voice / Rec"),
-        ] {
-            let accent = if bus.is_hardware() {
-                p.accent
-            } else {
-                p.success
-            };
-            col = col.child(
-                div()
-                    .p(px(8.0))
-                    .rounded(px(RADIUS_CONTROL))
-                    .bg(p.bg_elevated)
-                    .border_1()
-                    .border_color(p.bg_subtle)
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(icon(icon_data, 13.0, accent))
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .text_size(px(TEXT_CAPTION))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(p.text_primary)
-                                    .child(label),
-                            )
-                            .child(self.dock_device_pill(bus, 120.0, p, cx)),
-                    )
-                    .child(self.bus_fader_row(bus, accent, p, cx)),
-            );
-        }
-        (340.0, 296.0, col)
+        (308.0, est_h.min(360.0), col)
     }
 
     fn popover_custom_mix_device(
@@ -2057,14 +2028,13 @@ impl MixerView {
                             )),
                         )
                         .child(
-                            icon_button(
+                            danger_icon_button(
                                 ElementId::Name(format!("pop-fx-prm-{slot_id}").into()),
                                 WIN_CLOSE,
                                 p.text_muted,
                                 p,
                             )
                             .size(px(22.0))
-                            .hover(|s| s.bg(alpha(p.danger, 0.14)))
                             .on_click(cx.listener(
                                 move |view, _, _, cx| {
                                     view.remove_channel_plugin(id, slot_id, cx);
@@ -2245,6 +2215,254 @@ impl MixerView {
             .child(add_rows);
 
         Some((360.0, 440.0, col))
+    }
+
+    /// On-demand per-mix trims & mute popover for Console strips (Vertical & Horizontal):
+    /// adjusts individual send gains, per-mix mutes, routing, Link Faders, and 0 dB reset
+    /// without cluttering the channel strip with stacked faders.
+    fn popover_channel_trims(
+        &self,
+        id: ChannelId,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> Option<(f32, f32, Div)> {
+        let ch = self.channel(id)?.clone();
+        let pro = self.is_pro();
+        let visible_mixes = self.state.ordered_visible_mix_columns();
+
+        let header = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .px(px(2.0))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(7.0))
+                    .child(channel_avatar(&ch, 24.0, p))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(TEXT_CONTROL))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text_primary)
+                                    .child(ch.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .text_color(p.text_muted)
+                                    .child("Per-Mix Sends & Trims"),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .child(
+                        icon_button(
+                            "pop-trims-link",
+                            if ch.linked_faders { LINK } else { UNLINK },
+                            if ch.linked_faders {
+                                p.accent
+                            } else {
+                                p.text_muted
+                            },
+                            p,
+                        )
+                        .size(px(24.0))
+                        .when(ch.linked_faders, |d| d.bg(alpha(p.accent, 0.14)))
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            view.toggle_channel_link(id, cx);
+                        })),
+                    )
+                    .child(
+                        button("pop-trims-reset", None, "0 dB", p)
+                            .h(px(24.0))
+                            .px(px(8.0))
+                            .text_size(px(10.5))
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                view.reset_channel_volumes(id, cx);
+                            })),
+                    ),
+            );
+
+        let mut rows = div().flex().flex_col().gap(px(6.0));
+        for &col in &visible_mixes {
+            let (lbl, glyph, accent, tag) = self.mix_column_meta(col, p);
+            let routed = ch.is_routed_to_mix(col);
+            let muted = ch.is_muted_in_mix(col);
+            let gain = ch.mix_gain_db(col);
+            let readout = if pro {
+                format_db(gain)
+            } else {
+                format_percent(gain)
+            };
+
+            let route_btn = div()
+                .id(ElementId::Name(format!("pop-trim-rt-{tag}").into()))
+                .w(px(86.0))
+                .h(px(26.0))
+                .px(px(7.0))
+                .flex_none()
+                .overflow_hidden()
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .rounded(px(RADIUS_CONTROL))
+                .bg(if routed {
+                    alpha(accent, 0.16)
+                } else {
+                    p.bg_inset
+                })
+                .border_1()
+                .border_color(if routed {
+                    alpha(accent, 0.45)
+                } else {
+                    p.border_subtle
+                })
+                .cursor_pointer()
+                .hover(|s| s.bg(p.bg_hover))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    view.toggle_channel_mix_route(id, col, cx);
+                }))
+                .child(icon(
+                    glyph,
+                    12.5,
+                    if routed { accent } else { p.text_muted },
+                ))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .text_size(px(11.0))
+                        .font_weight(if routed {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .text_color(if routed { p.text_primary } else { p.text_muted })
+                        .child(lbl.clone()),
+                );
+
+            let row = if routed {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(7.0))
+                    .child(route_btn)
+                    .child(div().flex_1().min_w(px(84.0)).child(slider(
+                        ElementId::Name(format!("pop-trim-fdr-{tag}").into()),
+                        false,
+                        gain_db_to_ratio(gain),
+                        if muted { p.text_muted } else { accent },
+                        p,
+                        cx,
+                        move |view, input, cx| view.channel_mix_slider_input(id, col, input, cx),
+                    )))
+                    .child(
+                        div()
+                            .id(ElementId::Name(format!("pop-trim-val-{tag}").into()))
+                            .w(px(46.0))
+                            .flex_none()
+                            .text_right()
+                            .text_size(px(11.0))
+                            .font_family(MONO_FONT_FAMILY)
+                            .font_features(tabular_nums())
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if muted { p.text_muted } else { p.text_primary })
+                            .cursor_pointer()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                view.set_channel_mix_gain(id, col, 0.0, cx);
+                            }))
+                            .child(readout),
+                    )
+                    .child(
+                        icon_button(
+                            ElementId::Name(format!("pop-trim-mute-{tag}").into()),
+                            if muted { VOLUME_MUTED } else { VOLUME },
+                            if muted { p.danger } else { p.text_secondary },
+                            p,
+                        )
+                        .size(px(24.0))
+                        .when(muted, |d| d.bg(alpha(p.danger, 0.16)))
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            view.toggle_channel_mix_mute(id, col, cx);
+                        })),
+                    )
+            } else {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(7.0))
+                    .child(route_btn)
+                    .child(
+                        div()
+                            .id(ElementId::Name(format!("pop-trim-add-{tag}").into()))
+                            .flex_1()
+                            .h(px(26.0))
+                            .px(px(8.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(4.0))
+                            .rounded(px(RADIUS_CONTROL))
+                            .bg(p.bg_inset)
+                            .border_1()
+                            .border_color(p.border_subtle)
+                            .text_size(px(10.5))
+                            .text_color(p.text_muted)
+                            .cursor_pointer()
+                            .hover(|s| {
+                                s.bg(p.bg_hover)
+                                    .border_color(p.border_default)
+                                    .text_color(p.text_primary)
+                            })
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                view.set_channel_mix_routed(id, col, true, cx);
+                            }))
+                            .child(icon(PLUS, 11.0, p.text_muted))
+                            .child(format!("Route to {lbl}")),
+                    )
+            };
+
+            rows = rows.child(row);
+        }
+
+        let col = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(header)
+            .child(divider(p))
+            .child(rows)
+            .child(
+                div()
+                    .pt(px(2.0))
+                    .text_size(px(10.0))
+                    .text_color(p.text_muted)
+                    .child("Tip: Right-click any mix chip on a strip to mute it individually."),
+            );
+
+        let est_h = (104.0 + visible_mixes.len() as f32 * 36.0).clamp(150.0, 380.0);
+        Some((326.0, est_h, col))
     }
 
     pub(crate) fn render_toasts(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {

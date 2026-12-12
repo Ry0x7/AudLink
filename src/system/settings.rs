@@ -288,7 +288,9 @@ pub struct UserSettings {
     /// Legacy pre-0.1.5 flag, still written so older builds keep their layout.
     pub horizontal_mixer: bool,
     pub mixer_layout: MixerLayout,
-    pub voicemeeter_mode: bool,
+    /// Remembers the preferred Console orientation (`false` = Vertical, `true` = Horizontal)
+    /// when toggling back and forth between Wave Link and Console looks.
+    pub console_horizontal: bool,
     pub audiophile_mode: bool,
     pub secondary_speakers_device_id: Option<String>,
     pub dual_output_mode: DualOutputMode,
@@ -328,10 +330,24 @@ impl UserSettings {
         }
     }
 
-    /// Sets `mixer_layout` while keeping legacy `horizontal_mixer` synchronized.
+    /// Last Console orientation chosen (`Horizontal` if `console_horizontal`, else `Vertical`).
+    pub const fn last_console_layout(&self) -> MixerLayout {
+        if self.console_horizontal {
+            MixerLayout::Horizontal
+        } else {
+            MixerLayout::Vertical
+        }
+    }
+
+    /// Sets `mixer_layout` while keeping legacy `horizontal_mixer` and `console_horizontal` synced.
     pub fn set_mixer_layout(&mut self, layout: MixerLayout) {
         self.mixer_layout = layout;
         self.horizontal_mixer = layout == MixerLayout::Horizontal;
+        match layout {
+            MixerLayout::Vertical => self.console_horizontal = false,
+            MixerLayout::Horizontal => self.console_horizontal = true,
+            MixerLayout::Matrix => {}
+        }
     }
 }
 
@@ -350,7 +366,7 @@ impl Default for UserSettings {
             mini_mode: false,
             horizontal_mixer: false,
             mixer_layout: MixerLayout::Matrix,
-            voicemeeter_mode: false,
+            console_horizontal: false,
             audiophile_mode: false,
             secondary_speakers_device_id: None,
             dual_output_mode: DualOutputMode::Primary,
@@ -421,8 +437,8 @@ mod tests {
 
     #[test]
     fn user_settings_new_flags_default_and_roundtrip_cleanly() {
-        let legacy: UserSettings = serde_json::from_str("{}").expect("legacy empty json");
-        assert!(!legacy.voicemeeter_mode);
+        let legacy: UserSettings =
+            serde_json::from_str(r#"{"voicemeeter_mode": true}"#).expect("legacy json");
         assert!(!legacy.audiophile_mode);
         assert_eq!(legacy.secondary_speakers_device_id, None);
         assert_eq!(legacy.dual_output_mode, DualOutputMode::Primary);
@@ -437,7 +453,6 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("settings.json");
         let custom = UserSettings {
-            voicemeeter_mode: true,
             audiophile_mode: true,
             secondary_speakers_device_id: Some("dev-speakers".into()),
             dual_output_mode: DualOutputMode::Both,
@@ -481,6 +496,19 @@ mod tests {
         assert!(serde_json::to_string(&MixerLayout::Vertical)
             .expect("encode")
             .contains("vertical"));
+
+        // Switching between Wave Link (Matrix) and Console preserves last Console orientation.
+        let mut s = UserSettings::default();
+        assert_eq!(s.last_console_layout(), MixerLayout::Vertical);
+        s.set_mixer_layout(MixerLayout::Horizontal);
+        assert_eq!(s.last_console_layout(), MixerLayout::Horizontal);
+        s.set_mixer_layout(MixerLayout::Matrix);
+        assert_eq!(s.effective_mixer_layout(), MixerLayout::Matrix);
+        assert_eq!(s.last_console_layout(), MixerLayout::Horizontal);
+        s.set_mixer_layout(MixerLayout::Vertical);
+        assert_eq!(s.last_console_layout(), MixerLayout::Vertical);
+        s.set_mixer_layout(MixerLayout::Matrix);
+        assert_eq!(s.last_console_layout(), MixerLayout::Vertical);
     }
 
     #[test]

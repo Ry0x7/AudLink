@@ -62,7 +62,7 @@
             alt="AudLink Horizon Cut logo"
           />
           <span class="brand-name">AudLink</span>
-          <span class="version-pill mono">v0.2.0</span>
+          <span class="version-pill mono">v0.2.1</span>
         </a>
 
         <nav class="nav-links" aria-label="Primary">
@@ -147,7 +147,7 @@
           <div class="hero-cta-row reveal">
             <a
               class="btn btn-primary btn-lg"
-              href="https://github.com/Ry0x7/AudLink/releases/download/v0.2.0/AudLink-Setup-0.2.0-x64.exe"
+              href="https://github.com/Ry0x7/AudLink/releases/download/v0.2.1/AudLink-Setup-0.2.1-x64.exe"
               target="_blank"
               rel="noopener noreferrer"
             >
@@ -156,7 +156,7 @@
                 <polyline points="7 10 12 15 17 10" />
                 <line x1="12" y1="15" x2="12" y2="3" />
               </svg>
-              <span>Download AudLink v0.2.0 Installer</span>
+              <span>Download AudLink v0.2.1 Installer</span>
               <span class="btn-meta mono">(.exe)</span>
             </a>
 
@@ -832,7 +832,7 @@
                 <code>audlink.exe</code> (or pass <code>--minimized</code> for silent tray startup).
               </p>
               <div class="code-box">
-                <pre><code id="cmd-zip">curl.exe -L -o AudLink.zip https://github.com/Ry0x7/AudLink/releases/download/v0.2.0/AudLink-0.2.0-win64-portable.zip
+                <pre><code id="cmd-zip">curl.exe -L -o AudLink.zip https://github.com/Ry0x7/AudLink/releases/download/v0.2.1/AudLink-0.2.1-win64-portable.zip
 Expand-Archive AudLink.zip -DestinationPath "$env:LOCALAPPDATA\Programs\AudLink" -Force
 Start-Process "$env:LOCALAPPDATA\Programs\AudLink\audlink.exe"</code></pre>
                 <button type="button" class="copy-btn mono" data-copy-target="cmd-zip" aria-label="Copy portable zip command">
@@ -842,15 +842,15 @@ Start-Process "$env:LOCALAPPDATA\Programs\AudLink\audlink.exe"</code></pre>
               <div class="install-links">
                 <a
                   class="btn btn-primary btn-sm"
-                  href="https://github.com/Ry0x7/AudLink/releases/download/v0.2.0/AudLink-0.2.0-win64-portable.zip"
+                  href="https://github.com/Ry0x7/AudLink/releases/download/v0.2.1/AudLink-0.2.1-win64-portable.zip"
                   target="_blank"
                   rel="noopener noreferrer"
                 >
-                  Download v0.2.0 Zip
+                  Download v0.2.1 Zip
                 </a>
                 <a
                   class="text-link"
-                  href="https://github.com/Ry0x7/AudLink/releases/download/v0.2.0/audlink.exe"
+                  href="https://github.com/Ry0x7/AudLink/releases/download/v0.2.1/audlink.exe"
                   target="_blank"
                   rel="noopener noreferrer"
                 >
@@ -884,12 +884,12 @@ Start-Process "$env:LOCALAPPDATA\Programs\AudLink\audlink.exe"</code></pre>
               hidden
             >
               <p class="install-desc">
-                Downloads <code>v0.2.0</code>, extracts into <code>%LOCALAPPDATA%\Programs\AudLink</code>,
+                Downloads <code>v0.2.1</code>, extracts into <code>%LOCALAPPDATA%\Programs\AudLink</code>,
                 creates a Start Menu shortcut, registers an Apps &amp; Features entry, and enables silent tray startup.
               </p>
               <div class="code-box">
-                <pre><code id="cmd-ps">$tmp = Join-Path $env:TEMP "AudLink-0.2.0"
-Invoke-WebRequest "https://github.com/Ry0x7/AudLink/releases/download/v0.2.0/AudLink-0.2.0-win64-portable.zip" -OutFile "$tmp.zip"
+                <pre><code id="cmd-ps">$tmp = Join-Path $env:TEMP "AudLink-0.2.1"
+Invoke-WebRequest "https://github.com/Ry0x7/AudLink/releases/download/v0.2.1/AudLink-0.2.1-win64-portable.zip" -OutFile "$tmp.zip"
 Expand-Archive "$tmp.zip" -DestinationPath $tmp -Force
 $installer = Get-ChildItem $tmp -Filter "install-*.ps1" -Recurse | Select-Object -First 1
 &amp; $installer.FullName -DesktopShortcut -Startup</code></pre>

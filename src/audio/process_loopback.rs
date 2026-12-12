@@ -10,9 +10,9 @@ use wasapi::{
     WasapiError, WaveFormat,
 };
 
-/// Queue cap per channel. When a faster capture clock overfills it, the oldest
-/// half is dropped so latency snaps back instead of growing without bound.
-const MAX_QUEUED_FRAMES: usize = 4_800;
+/// Minimum queue cap per channel (~100 ms at 48 kHz); scaled with sample rate
+/// so 96/192 kHz streams keep >= 500 ms before emergency overflow draining.
+const MIN_QUEUED_FRAMES: usize = 4_800;
 
 /// Process loopback is a capture stream on a virtual device.
 pub type ProcessLoopbackCapture = CaptureStream;
@@ -23,6 +23,7 @@ pub struct CaptureStream {
     /// Process loopback must run event-driven; the handle only has to stay alive.
     _event: Option<Handle>,
     channels: usize,
+    max_queued_frames: usize,
     bytes: Vec<u8>,
 }
 
@@ -106,13 +107,16 @@ impl CaptureStream {
         let capture = client.get_audiocaptureclient()?;
         client.start_stream()?;
         let channels = usize::from(format.get_nchannels().max(1));
+        let sr = (format.get_samplespersec() as usize).max(1);
+        let max_queued_frames = (sr / 2).max(MIN_QUEUED_FRAMES);
         Ok(Self {
             client,
             capture,
             _event: event,
             channels,
-            // 100 ms at 48 kHz; only grows if the engine hands out a bigger packet.
-            bytes: vec![0; 4_800 * channels * 4],
+            max_queued_frames,
+            // 100 ms at stream sample rate; only grows if the engine hands out a bigger packet.
+            bytes: vec![0; (sr / 10).max(4_800) * channels * 4],
         })
     }
 
@@ -156,8 +160,8 @@ impl CaptureStream {
             }
             total += got;
         }
-        if out_l.len() > MAX_QUEUED_FRAMES {
-            let drop = out_l.len() - MAX_QUEUED_FRAMES / 2;
+        if out_l.len() > self.max_queued_frames {
+            let drop = out_l.len() - self.max_queued_frames / 2;
             out_l.drain(..drop);
             out_r.drain(..drop.min(out_r.len()));
         }

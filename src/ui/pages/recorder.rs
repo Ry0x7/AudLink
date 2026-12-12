@@ -8,8 +8,7 @@ use gpui::{
 };
 
 use crate::domain::models::{MixColumnId, RecordingFileInfo, RecordingSource, WavBitDepth};
-use crate::ui::components::controls::{button, icon_button, segmented, ViewAction};
-use crate::ui::components::meter_bar::horizontal_meter;
+use crate::ui::components::controls::{button, danger_icon_button, segmented, ViewAction};
 use crate::ui::design::icons::{
     icon, FOLDER, PLAY, RECORD_DOT, REFRESH, STOP_SQUARE, TAPE_REEL, TRASH,
 };
@@ -19,7 +18,7 @@ use crate::ui::design::typography::{
     tabular_nums, MONO_FONT_FAMILY, TEXT_BODY, TEXT_CAPTION, TEXT_CONTROL, TEXT_PAGE_TITLE,
     TEXT_SECTION,
 };
-use crate::ui::model::{format_bytes, format_db, format_duration_ms};
+use crate::ui::model::{format_bytes, format_duration_ms};
 use crate::ui::pages::{page_column, page_scaffold};
 use crate::ui::state::MixerView;
 
@@ -38,7 +37,6 @@ impl MixerView {
         } else {
             self.record_bit_depth
         };
-        let meter = self.reading_for_recording_source(source);
 
         let source_label = match source {
             RecordingSource::Monitor => self.state.master.monitor_display_name().to_owned(),
@@ -363,54 +361,7 @@ impl MixerView {
                                     }),
                             ),
                     )
-                    .child(horizontal_meter(meter, &p))
-                    .when(pro, |d| {
-                        let peak_max = meter.peak_left_db.max(meter.peak_right_db);
-                        let headroom = (-peak_max).max(0.0);
-                        d.child(
-                            div()
-                                .pt(px(2.0))
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(12.0))
-                                .text_size(px(11.0))
-                                .font_family(MONO_FONT_FAMILY)
-                                .font_features(tabular_nums())
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(12.0))
-                                        .text_color(p.text_secondary)
-                                        .child(format!(
-                                            "Peak L {} / R {}",
-                                            format_db(meter.peak_left_db),
-                                            format_db(meter.peak_right_db)
-                                        ))
-                                        .child(format!(
-                                            "RMS L {} / R {}",
-                                            format_db(meter.rms_left_db),
-                                            format_db(meter.rms_right_db)
-                                        )),
-                                )
-                                .child(
-                                    div()
-                                        .text_color(if meter.clipping {
-                                            p.danger
-                                        } else if headroom < 3.0 {
-                                            p.warn
-                                        } else {
-                                            p.success
-                                        })
-                                        .child(if meter.clipping {
-                                            "CLIP!".to_owned()
-                                        } else {
-                                            format!("Headroom {headroom:.1} dB")
-                                        }),
-                                ),
-                        )
-                    }),
+                    .child(self.meter_cache.live_recorder_meter(source, pro)),
             );
 
         let mut library = div()
@@ -579,14 +530,13 @@ impl MixerView {
                     .child(format_bytes(item.size_bytes)),
             )
             .child(
-                icon_button(
+                danger_icon_button(
                     ElementId::Name(format!("rec-del-{idx}").into()),
                     TRASH,
                     p.text_muted,
                     p,
                 )
                 .size(px(26.0))
-                .hover(|s| s.bg(alpha(p.danger, 0.14)))
                 .on_click(cx.listener(move |view, _, _, cx| {
                     view.delete_recording(&name_del, cx);
                 })),

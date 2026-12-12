@@ -1,8 +1,9 @@
 //! Zero-allocation 32-band logarithmic real-time FFT spectrum analyzer (`20 Hz` – `20 kHz`).
 //!
-//! Uses a pre-allocated 1024-point Hann-windowed radix-2 Cooley-Tukey FFT with
-//! precomputed twiddle tables so `push_stereo` and `compute_bands` perform zero
-//! heap allocations and zero trig calls on the real-time audio thread.
+//! Uses a pre-allocated 2048-point Hann-windowed radix-2 Cooley-Tukey FFT with
+//! precomputed twiddle tables, fractional-bin low-end interpolation, and time-constant
+//! (`dt`-based) ballistic attack/release + gravity peak-hold so `push_stereo` and
+//! `compute_bands` perform zero heap allocations and zero trig calls on the audio thread.
 
 use std::f32::consts::PI;
 
@@ -10,15 +11,23 @@ use crate::domain::models::{SpectrumData, SPECTRUM_BANDS, SPECTRUM_FLOOR_DB};
 
 use super::biquad::sanitize_sample;
 
-pub const FFT_SIZE: usize = 1024;
+pub const FFT_SIZE: usize = 2048;
 const FFT_HALF: usize = FFT_SIZE / 2;
 const MIN_FREQ_HZ: f32 = 20.0;
 const MAX_FREQ_HZ: f32 = 20_000.0;
 
-const ATTACK_ALPHA: f32 = 0.65;
-const RELEASE_ALPHA: f32 = 0.22;
-const PEAK_HOLD_FRAMES: u8 = 12;
-const PEAK_DECAY_DB: f32 = 0.8;
+/// Snappy yet non-jittery exponential attack time constant (~20 ms).
+const ATTACK_TAU_SEC: f32 = 0.020;
+/// Smooth liquid studio exponential release time constant (~190 ms).
+const RELEASE_TAU_SEC: f32 = 0.190;
+/// Peak-hold dwell duration before gravity falloff (~420 ms).
+const PEAK_HOLD_SEC: f32 = 0.420;
+/// Initial peak falloff speed (dB/s) once dwell expires.
+const PEAK_MIN_FALL_DB_PER_SEC: f32 = 12.0;
+/// Gravity acceleration applied to falling peaks (dB/s²).
+const PEAK_GRAVITY_DB_PER_SEC2: f32 = 55.0;
+/// Maximum peak falloff speed (dB/s).
+const PEAK_MAX_FALL_DB_PER_SEC: f32 = 52.0;
 
 /// Center frequency (Hz) of log-spaced band `b` in `0..SPECTRUM_BANDS` (`20 Hz` – `20 kHz`).
 pub fn band_center_hz(band: usize) -> f32 {
@@ -27,25 +36,23 @@ pub fn band_center_hz(band: usize) -> f32 {
     MIN_FREQ_HZ * ratio.powf(idx + 0.5)
 }
 
-fn compute_band_edges(sample_rate: u32) -> [(usize, usize); SPECTRUM_BANDS] {
+fn compute_band_bin_ranges(sample_rate: u32) -> [(f32, f32); SPECTRUM_BANDS] {
     let sr = sample_rate.max(1) as f32;
     let df = sr / FFT_SIZE as f32;
-    let max_bin = FFT_HALF - 1;
+    let max_bin = (FFT_HALF - 1) as f32;
     let ratio = (MAX_FREQ_HZ / MIN_FREQ_HZ).powf(1.0 / SPECTRUM_BANDS as f32);
-    let mut edges = [(1usize, 1usize); SPECTRUM_BANDS];
-    for (b, slot) in edges.iter_mut().enumerate() {
+    let mut ranges = [(1.0f32, 1.0f32); SPECTRUM_BANDS];
+    for (b, slot) in ranges.iter_mut().enumerate() {
         let f_lo = MIN_FREQ_HZ * ratio.powi(b as i32);
         let f_hi = MIN_FREQ_HZ * ratio.powi(b as i32 + 1);
-        let lo = (f_lo / df).floor().max(1.0) as usize;
-        let hi = (f_hi / df).ceil().max(1.0) as usize;
-        let lo = lo.clamp(1, max_bin);
-        let hi = hi.clamp(lo, max_bin);
+        let lo = (f_lo / df).clamp(1.0, max_bin);
+        let hi = (f_hi / df).clamp(lo, max_bin);
         *slot = (lo, hi);
     }
-    edges
+    ranges
 }
 
-/// Pre-allocated 1024-point FFT spectrum analyzer producing 32 log-spaced dBFS bands.
+/// Pre-allocated 2048-point FFT spectrum analyzer producing 32 log-spaced dBFS bands.
 #[derive(Debug, Clone)]
 pub struct SpectrumAnalyzer {
     sample_rate: u32,
@@ -57,10 +64,11 @@ pub struct SpectrumAnalyzer {
     sin_twiddle: [f32; FFT_HALF],
     fft_re: [f32; FFT_SIZE],
     fft_im: [f32; FFT_SIZE],
-    band_edges: [(usize, usize); SPECTRUM_BANDS],
+    band_ranges: [(f32, f32); SPECTRUM_BANDS],
     bands_db: [f32; SPECTRUM_BANDS],
     peaks_db: [f32; SPECTRUM_BANDS],
-    peak_hold: [u8; SPECTRUM_BANDS],
+    peak_hold_sec: [f32; SPECTRUM_BANDS],
+    peak_vel_db_s: [f32; SPECTRUM_BANDS],
 }
 
 impl Default for SpectrumAnalyzer {
@@ -94,10 +102,11 @@ impl SpectrumAnalyzer {
             sin_twiddle,
             fft_re: [0.0; FFT_SIZE],
             fft_im: [0.0; FFT_SIZE],
-            band_edges: compute_band_edges(sr),
+            band_ranges: compute_band_bin_ranges(sr),
             bands_db: [SPECTRUM_FLOOR_DB; SPECTRUM_BANDS],
             peaks_db: [SPECTRUM_FLOOR_DB; SPECTRUM_BANDS],
-            peak_hold: [0; SPECTRUM_BANDS],
+            peak_hold_sec: [0.0; SPECTRUM_BANDS],
+            peak_vel_db_s: [0.0; SPECTRUM_BANDS],
         }
     }
 
@@ -105,7 +114,7 @@ impl SpectrumAnalyzer {
         let sr = sample_rate.max(1);
         if sr != self.sample_rate {
             self.sample_rate = sr;
-            self.band_edges = compute_band_edges(sr);
+            self.band_ranges = compute_band_bin_ranges(sr);
         }
     }
 
@@ -115,7 +124,8 @@ impl SpectrumAnalyzer {
         self.samples_since_fft = 0;
         self.bands_db.fill(SPECTRUM_FLOOR_DB);
         self.peaks_db.fill(SPECTRUM_FLOOR_DB);
-        self.peak_hold.fill(0);
+        self.peak_hold_sec.fill(0.0);
+        self.peak_vel_db_s.fill(0.0);
     }
 
     /// Appends one stereo sample (mono-summed and sanitized) into the ring buffer.
@@ -143,34 +153,91 @@ impl SpectrumAnalyzer {
         }
     }
 
+    #[inline]
+    fn bin_mag(&self, bin: usize) -> f32 {
+        let re = self.fft_re[bin];
+        let im = self.fft_im[bin];
+        let m2 = re * re + im * im;
+        if m2.is_finite() && m2 > 0.0 {
+            m2.sqrt()
+        } else {
+            0.0
+        }
+    }
+
     /// Computes 32 log-spaced bands in dBFS (`[-72.0, 0.0]`) into `out` (zero allocations).
     pub fn compute_bands(&mut self, out: &mut [f32; SPECTRUM_BANDS]) {
+        let elapsed_samples = if self.samples_since_fft > 0 {
+            self.samples_since_fft
+        } else {
+            FFT_SIZE / 4
+        };
+        let dt = (elapsed_samples as f32 / self.sample_rate.max(1) as f32).clamp(0.002, 0.25);
         self.samples_since_fft = 0;
 
-        // Load ring in chronological order with Hann window applied.
+        // Subtract block DC mean before Hann windowing so mic/bus DC offsets never leak into the
+        // 20–30 Hz sub-bass bars.
         let start = self.write_pos;
+        let mut dc_sum = 0.0f32;
         for i in 0..FFT_SIZE {
-            let s = self.ring[(start + i) & (FFT_SIZE - 1)];
+            dc_sum += self.ring[(start + i) & (FFT_SIZE - 1)];
+        }
+        let dc_mean = sanitize_sample(dc_sum / FFT_SIZE as f32);
+        for i in 0..FFT_SIZE {
+            let s = self.ring[(start + i) & (FFT_SIZE - 1)] - dc_mean;
             self.fft_re[i] = sanitize_sample(s * self.window[i]);
             self.fft_im[i] = 0.0;
         }
 
         self.fft_in_place();
 
+        let attack_alpha = 1.0 - (-dt / ATTACK_TAU_SEC).exp();
+        let release_alpha = 1.0 - (-dt / RELEASE_TAU_SEC).exp();
+
         // Coherent gain of Hann window is 0.5; single-sided sine magnitude is N/4 -> scale = 4/N.
         let scale = 4.0 / FFT_SIZE as f32;
+        let max_bin = FFT_HALF - 1;
         for b in 0..SPECTRUM_BANDS {
-            let (lo, hi) = self.band_edges[b];
-            let mut max_mag_sq = 0.0f32;
-            for bin in lo..=hi {
-                let re = self.fft_re[bin];
-                let im = self.fft_im[bin];
-                let m2 = re * re + im * im;
-                if m2.is_finite() && m2 > max_mag_sq {
-                    max_mag_sq = m2;
+            let (lo_f, hi_f) = self.band_ranges[b];
+            let raw_mag = if hi_f - lo_f <= 1.25 {
+                // Narrow sub-bass/low bands: interpolate between adjacent bins so adjacent bars
+                // vary smoothly instead of flickering in identical stepped blocks.
+                let center = 0.5 * (lo_f + hi_f);
+                let i0 = (center.floor() as usize).clamp(1, max_bin);
+                let i1 = (i0 + 1).min(max_bin);
+                let frac = (center - i0 as f32).clamp(0.0, 1.0);
+                let m0 = self.bin_mag(i0);
+                let m1 = self.bin_mag(i1);
+                m0 + (m1 - m0) * frac
+            } else {
+                let lo = (lo_f.floor() as usize).clamp(1, max_bin);
+                let hi = (hi_f.ceil() as usize).clamp(lo, max_bin);
+                let mut max_mag_sq = 0.0f32;
+                let mut sum_mag_sq = 0.0f32;
+                let mut count = 0u32;
+                for bin in lo..=hi {
+                    let re = self.fft_re[bin];
+                    let im = self.fft_im[bin];
+                    let m2 = re * re + im * im;
+                    if m2.is_finite() && m2 > 0.0 {
+                        if m2 > max_mag_sq {
+                            max_mag_sq = m2;
+                        }
+                        sum_mag_sq += m2;
+                    }
+                    count += 1;
                 }
-            }
-            let mag = max_mag_sq.sqrt() * scale;
+                let peak_m = max_mag_sq.sqrt();
+                let rms_m = if count > 0 {
+                    (sum_mag_sq / count as f32).sqrt()
+                } else {
+                    0.0
+                };
+                // Blend peak (preserves pure-tone accuracy) with band RMS (tames spiky bin jitter).
+                0.80 * peak_m + 0.20 * rms_m
+            };
+
+            let mag = raw_mag * scale;
             let raw_db = if mag > 1e-6 {
                 (20.0 * mag.log10()).clamp(SPECTRUM_FLOOR_DB, 0.0)
             } else {
@@ -179,9 +246,9 @@ impl SpectrumAnalyzer {
 
             let cur = self.bands_db[b];
             let alpha = if raw_db > cur {
-                ATTACK_ALPHA
+                attack_alpha
             } else {
-                RELEASE_ALPHA
+                release_alpha
             };
             let mut next = cur + alpha * (raw_db - cur);
             if !next.is_finite()
@@ -192,15 +259,28 @@ impl SpectrumAnalyzer {
             next = next.clamp(SPECTRUM_FLOOR_DB, 0.0);
             self.bands_db[b] = next;
 
-            if next >= self.peaks_db[b] {
+            if next >= self.peaks_db[b] && next > SPECTRUM_FLOOR_DB {
                 self.peaks_db[b] = next;
-                self.peak_hold[b] = PEAK_HOLD_FRAMES;
-            } else if self.peak_hold[b] > 0 {
-                self.peak_hold[b] -= 1;
-            } else {
-                self.peaks_db[b] = (self.peaks_db[b] - PEAK_DECAY_DB)
+                self.peak_hold_sec[b] = PEAK_HOLD_SEC;
+                self.peak_vel_db_s[b] = 0.0;
+            } else if self.peak_hold_sec[b] > 0.0 {
+                self.peak_hold_sec[b] = (self.peak_hold_sec[b] - dt).max(0.0);
+            } else if self.peaks_db[b] > SPECTRUM_FLOOR_DB {
+                let vel = (self.peak_vel_db_s[b].max(PEAK_MIN_FALL_DB_PER_SEC)
+                    + PEAK_GRAVITY_DB_PER_SEC2 * dt)
+                    .min(PEAK_MAX_FALL_DB_PER_SEC);
+                self.peak_vel_db_s[b] = vel;
+                let mut next_peak = (self.peaks_db[b] - vel * dt)
                     .max(next)
                     .max(SPECTRUM_FLOOR_DB);
+                if next_peak <= SPECTRUM_FLOOR_DB + 0.05 && next <= SPECTRUM_FLOOR_DB {
+                    next_peak = SPECTRUM_FLOOR_DB;
+                    self.peak_vel_db_s[b] = 0.0;
+                }
+                self.peaks_db[b] = next_peak;
+            } else {
+                self.peaks_db[b] = SPECTRUM_FLOOR_DB;
+                self.peak_vel_db_s[b] = 0.0;
             }
             out[b] = next;
         }
@@ -315,5 +395,65 @@ mod tests {
             .iter()
             .chain(&analyzer.snapshot().peaks_db)
             .all(|v| v.is_finite() && *v >= SPECTRUM_FLOOR_DB && *v <= 0.0));
+    }
+
+    #[test]
+    fn overlapping_hops_smooth_decay_and_gravity_peaks_settle_to_floor() {
+        let sr = 48_000u32;
+        let mut analyzer = SpectrumAnalyzer::new(sr);
+        let hop = 512usize;
+
+        // Drive a 250 Hz tone using 75%-overlapping 512-sample hops (~10.7 ms each).
+        for h in 0..16 {
+            for i in 0..hop {
+                let t = (h * hop + i) as f32 / sr as f32;
+                let s = (2.0 * PI * 250.0 * t).sin() * 0.5;
+                analyzer.push_stereo(s, s);
+            }
+            analyzer.update_if_ready(hop);
+        }
+        let active = analyzer.snapshot();
+        let (peak_band, &peak_db) = active
+            .bands_db
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+            .unwrap();
+        assert!(
+            peak_db > -20.0,
+            "250 Hz tone should register strongly: {peak_db}"
+        );
+
+        // Feed ~180 ms of silence: peak-hold stays held (420 ms dwell), while bar decays smoothly.
+        let mut prev_bar = peak_db;
+        for _ in 0..16 {
+            for _ in 0..hop {
+                analyzer.push_stereo(0.0, 0.0);
+            }
+            analyzer.update_if_ready(hop);
+            let s = analyzer.snapshot();
+            assert!(
+                s.bands_db[peak_band] <= prev_bar + 0.05,
+                "bar should decay smoothly on silence"
+            );
+            prev_bar = s.bands_db[peak_band];
+        }
+        let mid = analyzer.snapshot();
+        assert!(
+            (mid.peaks_db[peak_band] - active.peaks_db[peak_band]).abs() < 0.01,
+            "peak cap must hold steady during dwell window"
+        );
+        assert!(mid.bands_db[peak_band] < peak_db - 4.0);
+
+        // Feed another 3 seconds of silence: both bars and peaks settle cleanly to exact floor.
+        for _ in 0..280 {
+            for _ in 0..hop {
+                analyzer.push_stereo(0.0, 0.0);
+            }
+            analyzer.update_if_ready(hop);
+        }
+        let settled = analyzer.snapshot();
+        assert!(settled.bands_db.iter().all(|&v| v == SPECTRUM_FLOOR_DB));
+        assert!(settled.peaks_db.iter().all(|&v| v == SPECTRUM_FLOOR_DB));
     }
 }

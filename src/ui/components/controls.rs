@@ -224,6 +224,180 @@ pub fn slider(
     slider_gestures(outer, handler, bounds, to_ratio, cx).child(inner)
 }
 
+/// Studio hardware console fader: recessed track slot, subtle `0 dB` unity reference mark,
+/// level fill, and tactile matte fader cap with a sharp center hairline groove.
+/// Reuses the exact `slider_gestures` contract (click/drag, Shift+Scroll step, double-click reset).
+#[allow(clippy::too_many_arguments)]
+pub fn console_fader(
+    id: impl Into<ElementId>,
+    vertical: bool,
+    ratio: f32,
+    unity_ratio: f32,
+    fill: Hsla,
+    notch_color: Hsla,
+    p: &Palette,
+    cx: &mut Context<MixerView>,
+    on_input: impl Fn(&mut MixerView, SliderInput, &mut Context<MixerView>) + 'static,
+) -> Stateful<Div> {
+    let ratio = if ratio.is_finite() {
+        ratio.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let unity_ratio = if unity_ratio.is_finite() {
+        unity_ratio.clamp(0.0, 1.0)
+    } else {
+        0.8
+    };
+    let handler: SliderHandler = Rc::new(on_input);
+    let bounds = Rc::new(Cell::new(Bounds::<Pixels>::default()));
+    let to_ratio = move |b: Bounds<Pixels>, pos: gpui::Point<Pixels>| -> Option<f32> {
+        let (len, offset) = if vertical {
+            (b.size.height.as_f32(), (pos.y - b.origin.y).as_f32())
+        } else {
+            (b.size.width.as_f32(), (pos.x - b.origin.x).as_f32())
+        };
+        (len > 1.0).then(|| {
+            let r = (offset / len).clamp(0.0, 1.0);
+            if vertical {
+                1.0 - r
+            } else {
+                r
+            }
+        })
+    };
+
+    let b_paint = bounds.clone();
+    let rail_w = 5.0_f32;
+    let cap_travel = if vertical { 14.0_f32 } else { 12.0_f32 };
+    let cap_cross = if vertical { 28.0_f32 } else { 20.0_f32 };
+
+    // Unity (0 dB) tick mark across the fader travel lane
+    let unity_tick = if vertical {
+        div()
+            .absolute()
+            .left(px(3.0))
+            .right(px(3.0))
+            .h(px(1.0))
+            .bottom(relative(unity_ratio))
+            .bg(p.border_strong)
+    } else {
+        div()
+            .absolute()
+            .top(px(3.0))
+            .bottom(px(3.0))
+            .w(px(1.0))
+            .left(relative(unity_ratio))
+            .bg(p.border_strong)
+    };
+
+    // Recessed fader slot + smooth level fill
+    let slot = div()
+        .absolute()
+        .rounded(px(RADIUS_PILL))
+        .bg(p.bg_canvas)
+        .border_1()
+        .border_color(p.border_subtle)
+        .child({
+            let f = div().absolute().rounded(px(RADIUS_PILL)).bg(fill);
+            if vertical {
+                f.bottom_0().left_0().w_full().h(relative(ratio))
+            } else {
+                f.top_0().left_0().h_full().w(relative(ratio))
+            }
+        });
+    let slot = if vertical {
+        slot.top_0()
+            .bottom_0()
+            .left(relative(0.5))
+            .ml(px(-rail_w / 2.0))
+            .w(px(rail_w))
+    } else {
+        slot.left_0()
+            .right_0()
+            .top(relative(0.5))
+            .mt(px(-rail_w / 2.0))
+            .h(px(rail_w))
+    };
+
+    // Matte hardware fader cap with a crisp 2px center index groove
+    let cap_bg = if p.is_dark { p.bg_hover } else { p.white };
+    let cap_border = if p.is_dark {
+        alpha(p.white, 0.24)
+    } else {
+        p.border_strong
+    };
+    let cap = if vertical {
+        div()
+            .w(px(cap_cross))
+            .h(px(cap_travel))
+            .flex_none()
+            .rounded(px(4.0))
+            .bg(cap_bg)
+            .border_1()
+            .border_color(cap_border)
+            .shadow_sm()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .w(px(cap_cross - 8.0))
+                    .h(px(2.0))
+                    .rounded(px(1.0))
+                    .bg(notch_color),
+            )
+    } else {
+        div()
+            .w(px(cap_travel))
+            .h(px(cap_cross))
+            .flex_none()
+            .rounded(px(4.0))
+            .bg(cap_bg)
+            .border_1()
+            .border_color(cap_border)
+            .shadow_sm()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .w(px(2.0))
+                    .h(px(cap_cross - 6.0))
+                    .rounded(px(1.0))
+                    .bg(notch_color),
+            )
+    };
+
+    let anchor = div().absolute().flex().items_center().justify_center();
+    let anchor = if vertical {
+        anchor.left_0().right_0().h(px(0.0)).bottom(relative(ratio))
+    } else {
+        anchor.top_0().bottom_0().w(px(0.0)).left(relative(ratio))
+    };
+
+    let inner = div()
+        .relative()
+        .size_full()
+        .child(unity_tick)
+        .child(slot)
+        .child(anchor.child(cap))
+        .child(
+            canvas(move |b, _, _| b_paint.set(b), |_, _, _, _| {})
+                .absolute()
+                .size_full(),
+        );
+
+    let outer = div().id(id).flex_none().cursor_pointer();
+    let outer = if vertical {
+        outer.w(px(32.0)).h_full().py(px(cap_travel / 2.0))
+    } else {
+        outer.h(px(22.0)).w_full().px(px(cap_travel / 2.0))
+    };
+
+    slider_gestures(outer, handler, bounds, to_ratio, cx).child(inner)
+}
+
 /// Maps a scroll delta to a slider unit step (`±1.0`) only when `Shift` is held.
 /// Bare wheel events return `None` so vertical page and popover scrolling is never hijacked.
 pub(crate) fn slider_wheel_step(shift: bool, delta_y: f32) -> Option<f32> {
@@ -402,12 +576,12 @@ fn segmented_sized(
     row
 }
 
-/// 28×28 borderless icon button without a pre-attached `on_mouse_down` (for `popover_opener`).
-pub fn icon_button_raw(
+/// 28×28 borderless icon button with a single hover plate (never chain another `.hover()`).
+fn icon_button_with_hover(
     id: impl Into<ElementId>,
     data: IconName,
     tint: Hsla,
-    p: &Palette,
+    hover_bg: Hsla,
 ) -> Stateful<Div> {
     div()
         .id(id)
@@ -418,8 +592,18 @@ pub fn icon_button_raw(
         .justify_center()
         .rounded(px(RADIUS_CONTROL))
         .cursor_pointer()
-        .hover(|s| s.bg(p.bg_hover))
+        .hover(move |s| s.bg(hover_bg))
         .child(icon(data, 16.0, tint))
+}
+
+/// 28×28 borderless icon button without a pre-attached `on_mouse_down` (for `popover_opener`).
+pub fn icon_button_raw(
+    id: impl Into<ElementId>,
+    data: IconName,
+    tint: Hsla,
+    p: &Palette,
+) -> Stateful<Div> {
+    icon_button_with_hover(id, data, tint, p.bg_hover)
 }
 
 /// 28×28 borderless icon button with a hover plate; callers attach `on_click`.
@@ -430,6 +614,17 @@ pub fn icon_button(
     p: &Palette,
 ) -> Stateful<Div> {
     icon_button_raw(id, data, tint, p)
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+}
+
+/// 28×28 destructive icon button with a danger-tinted hover plate; callers attach `on_click`.
+pub fn danger_icon_button(
+    id: impl Into<ElementId>,
+    data: IconName,
+    tint: Hsla,
+    p: &Palette,
+) -> Stateful<Div> {
+    icon_button_with_hover(id, data, tint, alpha(p.danger, 0.14))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
 }
 

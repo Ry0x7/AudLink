@@ -434,9 +434,286 @@ impl MixerService {
                 .iter_mut()
                 .find(|c| c.id == id)
                 .ok_or_else(|| AudLinkError::not_found("channel", id.to_string()))?;
-            let bus = BananaBus::from(bus);
-            let on = !ch.bus_routes.get(bus);
-            ch.set_route(bus, on);
+            let bus_b = BananaBus::from(bus);
+            let on = !ch.bus_routes.get(bus_b);
+            ch.set_route(bus_b, on);
+            // Clear stale mute flags on route toggle so newly routed channels start active
+            // and unrouted channels never carry phantom muted badges across layouts.
+            match bus {
+                OutputBus::Monitor => ch.monitor_muted = false,
+                OutputBus::Stream => ch.stream_muted = false,
+            }
+            Ok(ch.clone())
+        })?;
+
+        self.emit(MixerEvent::ChannelUpdated {
+            revision,
+            channel: Box::new(updated.clone()),
+        });
+        Ok(updated)
+    }
+
+    /// Atomically sets routing for any mix column (Monitor, Stream, or Custom Mix),
+    /// clearing stale mute state on both route and unroute so layouts stay 100% in sync.
+    pub fn set_channel_mix_routed(
+        &self,
+        id: ChannelId,
+        col: MixColumnId,
+        routed: bool,
+    ) -> Result<ChannelState> {
+        let (updated, revision) = self.mutate_state(|state| {
+            if let MixColumnId::Custom { id: mix_id } = col {
+                if !state.custom_mixes.iter().any(|m| m.id == mix_id) {
+                    return Err(AudLinkError::not_found("mix", mix_id.to_string()));
+                }
+            }
+            let ch = state
+                .channels
+                .iter_mut()
+                .find(|c| c.id == id)
+                .ok_or_else(|| AudLinkError::not_found("channel", id.to_string()))?;
+            match col {
+                MixColumnId::Monitor => {
+                    ch.set_route(BananaBus::A1, routed);
+                    ch.monitor_muted = false;
+                }
+                MixColumnId::Stream => {
+                    ch.set_route(BananaBus::B1, routed);
+                    ch.stream_muted = false;
+                }
+                MixColumnId::Custom { id: mix_id } => {
+                    if let Some(send) = ch.custom_sends.iter_mut().find(|s| s.mix_id == mix_id) {
+                        send.routed = routed;
+                        send.muted = false;
+                    } else if routed {
+                        ch.custom_sends.push(ChannelMixSend {
+                            mix_id,
+                            gain_db: 0.0,
+                            muted: false,
+                            routed: true,
+                        });
+                    }
+                }
+            }
+            Ok(ch.clone())
+        })?;
+
+        self.emit(MixerEvent::ChannelUpdated {
+            revision,
+            channel: Box::new(updated.clone()),
+        });
+        Ok(updated)
+    }
+
+    /// Toggles mute for one mix column (Monitor, Stream, or Custom Mix) if currently routed.
+    pub fn toggle_channel_mix_mute(&self, id: ChannelId, col: MixColumnId) -> Result<ChannelState> {
+        let (updated, revision) = self.mutate_state(|state| {
+            if let MixColumnId::Custom { id: mix_id } = col {
+                if !state.custom_mixes.iter().any(|m| m.id == mix_id) {
+                    return Err(AudLinkError::not_found("mix", mix_id.to_string()));
+                }
+            }
+            let ch = state
+                .channels
+                .iter_mut()
+                .find(|c| c.id == id)
+                .ok_or_else(|| AudLinkError::not_found("channel", id.to_string()))?;
+            match col {
+                MixColumnId::Monitor if ch.route_to_monitor => {
+                    ch.monitor_muted = !ch.monitor_muted;
+                }
+                MixColumnId::Stream if ch.route_to_stream => {
+                    ch.stream_muted = !ch.stream_muted;
+                }
+                MixColumnId::Custom { id: mix_id } => {
+                    if let Some(send) = ch
+                        .custom_sends
+                        .iter_mut()
+                        .find(|s| s.mix_id == mix_id && s.routed)
+                    {
+                        send.muted = !send.muted;
+                    }
+                }
+                _ => {}
+            }
+            Ok(ch.clone())
+        })?;
+
+        self.emit(MixerEvent::ChannelUpdated {
+            revision,
+            channel: Box::new(updated.clone()),
+        });
+        Ok(updated)
+    }
+
+    /// Sets gain (dB) on any mix column (`Monitor`, `Stream`, or `Custom`) while honoring
+    /// `linked_faders` across all routed mixes (preserving relative dB offsets).
+    pub fn set_channel_mix_gain(
+        &self,
+        id: ChannelId,
+        col: MixColumnId,
+        gain_db: f32,
+    ) -> Result<ChannelState> {
+        validate_gain_db("gain_db", gain_db)?;
+        let (updated, revision) = self.mutate_state(|state| {
+            if let MixColumnId::Custom { id: mix_id } = col {
+                if !state.custom_mixes.iter().any(|m| m.id == mix_id) {
+                    return Err(AudLinkError::not_found("mix", mix_id.to_string()));
+                }
+            }
+            let ch = state
+                .channels
+                .iter_mut()
+                .find(|c| c.id == id)
+                .ok_or_else(|| AudLinkError::not_found("channel", id.to_string()))?;
+            let prev = ch.mix_gain_db(col);
+            let delta = gain_db - prev;
+            match col {
+                MixColumnId::Monitor => {
+                    ch.monitor_gain_db = gain_db;
+                }
+                MixColumnId::Stream => {
+                    ch.stream_gain_db = gain_db;
+                }
+                MixColumnId::Custom { id: mix_id } => {
+                    if let Some(send) = ch.custom_sends.iter_mut().find(|s| s.mix_id == mix_id) {
+                        send.gain_db = gain_db;
+                    } else {
+                        ch.custom_sends.push(ChannelMixSend {
+                            mix_id,
+                            gain_db,
+                            muted: false,
+                            routed: true,
+                        });
+                    }
+                }
+            }
+            if ch.linked_faders && delta.abs() > f32::EPSILON {
+                if col != MixColumnId::Monitor && ch.route_to_monitor {
+                    ch.monitor_gain_db =
+                        (ch.monitor_gain_db + delta).clamp(MIN_GAIN_DB, MAX_GAIN_DB);
+                }
+                if col != MixColumnId::Stream && ch.route_to_stream {
+                    ch.stream_gain_db = (ch.stream_gain_db + delta).clamp(MIN_GAIN_DB, MAX_GAIN_DB);
+                }
+                for send in &mut ch.custom_sends {
+                    if send.routed && col != (MixColumnId::Custom { id: send.mix_id }) {
+                        send.gain_db = (send.gain_db + delta).clamp(MIN_GAIN_DB, MAX_GAIN_DB);
+                    }
+                }
+            }
+            ch.sync_linear_gains();
+            Ok(ch.clone())
+        })?;
+
+        self.emit(MixerEvent::ChannelUpdated {
+            revision,
+            channel: Box::new(updated.clone()),
+        });
+        Ok(updated)
+    }
+
+    /// Atomically mutes or unmutes ALL currently routed mixes of `id` (Monitor, Stream, and every
+    /// routed Custom Mix like `MicFX`), and clears any stale mute flag on unrouted mixes.
+    pub fn toggle_channel_mute_all_routed(&self, id: ChannelId) -> Result<ChannelState> {
+        let (updated, revision) = self.mutate_state(|state| {
+            let mut all_cols = Vec::with_capacity(state.custom_mixes.len() + 2);
+            all_cols.push(MixColumnId::Monitor);
+            all_cols.push(MixColumnId::Stream);
+            all_cols.extend(
+                state
+                    .custom_mixes
+                    .iter()
+                    .map(|m| MixColumnId::Custom { id: m.id }),
+            );
+            let ch = state
+                .channels
+                .iter_mut()
+                .find(|c| c.id == id)
+                .ok_or_else(|| AudLinkError::not_found("channel", id.to_string()))?;
+            if !ch.has_any_routed_mix(&all_cols) {
+                ch.monitor_muted = false;
+                ch.stream_muted = false;
+                for send in &mut ch.custom_sends {
+                    send.muted = false;
+                }
+                return Ok(ch.clone());
+            }
+            let target_muted = !ch.all_routed_muted(&all_cols);
+            ch.monitor_muted = ch.route_to_monitor && target_muted;
+            ch.stream_muted = ch.route_to_stream && target_muted;
+            for send in &mut ch.custom_sends {
+                send.muted = send.routed && target_muted;
+            }
+            Ok(ch.clone())
+        })?;
+
+        self.emit(MixerEvent::ChannelUpdated {
+            revision,
+            channel: Box::new(updated.clone()),
+        });
+        Ok(updated)
+    }
+
+    /// Ganged channel master fader: shifts all routed mixes of `id` (Monitor, Stream, and routed
+    /// Custom Mixes) by the same delta while preserving their relative dB offsets.
+    pub fn set_channel_master_gain(&self, id: ChannelId, target_db: f32) -> Result<ChannelState> {
+        validate_gain_db("gain_db", target_db)?;
+        let (updated, revision) = self.mutate_state(|state| {
+            let visible = state.ordered_visible_mix_columns();
+            let ch = state
+                .channels
+                .iter_mut()
+                .find(|c| c.id == id)
+                .ok_or_else(|| AudLinkError::not_found("channel", id.to_string()))?;
+            let current = ch.master_fader_gain_db(&visible);
+            let delta = target_db - current;
+            let mut any_routed = false;
+            if ch.route_to_monitor {
+                ch.monitor_gain_db = (ch.monitor_gain_db + delta).clamp(MIN_GAIN_DB, MAX_GAIN_DB);
+                any_routed = true;
+            }
+            if ch.route_to_stream {
+                ch.stream_gain_db = (ch.stream_gain_db + delta).clamp(MIN_GAIN_DB, MAX_GAIN_DB);
+                any_routed = true;
+            }
+            for send in &mut ch.custom_sends {
+                if send.routed {
+                    send.gain_db = (send.gain_db + delta).clamp(MIN_GAIN_DB, MAX_GAIN_DB);
+                    any_routed = true;
+                }
+            }
+            if !any_routed {
+                ch.monitor_gain_db = target_db;
+            }
+            ch.sync_linear_gains();
+            Ok(ch.clone())
+        })?;
+
+        self.emit(MixerEvent::ChannelUpdated {
+            revision,
+            channel: Box::new(updated.clone()),
+        });
+        Ok(updated)
+    }
+
+    /// Resets Monitor, Stream, and all Custom Mix send gains/mutes for `id` back to 0 dB / unmuted.
+    pub fn reset_channel_routed_volumes(&self, id: ChannelId) -> Result<ChannelState> {
+        let (updated, revision) = self.mutate_state(|state| {
+            let ch = state
+                .channels
+                .iter_mut()
+                .find(|c| c.id == id)
+                .ok_or_else(|| AudLinkError::not_found("channel", id.to_string()))?;
+            ch.monitor_gain_db = 0.0;
+            ch.monitor_muted = false;
+            ch.stream_gain_db = 0.0;
+            ch.stream_muted = false;
+            for send in &mut ch.custom_sends {
+                send.gain_db = 0.0;
+                send.muted = false;
+            }
+            ch.sync_linear_gains();
             Ok(ch.clone())
         })?;
 
@@ -1882,6 +2159,11 @@ fn apply_channel_gains(
             ch.monitor_gain_db = mon;
             if ch.linked_faders {
                 ch.stream_gain_db = (ch.stream_gain_db + delta).clamp(MIN_GAIN_DB, MAX_GAIN_DB);
+                for send in &mut ch.custom_sends {
+                    if send.routed {
+                        send.gain_db = (send.gain_db + delta).clamp(MIN_GAIN_DB, MAX_GAIN_DB);
+                    }
+                }
             }
         }
         (None, Some(strm)) => {
@@ -1889,6 +2171,11 @@ fn apply_channel_gains(
             ch.stream_gain_db = strm;
             if ch.linked_faders {
                 ch.monitor_gain_db = (ch.monitor_gain_db + delta).clamp(MIN_GAIN_DB, MAX_GAIN_DB);
+                for send in &mut ch.custom_sends {
+                    if send.routed {
+                        send.gain_db = (send.gain_db + delta).clamp(MIN_GAIN_DB, MAX_GAIN_DB);
+                    }
+                }
             }
         }
         (None, None) => {}
@@ -2916,7 +3203,7 @@ mod tests {
             Some("dev-1")
         );
         assert_eq!(live.master.monitor.gain_db, -1.0);
-        assert!(!live.master.dual_output_mirror_audition);
+        assert!(live.master.dual_output_mirror_audition);
 
         // Both ProfileActivated and StateUpdated were broadcast.
         assert!(matches!(
@@ -3164,5 +3451,83 @@ mod tests {
                 },
             )
             .is_err());
+    }
+
+    #[test]
+    fn synced_channel_mix_controls_handle_custom_mix_only_and_clear_stale_mutes() {
+        let (svc, _audio) = make_service(MixerState::empty());
+        let mic = svc
+            .create_channel(ChannelConfig {
+                name: "Mic".into(),
+                kind: ChannelKind::Mic,
+                input_device_id: None,
+                color_accent: None,
+                source: Some(AudioSource::DefaultInput),
+            })
+            .unwrap();
+        let micfx = svc
+            .create_mix("MicFX", MixKind::Virtual, Some("vbcable".into()))
+            .unwrap();
+        let micfx_col = MixColumnId::Custom { id: micfx.id };
+
+        // Start with stale muted flags on Monitor/Stream, then unroute both and route ONLY to MicFX.
+        svc.toggle_channel_mute(mic.id, OutputBus::Monitor).unwrap();
+        svc.toggle_channel_mute(mic.id, OutputBus::Stream).unwrap();
+        svc.set_channel_mix_routed(mic.id, MixColumnId::Monitor, false)
+            .unwrap();
+        svc.set_channel_mix_routed(mic.id, MixColumnId::Stream, false)
+            .unwrap();
+        let ch = svc.set_channel_mix_routed(mic.id, micfx_col, true).unwrap();
+        let visible = svc.state_snapshot().ordered_visible_mix_columns();
+        assert!(!ch.is_routed_to_mix(MixColumnId::Monitor));
+        assert!(!ch.is_routed_to_mix(MixColumnId::Stream));
+        assert!(ch.is_routed_to_mix(micfx_col));
+        assert!(!ch.monitor_muted && !ch.stream_muted);
+        assert!(!ch.all_routed_muted(&visible));
+
+        // Toggling mute-all-routed mutes MicFX and NEVER leaves ghost mutes on unrouted Monitor/Stream.
+        let ch = svc.toggle_channel_mute_all_routed(mic.id).unwrap();
+        assert!(ch.is_muted_in_mix(micfx_col));
+        assert!(ch.all_routed_muted(&visible));
+        assert!(!ch.monitor_muted && !ch.stream_muted);
+
+        // Toggling again unmutes MicFX cleanly.
+        let ch = svc.toggle_channel_mute_all_routed(mic.id).unwrap();
+        assert!(!ch.is_muted_in_mix(micfx_col));
+        assert!(!ch.all_routed_muted(&visible));
+
+        // Re-routing Monitor after muting MicFX starts Monitor active (not ghost-muted).
+        svc.toggle_channel_mix_mute(mic.id, micfx_col).unwrap();
+        let ch = svc
+            .set_channel_mix_routed(mic.id, MixColumnId::Monitor, true)
+            .unwrap();
+        assert!(ch.is_routed_to_mix(MixColumnId::Monitor));
+        assert!(!ch.is_muted_in_mix(MixColumnId::Monitor));
+        assert!(ch.is_muted_in_mix(micfx_col));
+        assert!(!ch.all_routed_muted(&visible));
+        assert!(ch.has_custom_mix_offsets(&visible));
+
+        // Ganged master fader shifts all routed mixes together while preserving offsets.
+        svc.set_channel_mix_gain(mic.id, MixColumnId::Monitor, -6.0)
+            .unwrap();
+        svc.set_channel_mix_gain(mic.id, micfx_col, 0.0).unwrap();
+        let ch = svc.set_channel_master_gain(mic.id, -4.0).unwrap();
+        assert!((ch.mix_gain_db(micfx_col) - (-4.0)).abs() < 1e-4);
+        assert!((ch.mix_gain_db(MixColumnId::Monitor) - (-10.0)).abs() < 1e-4);
+        assert!(ch.has_custom_mix_offsets(&visible));
+
+        // Linked faders propagate custom-mix gain delta to routed Monitor as well.
+        svc.toggle_channel_link(mic.id).unwrap();
+        let ch = svc.set_channel_mix_gain(mic.id, micfx_col, 0.0).unwrap();
+        assert!((ch.mix_gain_db(micfx_col) - 0.0).abs() < 1e-4);
+        assert!((ch.mix_gain_db(MixColumnId::Monitor) - (-6.0)).abs() < 1e-4);
+
+        // Resetting channel volumes resets Monitor, Stream, AND Custom Mix sends.
+        let ch = svc.reset_channel_routed_volumes(mic.id).unwrap();
+        assert_eq!(ch.monitor_gain_db, 0.0);
+        assert_eq!(ch.stream_gain_db, 0.0);
+        assert_eq!(ch.mix_gain_db(micfx_col), 0.0);
+        assert!(!ch.is_muted_in_mix(micfx_col));
+        assert!(!ch.has_custom_mix_offsets(&visible));
     }
 }

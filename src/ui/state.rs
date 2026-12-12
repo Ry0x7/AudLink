@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    point, prelude::*, px, size, Context, Div, FocusHandle, KeyDownEvent, MouseButton,
+    point, prelude::*, px, size, Context, Div, Entity, FocusHandle, KeyDownEvent, MouseButton,
     MouseDownEvent, Pixels, Point, ScrollHandle, SharedString, Task, Window,
 };
 use tokio::sync::broadcast::error::RecvError;
@@ -25,12 +25,11 @@ use crate::config::AppConfig;
 use crate::domain::models::{
     AudioAppInfo, AudioDeviceInfo, AudioDirection, AudioEngineConfig, AudioEngineStatus,
     AudioSource, AuditionMode, AuditionTarget, BananaBus, BusPatch, ChannelConfig, ChannelId,
-    ChannelKind, ChannelMixSend, ChannelPatch, ChannelState, CustomMixPatch, DspChainConfig,
-    DualOutputMode, InputChannelMode, IntellipanConfig, MeterReading, MeterSnapshot, MixColumnId,
-    MixId, MixKind, MixerEvent, MixerState, OutputBus, PluginDescriptor, ProfileSummary,
-    RecorderStatus, RecordingFileInfo, RecordingSource, SoundPad, SpatialConfig, SpatialMode,
-    SpatialPreset, VoicePreset, WavBitDepth, MAX_GAIN_DB, MAX_INPUT_TRIM_DB, MIN_GAIN_DB,
-    MIN_INPUT_TRIM_DB,
+    ChannelKind, ChannelPatch, ChannelState, CustomMixPatch, DspChainConfig, DualOutputMode,
+    InputChannelMode, IntellipanConfig, MixColumnId, MixId, MixKind, MixerEvent, MixerState,
+    OutputBus, PluginDescriptor, ProfileSummary, RecorderStatus, RecordingFileInfo,
+    RecordingSource, SoundPad, SpatialConfig, SpatialMode, SpatialPreset, VoicePreset, WavBitDepth,
+    MAX_GAIN_DB, MAX_INPUT_TRIM_DB, MIN_GAIN_DB, MIN_INPUT_TRIM_DB,
 };
 use crate::domain::ports::AudioBackend;
 use crate::domain::service::MixerService;
@@ -51,7 +50,8 @@ use crate::ui::components::app_avatar::{
     clear_negative_process_cache, render_image_for_process, snapshot_window_titles,
 };
 use crate::ui::components::controls::{SliderInput, TextFieldId};
-use crate::ui::design::theme::{Appearance, Palette};
+use crate::ui::components::live_meters::{MeterStore, MeterViewCache};
+use crate::ui::design::theme::{parse_hex_color, Appearance, Palette};
 use crate::ui::design::tokens::{
     FULL_WINDOW_HEIGHT_PX, FULL_WINDOW_WIDTH_PX, MINI_WINDOW_HEIGHT_PX, MINI_WINDOW_WIDTH_PX,
     SIDEBAR_COLLAPSED_PX, SIDEBAR_WIDTH_PX,
@@ -187,7 +187,8 @@ pub struct MixerView {
     pub(crate) state: MixerState,
     pub(crate) devices: Vec<AudioDeviceInfo>,
     pub(crate) profiles: Vec<ProfileSummary>,
-    pub(crate) meters: MeterSnapshot,
+    pub(crate) meter_store: Entity<MeterStore>,
+    pub(crate) meter_cache: MeterViewCache,
     pub(crate) engine_status: AudioEngineStatus,
     pub(crate) selected_channel: Option<ChannelId>,
     pub(crate) prefs: UiPrefs,
@@ -240,9 +241,6 @@ pub struct MixerView {
     pub(crate) record_bit_depth: WavBitDepth,
     pub(crate) recordings: Vec<RecordingFileInfo>,
     pub(crate) previewing_recording: Option<String>,
-    // Pro Mode event-driven peak-hold & clip telemetry (updated strictly on active meter arrivals)
-    pub(crate) channel_peak_hold: HashMap<ChannelId, f32>,
-    pub(crate) channel_clips: HashMap<ChannelId, u32>,
 
     // Soundboard
     pub(crate) sound_pads: Vec<SoundPad>,
@@ -340,9 +338,15 @@ impl MixerView {
         };
         let recordings = list_recordings(&rec_dir);
 
+        let initial_palette =
+            Palette::for_theme_and_accent(settings.effective_theme(), settings.accent_color);
+        let meter_store = cx.new(|_| MeterStore::new(meters, initial_palette));
+        let meter_cache = MeterViewCache::new(meter_store.clone(), cx);
+
         // Single zero-idle-poll listener awaiting domain broadcasts and active meter updates.
-        // Meter repaints adapt to window visibility/focus so backgrounding behind a fullscreen
-        // game uses zero D3D11 frames (Hidden) or throttled ~15 Hz meters on a second monitor.
+        // Incoming 60 Hz meter updates notify ONLY `meter_store` (mounted leaf meter & spectrum
+        // canvases), so `MixerView::render` never runs on meter ticks — zero full-window DOM
+        // rebuilds, zero hover/click flicker, and zero D3D11 frames when hidden or silent.
         let mut event_rx = service.subscribe_events();
         let mut meter_rx = service.subscribe_meters();
         let hwnd_for_meters = window_hwnd;
@@ -358,10 +362,12 @@ impl MixerView {
                         let alive = match ev {
                             Ok(event) => this.update(cx, |view, cx| {
                                 view.apply_event(event);
+                                view.sync_meter_store(cx);
                                 cx.notify();
                             }).is_ok(),
                             Err(RecvError::Lagged(_)) => this.update(cx, |view, cx| {
                                 view.refresh_all();
+                                view.sync_meter_store(cx);
                                 cx.notify();
                             }).is_ok(),
                             Err(RecvError::Closed) => {
@@ -385,8 +391,8 @@ impl MixerView {
                                 let _ = meter_rx.borrow_and_update();
                                 continue;
                             }
-                            crate::ui::WindowRenderTier::Background => Duration::from_millis(66),
-                            crate::ui::WindowRenderTier::Foreground => Duration::from_millis(32),
+                            crate::ui::WindowRenderTier::Background => Duration::from_millis(48),
+                            crate::ui::WindowRenderTier::Foreground => Duration::from_millis(14),
                         };
                         if last_meter_notify.elapsed() < min_interval {
                             let is_silent = {
@@ -395,6 +401,10 @@ impl MixerView {
                                     && cur.monitor_master.peak_right_db <= -60.0
                                     && cur.stream_master.peak_left_db <= -60.0
                                     && cur.stream_master.peak_right_db <= -60.0
+                                    && cur.custom_mix_meters.iter().all(|m| {
+                                        m.reading.peak_left_db <= -60.0
+                                            && m.reading.peak_right_db <= -60.0
+                                    })
                                     && cur.channels.iter().all(|c| {
                                         c.reading.peak_left_db <= -60.0
                                             && c.reading.peak_right_db <= -60.0
@@ -408,11 +418,13 @@ impl MixerView {
                         let snapshot = meter_rx.borrow_and_update().clone();
                         last_meter_notify = std::time::Instant::now();
                         let alive = this.update(cx, |view, cx| {
-                            view.update_peak_holds(&snapshot);
-                            view.meters = snapshot;
-                            if view.shows_meters() {
-                                cx.notify();
-                            }
+                            let visible = view.shows_meters();
+                            view.meter_store.update(cx, |store, cx| {
+                                store.update_snapshot(snapshot);
+                                if visible {
+                                    cx.notify();
+                                }
+                            });
                         }).is_ok();
                         if !alive {
                             break;
@@ -435,7 +447,8 @@ impl MixerView {
             state,
             devices,
             profiles,
-            meters,
+            meter_store,
+            meter_cache,
             engine_status,
             selected_channel,
             prefs,
@@ -476,8 +489,6 @@ impl MixerView {
             recorder,
             recordings,
             previewing_recording: None,
-            channel_peak_hold: HashMap::new(),
-            channel_clips: HashMap::new(),
             sound_pads,
             pad_form_open: false,
             pad_name_draft: String::new(),
@@ -522,6 +533,7 @@ impl MixerView {
         if view.settings.auto_update {
             view.check_for_updates(cx);
         }
+        view.sync_meter_store(cx);
         view
     }
 
@@ -553,13 +565,26 @@ impl MixerView {
         self.prefs.ui_mode == UiMode::Pro
     }
 
-    pub(crate) fn is_voicemeeter(&self) -> bool {
-        self.settings.voicemeeter_mode
+    /// Resolved output device ID currently driving `A1` (primary listening mix), falling back to Windows default.
+    pub(crate) fn resolved_primary_output_id(&self) -> Option<&str> {
+        let default_out = self
+            .devices
+            .iter()
+            .find(|d| d.direction == AudioDirection::Output && d.is_default)
+            .map(|d| d.id.as_str());
+        self.state
+            .master
+            .monitor
+            .output_device_id
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or(default_out)
     }
 
-    /// True when Dual Physical Output (Headset/IEM + Speakers) is active and A2 has a distinct output device.
+    /// True when Dual Physical Output (Headset/IEM + Speakers) is active and A2 has a distinct,
+    /// currently connected output device.
     pub(crate) fn has_secondary_speakers(&self) -> bool {
-        if self.settings.voicemeeter_mode || !self.state.master.dual_output_mirror_audition {
+        if !self.state.master.dual_output_mirror_audition {
             return false;
         }
         let Some(a2_id) = self
@@ -572,20 +597,11 @@ impl MixerView {
         else {
             return false;
         };
-        let default_out = self
+        let connected = self
             .devices
             .iter()
-            .find(|d| d.direction == AudioDirection::Output && d.is_default)
-            .map(|d| d.id.as_str());
-        let a1_id = self
-            .state
-            .master
-            .monitor
-            .output_device_id
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .or(default_out);
-        a1_id != Some(a2_id)
+            .any(|d| d.direction == AudioDirection::Output && d.id == a2_id);
+        connected && self.resolved_primary_output_id() != Some(a2_id)
     }
 
     /// Zero-COM check matching `MixerService::monitor_and_stream_share_device()` for Discord echo guard.
@@ -616,6 +632,7 @@ impl MixerView {
         self.effects_channel = Some(id);
         self.selected_channel = Some(id);
         self.sync_selected_spectrum_channel();
+        self.sync_meter_store(cx);
         cx.notify();
     }
 
@@ -654,6 +671,7 @@ impl MixerView {
                 NavPage::Mixer | NavPage::Settings => {}
             }
             self.sync_selected_spectrum_channel();
+            self.sync_meter_store(cx);
             cx.notify();
         }
     }
@@ -700,6 +718,7 @@ impl MixerView {
             size(px(FULL_WINDOW_WIDTH_PX), px(FULL_WINDOW_HEIGHT_PX))
         };
         window.resize(target);
+        self.sync_meter_store(cx);
         cx.notify();
     }
 
@@ -771,12 +790,13 @@ impl MixerView {
 
     pub(crate) fn sync_from_service(&mut self, cx: &mut Context<Self>) {
         self.refresh_all();
+        self.sync_meter_store(cx);
         cx.notify();
     }
 
     /// Reads a Voicemeeter `.xml` file off the UI thread (max 2 MiB), imports it into a new
-    /// profile (preserving the live mix in `"Before Voicemeeter Import"`), switches Voicemeeter
-    /// bus mode on, persists settings/state, and shows a summary toast.
+    /// profile (preserving the live mix in `"Before Voicemeeter Import"`), persists settings/state,
+    /// and shows a summary toast. Extra A2/A3/B2/A4/A5/B3 buses import as Custom Mixes.
     pub(crate) fn import_voicemeeter_file(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         let service = self.service.clone();
         let bg = cx.background_executor().clone();
@@ -798,7 +818,7 @@ impl MixerView {
                 .await;
             let _ = this.update(cx, |view, cx| match result {
                 Ok(summary) => {
-                    view.settings.voicemeeter_mode = true;
+                    view.sync_dual_output_to_service();
                     view.save_user_settings();
                     flush_mixer_state(&view.service, &default_state_path());
                     view.sync_from_service(cx);
@@ -1030,6 +1050,37 @@ impl MixerView {
             }
         }
         self.sync_selected_spectrum_channel();
+        self.meter_cache.prune(&self.state);
+    }
+
+    /// Syncs current theme palette and active spectrum accents into `meter_store` and notifies
+    /// leaf meter/capsule/spectrum views so slider drags, theme flips, and layout switches repaint
+    /// in the same frame without touching `meter_store` inside `render()`.
+    pub(crate) fn sync_meter_store(&self, cx: &mut Context<Self>) {
+        let p = self.palette();
+        let master_accent = match self
+            .state
+            .master
+            .effective_audition_target(&self.state.custom_mixes)
+        {
+            AuditionTarget::Stream => p.success,
+            AuditionTarget::Custom { id } => self
+                .state
+                .custom_mixes
+                .iter()
+                .find(|m| m.id == id)
+                .map(|m| parse_hex_color(&m.color_accent, p.accent))
+                .unwrap_or(p.accent),
+            AuditionTarget::Monitor | AuditionTarget::Both => p.accent,
+        };
+        let eq_accent = self
+            .active_effects_channel()
+            .map(|c| parse_hex_color(&c.color_accent, p.accent))
+            .unwrap_or(p.accent);
+        self.meter_store.update(cx, |store, cx| {
+            store.sync_visuals(p, master_accent, eq_accent);
+            cx.notify();
+        });
     }
 
     /// Applies a service result: refreshes the snapshot on success, raises an error toast otherwise.
@@ -1038,6 +1089,7 @@ impl MixerView {
             Ok(val) => {
                 self.state = self.service.state_snapshot();
                 self.ensure_valid_selection();
+                self.sync_meter_store(cx);
                 Some(val)
             }
             Err(err) => {
@@ -1062,45 +1114,6 @@ impl MixerView {
                 ))
     }
 
-    pub(crate) fn reading_for_channel(&self, id: ChannelId) -> MeterReading {
-        self.meters
-            .channels
-            .iter()
-            .find(|m| m.channel_id == id)
-            .map(|m| m.reading)
-            .unwrap_or_default()
-    }
-
-    pub(crate) fn reading_for_custom_mix(&self, id: MixId) -> MeterReading {
-        self.meters
-            .custom_mix_meters
-            .iter()
-            .find(|m| m.mix_id == id)
-            .map(|m| m.reading)
-            .unwrap_or_default()
-    }
-
-    pub(crate) fn reading_for_recording_source(&self, source: RecordingSource) -> MeterReading {
-        match source {
-            RecordingSource::Monitor => self.meters.monitor_master,
-            RecordingSource::Stream => self.meters.stream_master,
-            RecordingSource::Both => {
-                let a = self.meters.monitor_master;
-                let b = self.meters.stream_master;
-                MeterReading {
-                    peak_left_db: a.peak_left_db.max(b.peak_left_db),
-                    peak_right_db: a.peak_right_db.max(b.peak_right_db),
-                    rms_left_db: a.rms_left_db.max(b.rms_left_db),
-                    rms_right_db: a.rms_right_db.max(b.rms_right_db),
-                    clipping: a.clipping || b.clipping,
-                    gate_open: a.gate_open || b.gate_open,
-                    comp_gain_reduction_db: a.comp_gain_reduction_db.min(b.comp_gain_reduction_db),
-                }
-            }
-            RecordingSource::Custom { id } => self.reading_for_custom_mix(id),
-        }
-    }
-
     /// Resolves `self.record_source`, falling back to `Stream` if a targeted custom mix was deleted.
     pub(crate) fn effective_record_source(&self) -> RecordingSource {
         match self.record_source {
@@ -1111,29 +1124,6 @@ impl MixerView {
             }
             other => other,
         }
-    }
-
-    fn update_peak_holds(&mut self, snap: &MeterSnapshot) {
-        for ch in &snap.channels {
-            let peak = ch.reading.peak_left_db.max(ch.reading.peak_right_db);
-            let entry = self
-                .channel_peak_hold
-                .entry(ch.channel_id)
-                .or_insert(MIN_GAIN_DB);
-            if peak > *entry {
-                *entry = peak;
-            }
-            if ch.reading.clipping {
-                let cnt = self.channel_clips.entry(ch.channel_id).or_insert(0);
-                *cnt = cnt.saturating_add(1);
-            }
-        }
-    }
-
-    pub(crate) fn reset_channel_peak_hold(&mut self, id: ChannelId, cx: &mut Context<Self>) {
-        self.channel_peak_hold.insert(id, MIN_GAIN_DB);
-        self.channel_clips.insert(id, 0);
-        cx.notify();
     }
 
     pub(crate) fn devices_in(&self, direction: AudioDirection) -> Vec<AudioDeviceInfo> {
@@ -1404,62 +1394,159 @@ impl MixerView {
         self.set_channel_gain(id, bus, next, cx);
     }
 
-    pub(crate) fn channel_slider_input(
+    pub(crate) fn reset_channel_volumes(&mut self, id: ChannelId, cx: &mut Context<Self>) {
+        let res = self.service.reset_channel_routed_volumes(id);
+        self.commit(res, cx);
+    }
+
+    /// Unified mix-column routing setter (Monitor, Stream, or Custom Mix): clears stale mute flags.
+    pub(crate) fn set_channel_mix_routed(
         &mut self,
         id: ChannelId,
-        bus: OutputBus,
+        col: MixColumnId,
+        routed: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_channel(id, cx);
+        let res = self.service.set_channel_mix_routed(id, col, routed);
+        self.commit(res, cx);
+    }
+
+    pub(crate) fn toggle_channel_mix_route(
+        &mut self,
+        id: ChannelId,
+        col: MixColumnId,
+        cx: &mut Context<Self>,
+    ) {
+        let routed = self.channel(id).is_some_and(|c| c.is_routed_to_mix(col));
+        self.set_channel_mix_routed(id, col, !routed, cx);
+    }
+
+    /// Unified mix-column mute toggle (Monitor, Stream, or Custom Mix; only mutates routed mixes).
+    pub(crate) fn toggle_channel_mix_mute(
+        &mut self,
+        id: ChannelId,
+        col: MixColumnId,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_channel(id, cx);
+        let res = self.service.toggle_channel_mix_mute(id, col);
+        self.commit(res, cx);
+    }
+
+    /// Unified mix-column gain setter honoring `linked_faders` across all routed mixes.
+    pub(crate) fn set_channel_mix_gain(
+        &mut self,
+        id: ChannelId,
+        col: MixColumnId,
+        gain_db: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let next = gain_db.clamp(MIN_GAIN_DB, MAX_GAIN_DB);
+        if self
+            .channel(id)
+            .is_some_and(|c| (c.mix_gain_db(col) - next).abs() < 0.05)
+        {
+            return;
+        }
+        let res = self.service.set_channel_mix_gain(id, col, next);
+        self.commit(res, cx);
+    }
+
+    pub(crate) fn channel_mix_slider_input(
+        &mut self,
+        id: ChannelId,
+        col: MixColumnId,
         input: SliderInput,
         cx: &mut Context<Self>,
     ) {
         self.select_channel(id, cx);
-        match input {
-            SliderInput::Set(r) => self.set_channel_gain(id, bus, ratio_to_gain_db(r), cx),
-            SliderInput::Step(d) => self.adjust_channel_gain(id, bus, d, cx),
-            SliderInput::Reset => self.set_channel_gain(id, bus, 0.0, cx),
+        let current = self.channel(id).map_or(0.0, |c| c.mix_gain_db(col));
+        let next = match input {
+            SliderInput::Set(r) => ratio_to_gain_db(r),
+            SliderInput::Step(d) => ((current.max(-60.0) + d) * 10.0).round() / 10.0,
+            SliderInput::Reset => 0.0,
+        };
+        self.set_channel_mix_gain(id, col, next, cx);
+    }
+
+    /// Ganged channel master fader: shifts all routed mixes of `id` together preserving offsets.
+    pub(crate) fn set_channel_master_gain(
+        &mut self,
+        id: ChannelId,
+        target_db: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let next = target_db.clamp(MIN_GAIN_DB, MAX_GAIN_DB);
+        let visible = self.state.ordered_visible_mix_columns();
+        if self
+            .channel(id)
+            .is_some_and(|c| (c.master_fader_gain_db(&visible) - next).abs() < 0.05)
+        {
+            return;
+        }
+        let res = self.service.set_channel_master_gain(id, next);
+        self.commit(res, cx);
+    }
+
+    pub(crate) fn channel_master_slider_input(
+        &mut self,
+        id: ChannelId,
+        input: SliderInput,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_channel(id, cx);
+        let visible = self.state.ordered_visible_mix_columns();
+        let current = self
+            .channel(id)
+            .map_or(0.0, |c| c.master_fader_gain_db(&visible));
+        let next = match input {
+            SliderInput::Set(r) => ratio_to_gain_db(r),
+            SliderInput::Step(d) => ((current.max(-60.0) + d) * 10.0).round() / 10.0,
+            SliderInput::Reset => 0.0,
+        };
+        self.set_channel_master_gain(id, next, cx);
+    }
+
+    /// Unified master mute: silences or restores ALL currently routed mixes of `id`
+    /// (Monitor, Stream, AND Custom Mixes like `MicFX`) and clears stale unrouted mute flags.
+    pub(crate) fn toggle_channel_mute_all(&mut self, id: ChannelId, cx: &mut Context<Self>) {
+        self.select_channel(id, cx);
+        let res = self.service.toggle_channel_mute_all_routed(id);
+        self.commit(res, cx);
+    }
+
+    /// Unified master-level slider handler for any mix column (Monitor, Stream, or Custom Mix).
+    pub(crate) fn mix_header_slider_input(
+        &mut self,
+        col: MixColumnId,
+        input: SliderInput,
+        cx: &mut Context<Self>,
+    ) {
+        match col {
+            MixColumnId::Monitor => self.bus_slider_input(BananaBus::A1, input, cx),
+            MixColumnId::Stream => self.bus_slider_input(BananaBus::B1, input, cx),
+            MixColumnId::Custom { id } => self.custom_mix_slider_input(id, input, cx),
         }
     }
 
-    pub(crate) fn reset_channel_volumes(&mut self, id: ChannelId, cx: &mut Context<Self>) {
-        let res = self.service.update_channel(
-            id,
-            ChannelPatch {
-                monitor_gain_db: Some(0.0),
-                stream_gain_db: Some(0.0),
-                monitor_muted: Some(false),
-                stream_muted: Some(false),
-                ..Default::default()
-            },
-        );
-        self.commit(res, cx);
+    /// Unified master mute toggle for any mix column (Monitor, Stream, or Custom Mix).
+    pub(crate) fn toggle_mix_header_mute(&mut self, col: MixColumnId, cx: &mut Context<Self>) {
+        match col {
+            MixColumnId::Monitor => self.toggle_bus_mute(BananaBus::A1, cx),
+            MixColumnId::Stream => self.toggle_bus_mute(BananaBus::B1, cx),
+            MixColumnId::Custom { id } => self.toggle_custom_mix_mute(id, cx),
+        }
     }
 
-    pub(crate) fn toggle_channel_mute(
-        &mut self,
-        id: ChannelId,
-        bus: OutputBus,
-        cx: &mut Context<Self>,
-    ) {
-        let res = self.service.toggle_channel_mute(id, bus);
-        self.commit(res, cx);
-    }
-
-    /// Matrix column-0 mute: silences the channel in both My Mix and Stream Mix (or restores both).
-    pub(crate) fn toggle_channel_mute_all(&mut self, id: ChannelId, cx: &mut Context<Self>) {
-        let Some(mute) = self
-            .channel(id)
-            .map(|c| !(c.monitor_muted && c.stream_muted))
-        else {
-            return;
+    /// Switches active audition ("Listening to") to `col`.
+    pub(crate) fn audition_mix_column(&mut self, col: MixColumnId, cx: &mut Context<Self>) {
+        let target = match col {
+            MixColumnId::Monitor => AuditionTarget::Monitor,
+            MixColumnId::Stream => AuditionTarget::Stream,
+            MixColumnId::Custom { id } => AuditionTarget::Custom { id },
         };
-        let res = self.service.update_channel(
-            id,
-            ChannelPatch {
-                monitor_muted: Some(mute),
-                stream_muted: Some(mute),
-                ..Default::default()
-            },
-        );
-        self.commit(res, cx);
+        self.set_audition_target(target, cx);
     }
 
     pub(crate) fn toggle_channel_link(&mut self, id: ChannelId, cx: &mut Context<Self>) {
@@ -2146,51 +2233,7 @@ impl MixerView {
         routed: bool,
         cx: &mut Context<Self>,
     ) {
-        let res = self
-            .service
-            .set_channel_mix_send(ch_id, mix_id, None, None, Some(routed));
-        self.commit(res, cx);
-    }
-
-    fn custom_send(&self, ch_id: ChannelId, mix_id: MixId) -> Option<ChannelMixSend> {
-        self.channel(ch_id)?
-            .custom_sends
-            .iter()
-            .find(|s| s.mix_id == mix_id)
-            .cloned()
-    }
-
-    pub(crate) fn custom_send_slider_input(
-        &mut self,
-        ch_id: ChannelId,
-        mix_id: MixId,
-        input: SliderInput,
-        cx: &mut Context<Self>,
-    ) {
-        let current = self.custom_send(ch_id, mix_id).map_or(0.0, |s| s.gain_db);
-        let db = match input {
-            SliderInput::Set(r) => ratio_to_gain_db(r),
-            SliderInput::Step(d) => ((current.max(-60.0) + d) * 10.0).round() / 10.0,
-            SliderInput::Reset => 0.0,
-        };
-        let db = db.clamp(MIN_GAIN_DB, MAX_GAIN_DB);
-        let res = self
-            .service
-            .set_channel_mix_send(ch_id, mix_id, Some(db), None, None);
-        self.commit(res, cx);
-    }
-
-    pub(crate) fn toggle_custom_send_mute(
-        &mut self,
-        ch_id: ChannelId,
-        mix_id: MixId,
-        cx: &mut Context<Self>,
-    ) {
-        let muted = self.custom_send(ch_id, mix_id).is_some_and(|s| s.muted);
-        let res = self
-            .service
-            .set_channel_mix_send(ch_id, mix_id, None, Some(!muted), None);
-        self.commit(res, cx);
+        self.set_channel_mix_routed(ch_id, MixColumnId::Custom { id: mix_id }, routed, cx);
     }
 
     pub(crate) fn open_driver_folder(&mut self, cx: &mut Context<Self>) {
@@ -2444,10 +2487,17 @@ impl MixerView {
         device: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        let cleaned = device
+            .map(|id| id.trim().to_owned())
+            .filter(|id| !id.is_empty());
+        if bus == BananaBus::A2 {
+            self.settings.secondary_speakers_device_id = cleaned.clone();
+            self.save_user_settings();
+        }
         let res = self.service.update_banana_bus(
             bus,
             BusPatch {
-                output_device_id: Some(device.unwrap_or_default()),
+                output_device_id: Some(cleaned.unwrap_or_default()),
                 ..Default::default()
             },
         );
@@ -2472,35 +2522,66 @@ impl MixerView {
         }
     }
 
+    /// Keeps the live mixer's Dual Physical Output state (mirror flag, active mode, A2 device)
+    /// aligned with `UserSettings` across profile switches, studio resets, and Voicemeeter imports.
+    fn sync_dual_output_to_service(&mut self) {
+        let desired_a2 = self
+            .settings
+            .secondary_speakers_device_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let live = self.service.state_snapshot();
+        let needs_sync = !live.master.dual_output_mirror_audition
+            || live.master.dual_output_mode != self.settings.dual_output_mode
+            || live.master.a2.output_device_id != desired_a2;
+        if needs_sync {
+            let _ = self.service.update_banana_bus(
+                BananaBus::A2,
+                BusPatch {
+                    output_device_id: Some(desired_a2.unwrap_or_default()),
+                    dual_output_mode: Some(self.settings.dual_output_mode),
+                    dual_output_mirror_audition: Some(true),
+                    ..Default::default()
+                },
+            );
+            self.state = self.service.state_snapshot();
+        }
+    }
+
     pub(crate) fn set_secondary_speakers_device(
         &mut self,
         device: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        let cleaned = device.filter(|id| !id.trim().is_empty());
+        let cleaned = device
+            .map(|id| id.trim().to_owned())
+            .filter(|id| !id.is_empty());
         self.settings.secondary_speakers_device_id = cleaned.clone();
         self.save_user_settings();
-        self.set_bus_device(BananaBus::A2, cleaned, cx);
-        let _ = self
-            .service
-            .set_dual_output_mirror(!self.settings.voicemeeter_mode);
-        self.state = self.service.state_snapshot();
-        cx.notify();
-    }
-
-    pub(crate) fn set_voicemeeter_mode(&mut self, enabled: bool, cx: &mut Context<Self>) {
-        if self.settings.voicemeeter_mode != enabled {
-            self.settings.voicemeeter_mode = enabled;
-            self.save_user_settings();
-            let res = self.service.set_dual_output_mirror(!enabled);
-            self.commit(res, cx);
-        }
+        let res = self.service.update_banana_bus(
+            BananaBus::A2,
+            BusPatch {
+                output_device_id: Some(cleaned.unwrap_or_default()),
+                dual_output_mode: Some(self.settings.dual_output_mode),
+                dual_output_mirror_audition: Some(true),
+                ..Default::default()
+            },
+        );
+        self.commit(res, cx);
     }
 
     pub(crate) fn set_mixer_layout(&mut self, layout: MixerLayout, cx: &mut Context<Self>) {
         if self.settings.effective_mixer_layout() != layout {
             self.settings.set_mixer_layout(layout);
+            self.popover = None;
+            self.focused_field = None;
+            self.recording_hotkey = None;
+            self.page_nonce = self.page_nonce.wrapping_add(1);
+            self.ensure_valid_selection();
             self.save_user_settings();
+            self.sync_meter_store(cx);
             cx.notify();
         }
     }
@@ -2569,13 +2650,17 @@ impl MixerView {
         }
         self.engine_status = self.service.engine_status();
         if !self.engine_status.running {
-            self.meters = MeterSnapshot::default();
+            self.meter_store.update(cx, |store, cx| {
+                store.clear_snapshot();
+                cx.notify();
+            });
         }
     }
 
     pub(crate) fn activate_profile(&mut self, name: &str, cx: &mut Context<Self>) {
         let res = self.service.activate_profile(name);
         if self.commit(res, cx).is_some() {
+            self.sync_dual_output_to_service();
             self.profiles = self.service.list_profiles().unwrap_or_default();
             self.push_toast(format!("Switched to {name}"), ToastKind::Success, cx);
         }
@@ -2596,6 +2681,7 @@ impl MixerView {
     pub(crate) fn reset_studio(&mut self, cx: &mut Context<Self>) {
         let res = self.service.reset_to_default_studio();
         if self.commit(res, cx).is_some() {
+            self.sync_dual_output_to_service();
             self.push_toast("Studio defaults restored", ToastKind::Success, cx);
         }
     }
@@ -2660,6 +2746,7 @@ impl MixerView {
     pub(crate) fn set_record_source(&mut self, source: RecordingSource, cx: &mut Context<Self>) {
         if !self.recorder.is_recording {
             self.record_source = source;
+            self.sync_meter_store(cx);
             cx.notify();
         }
     }
@@ -2735,7 +2822,10 @@ impl MixerView {
         if self.prefs.ui_mode != mode {
             self.prefs.ui_mode = mode;
             self.settings.pro_mode = mode == UiMode::Pro;
+            self.popover = None;
+            self.focused_field = None;
             self.save_user_settings();
+            self.sync_meter_store(cx);
             cx.notify();
         }
     }
@@ -2753,6 +2843,7 @@ impl MixerView {
                 Appearance::Light
             };
             self.save_user_settings();
+            self.sync_meter_store(cx);
             cx.notify();
         }
     }
@@ -2761,6 +2852,7 @@ impl MixerView {
         if self.settings.accent_color != accent {
             self.settings.accent_color = accent;
             self.save_user_settings();
+            self.sync_meter_store(cx);
             cx.notify();
         }
     }
@@ -2849,7 +2941,7 @@ impl MixerView {
         match action {
             HotkeyAction::ToggleMicMute => {
                 if let Some(id) = self.mic_or_first_channel_id() {
-                    self.toggle_channel_mute(id, OutputBus::Stream, cx);
+                    self.toggle_channel_mute_all(id, cx);
                 }
             }
             HotkeyAction::CycleAudition => {
@@ -2857,8 +2949,16 @@ impl MixerView {
                 self.set_audition_mode(next, cx);
             }
             HotkeyAction::CycleDualOutput => {
-                let next = next_dual_output_mode(self.state.master.dual_output_mode);
-                self.set_dual_output_mode(next, cx);
+                if self.has_secondary_speakers() {
+                    let next = next_dual_output_mode(self.state.master.dual_output_mode);
+                    self.set_dual_output_mode(next, cx);
+                } else {
+                    self.push_toast(
+                        "Pick a distinct Secondary Speakers device in Settings -> Audio to switch outputs",
+                        ToastKind::Info,
+                        cx,
+                    );
+                }
             }
             HotkeyAction::ToggleRecording => {
                 self.toggle_recording(cx);
@@ -3003,6 +3103,9 @@ impl MixerView {
                     self.plugin_auto_scanned = true;
                     self.scan_plugins_async(cx);
                 }
+            }
+            PopoverKind::ChannelTrims(id) => {
+                self.selected_channel = Some(*id);
             }
             _ => {}
         }
@@ -3301,16 +3404,28 @@ impl MixerView {
                 };
                 match other {
                     ShortcutAction::ToggleSelectedMonitorMute => {
-                        self.toggle_channel_mute(id, OutputBus::Monitor, cx)
+                        if self.channel(id).is_some_and(|c| c.route_to_monitor) {
+                            self.toggle_channel_mix_mute(id, MixColumnId::Monitor, cx);
+                        } else {
+                            self.toggle_channel_mute_all(id, cx);
+                        }
                     }
                     ShortcutAction::ToggleSelectedStreamMute => {
-                        self.toggle_channel_mute(id, OutputBus::Stream, cx)
+                        if self.channel(id).is_some_and(|c| c.route_to_stream) {
+                            self.toggle_channel_mix_mute(id, MixColumnId::Stream, cx);
+                        } else {
+                            self.toggle_channel_mute_all(id, cx);
+                        }
                     }
                     ShortcutAction::ToggleSelectedSolo => self.toggle_channel_solo(id, cx),
                     ShortcutAction::ToggleSelectedLink => self.toggle_channel_link(id, cx),
                     ShortcutAction::ToggleSelectedDspBypass => self.toggle_fx_bypass(id, cx),
                     ShortcutAction::AdjustSelectedMonitorGain(delta) => {
-                        self.adjust_channel_gain(id, OutputBus::Monitor, delta, cx)
+                        if self.channel(id).is_some_and(|c| c.route_to_monitor) {
+                            self.adjust_channel_gain(id, OutputBus::Monitor, delta, cx);
+                        } else {
+                            self.channel_master_slider_input(id, SliderInput::Step(delta), cx);
+                        }
                     }
                     _ => {}
                 }

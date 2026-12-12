@@ -169,24 +169,20 @@ fn run() -> audlink::Result<()> {
         env_is_set("AUDLINK_BUFFER_FRAMES"),
     );
 
-    // Engine options and the Voicemeeter mirror flag are owned by `settings.json`.
+    // Engine options and Dual Physical Output settings are owned by `settings.json`.
     let sync_settings = |mut state: MixerState| {
         state.engine = engine_cfg;
-        state.master.dual_output_mirror_audition = !settings.voicemeeter_mode;
-        state
-    };
-    let fresh_state = || {
-        let mut state = MixerState::default_studio();
+        state.master.dual_output_mirror_audition = true;
         state.master.dual_output_mode = settings.dual_output_mode;
-        if let Some(dev_id) = settings
+        state.master.a2.output_device_id = settings
             .secondary_speakers_device_id
             .as_deref()
-            .filter(|s| !s.trim().is_empty())
-        {
-            state.master.a2.output_device_id = Some(dev_id.to_owned());
-        }
-        sync_settings(state)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        state
     };
+    let fresh_state = || sync_settings(MixerState::default_studio());
 
     let state_path = default_state_path();
     let sentinel_path = plugin_sentinel_path(&state_path);

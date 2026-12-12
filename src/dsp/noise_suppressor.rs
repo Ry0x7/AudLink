@@ -23,6 +23,9 @@ pub struct NoiseSuppressor {
     dry: [[f32; 2 * FRAME_SIZE]; 2],
     pos: usize,
     dry_pos: usize,
+    /// Once true stereo input has been observed, always advance both RNN states so silent gaps
+    /// never desynchronize the right channel's hidden state.
+    stereo_seen: bool,
 }
 
 impl std::fmt::Debug for NoiseSuppressor {
@@ -47,6 +50,7 @@ impl NoiseSuppressor {
             dry: [[0.0; 2 * FRAME_SIZE]; 2],
             pos: 0,
             dry_pos: 0,
+            stereo_seen: false,
         };
         ns.prime();
         ns
@@ -98,6 +102,7 @@ impl NoiseSuppressor {
         self.dry = [[0.0; 2 * FRAME_SIZE]; 2];
         self.pos = 0;
         self.dry_pos = 0;
+        self.stereo_seen = false;
     }
 
     /// Processes a stereo block in place. Identical L/R frames are denoised once (mono mic).
@@ -135,10 +140,11 @@ impl NoiseSuppressor {
         let [wet_l, wet_r] = &mut self.wet;
         let [st_l, st_r] = &mut self.states;
         st_l.process_frame(wet_l, in_l);
-        if in_l == in_r {
-            // Mono (or mono-summed mic) content: skip the second network pass.
+        if !self.stereo_seen && in_l == in_r {
+            // Pure mono (or mono-summed mic) stream: skip the second network pass.
             wet_r.copy_from_slice(wet_l);
         } else {
+            self.stereo_seen = true;
             st_r.process_frame(wet_r, in_r);
         }
     }

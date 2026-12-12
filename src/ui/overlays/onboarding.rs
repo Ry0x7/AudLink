@@ -146,7 +146,9 @@ impl TransitionPath {
     const fn blurb(self) -> &'static str {
         match self {
             Self::WaveLink => "Matrix mixer, Wave Charcoal theme and Easy Discord MicFX.",
-            Self::Voicemeeter => "Banana / Potato: Pro buses A1–B2 and 1-click .xml import.",
+            Self::Voicemeeter => {
+                "Banana / Potato: Console strips, Pro tools and 1-click .xml import."
+            }
             Self::Fresh => "Pick Simple or Pro and your favorite mixer layout.",
         }
     }
@@ -174,7 +176,6 @@ pub struct OnboardingState {
     pub mic_device_id: Option<String>,
     pub mic_input_mode: InputChannelMode,
     pub ui_mode: UiMode,
-    pub voicemeeter_mode: bool,
     pub voice_preset: VoicePreset,
     /// Auto-create the `MicFX` mix when a two-way loopback cable is detected.
     pub setup_micfx: bool,
@@ -252,7 +253,6 @@ impl OnboardingState {
             mic_device_id,
             mic_input_mode: mic_ch.map_or(InputChannelMode::MonoLeft, |c| c.input_mode),
             ui_mode,
-            voicemeeter_mode: settings.voicemeeter_mode,
             voice_preset: mic_ch.map_or(VoicePreset::Natural, |c| c.simple_fx.preset),
             setup_micfx: true,
         }
@@ -265,14 +265,13 @@ impl OnboardingState {
             TransitionPath::WaveLink => {
                 self.mixer_layout = MixerLayout::Matrix;
                 self.ui_mode = UiMode::Simple;
-                self.voicemeeter_mode = false;
                 self.setup_micfx = true;
             }
             TransitionPath::Voicemeeter => {
+                self.mixer_layout = MixerLayout::Vertical;
                 self.ui_mode = UiMode::Pro;
-                self.voicemeeter_mode = true;
             }
-            TransitionPath::Fresh => self.voicemeeter_mode = false,
+            TransitionPath::Fresh => {}
         }
     }
 }
@@ -317,7 +316,6 @@ impl MixerView {
         }
         self.set_mixer_layout(wiz.mixer_layout, cx);
         self.set_ui_mode(wiz.ui_mode, cx);
-        self.set_voicemeeter_mode(wiz.voicemeeter_mode, cx);
 
         self.set_bus_device(BananaBus::A1, wiz.output_device_id.clone(), cx);
         if wiz.dual_output {
@@ -659,7 +657,7 @@ impl MixerView {
                 options = options
                     .child(note(
                         SLIDERS,
-                        "Pro workspace with A1–A3 / B1–B2 buses. Import your Banana / Potato settings now — your current mix is backed up first.",
+                        "Console strips with Pro controls. Import your Banana / Potato .xml now to bring over strips, DSP, and extra buses as Custom Mixes (your current mix is backed up first).",
                         p,
                     ))
                     .child(imports);
@@ -669,19 +667,19 @@ impl MixerView {
                     Rc::new(move |v, cx| v.update_wizard(cx, |w| w.mixer_layout = layout))
                 };
                 options = options.child(workspace_row).child(labeled_row(
-                    "Mixer Layout",
-                    Some("Matrix shows every channel against every mix; Vertical uses classic strips."),
+                    "Mixer Look",
+                    Some("Wave Link shows every channel against every mix; Console uses tactile studio strips."),
                     segmented(
                         "wiz-layout",
                         vec![
                             (
-                                "Matrix".into(),
+                                "Wave Link".into(),
                                 wiz.mixer_layout == MixerLayout::Matrix,
                                 layout_act(MixerLayout::Matrix),
                             ),
                             (
-                                "Vertical".into(),
-                                wiz.mixer_layout == MixerLayout::Vertical,
+                                "Console".into(),
+                                wiz.mixer_layout != MixerLayout::Matrix,
                                 layout_act(MixerLayout::Vertical),
                             ),
                         ],
@@ -1331,15 +1329,15 @@ impl MixerView {
         };
         let path = match wiz.path {
             TransitionPath::WaveLink => {
-                format!("Wave Link · {workspace} · Matrix · Wave Charcoal theme")
+                format!("Wave Link · {workspace} · Wave Charcoal theme")
             }
-            TransitionPath::Voicemeeter => format!("Voicemeeter · {workspace} · A1–B2 buses"),
+            TransitionPath::Voicemeeter => format!("Voicemeeter · {workspace} · Console"),
             TransitionPath::Fresh => format!(
                 "Fresh · {workspace} · {}",
                 if wiz.mixer_layout == MixerLayout::Matrix {
-                    "Matrix"
+                    "Wave Link"
                 } else {
-                    "Vertical"
+                    "Console"
                 }
             ),
         };
@@ -1710,7 +1708,6 @@ mod tests {
         assert_eq!(wiz.secondary_output_device_id.as_deref(), Some("out-1"));
         assert_eq!(wiz.mic_device_id.as_deref(), Some("in-1"));
         assert_eq!(wiz.mic_input_mode, InputChannelMode::MonoLeft);
-        assert!(!wiz.voicemeeter_mode);
         assert!(!wiz.audiophile_mode);
         assert_eq!(wiz.ui_mode, UiMode::Simple);
 
@@ -1754,19 +1751,18 @@ mod tests {
         wiz.select_path(TransitionPath::WaveLink);
         assert_eq!(wiz.mixer_layout, MixerLayout::Matrix);
         assert_eq!(wiz.ui_mode, UiMode::Simple);
-        assert!(!wiz.voicemeeter_mode);
         assert!(wiz.setup_micfx);
         assert_eq!(wiz.path.theme(), Some(ThemeId::WaveCharcoal));
 
         wiz.select_path(TransitionPath::Voicemeeter);
+        assert_eq!(wiz.mixer_layout, MixerLayout::Vertical);
         assert_eq!(wiz.ui_mode, UiMode::Pro);
-        assert!(wiz.voicemeeter_mode);
         assert_eq!(wiz.path.theme(), None);
 
-        // Fresh keeps the user's Simple / Pro choice but drops Voicemeeter buses.
+        // Fresh keeps the user's Simple / Pro and layout choices intact.
         wiz.select_path(TransitionPath::Fresh);
         assert_eq!(wiz.ui_mode, UiMode::Pro);
-        assert!(!wiz.voicemeeter_mode);
+        assert_eq!(wiz.mixer_layout, MixerLayout::Vertical);
         assert_eq!(wiz.path.theme(), None);
     }
 

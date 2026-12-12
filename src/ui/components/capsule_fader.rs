@@ -17,14 +17,14 @@ use crate::ui::design::theme::{alpha, mix, Palette};
 use crate::ui::model::{gain_db_to_ratio, meter_db_to_height_pct};
 use crate::ui::state::MixerView;
 
-const TRACK_H: f32 = 16.0;
-const THUMB: f32 = 18.0;
+pub(crate) const TRACK_H: f32 = 16.0;
+pub(crate) const THUMB: f32 = 18.0;
 /// Meter inset inside the capsule so the fill reads as "inside" the track.
-const INSET: f32 = 3.0;
+pub(crate) const INSET: f32 = 3.0;
 
-const COMPACT_TRACK_H: f32 = 12.0;
-const COMPACT_THUMB: f32 = 14.0;
-const COMPACT_INSET: f32 = 2.0;
+pub(crate) const COMPACT_TRACK_H: f32 = 12.0;
+pub(crate) const COMPACT_THUMB: f32 = 14.0;
+pub(crate) const COMPACT_INSET: f32 = 2.0;
 
 /// Thumb-center travel `(start_x, length)`: the thumb never overhangs the capsule ends.
 fn travel_with(b: Bounds<Pixels>, thumb: f32) -> (f32, f32) {
@@ -38,7 +38,7 @@ fn travel(b: Bounds<Pixels>) -> (f32, f32) {
 }
 
 /// Pointer x -> fader travel `[0, 1]`; the exact inverse of the painted thumb position.
-fn ratio_at_with(b: Bounds<Pixels>, x: f32, thumb: f32) -> f32 {
+pub(crate) fn ratio_at_with(b: Bounds<Pixels>, x: f32, thumb: f32) -> f32 {
     let (start, len) = travel_with(b, thumb);
     ((x - start) / len).clamp(0.0, 1.0)
 }
@@ -62,7 +62,7 @@ fn fill(window: &mut Window, r: Bounds<Pixels>, radius: f32, color: Hsla) {
 /// `meter` is `(rms, peak)` normalized to `[0, 1]`; it is scaled by fader travel so the
 /// post-fader level never runs past the thumb.
 #[allow(clippy::too_many_arguments)]
-fn paint_capsule(
+pub(crate) fn paint_capsule(
     b: Bounds<Pixels>,
     ratio: f32,
     meter: Option<(f32, f32)>,

@@ -129,39 +129,38 @@ pub fn parse_voicemeeter_xml(
             .values()
             .any(|a| a.contains_key("busa4") || a.contains_key("busa5") || a.contains_key("busb3"));
 
-    let mut custom_mixes = if is_potato {
-        vec![
-            CustomMixState {
-                id: Uuid::new_v4(),
-                name: "A4".to_owned(),
-                kind: MixKind::Hardware,
-                output_device_id: None,
-                gain_db: 0.0,
-                muted: false,
-                color_accent: "#F97316".to_owned(),
-            },
-            CustomMixState {
-                id: Uuid::new_v4(),
-                name: "A5".to_owned(),
-                kind: MixKind::Hardware,
-                output_device_id: None,
-                gain_db: 0.0,
-                muted: false,
-                color_accent: "#8B5CF6".to_owned(),
-            },
-            CustomMixState {
-                id: Uuid::new_v4(),
-                name: "B3".to_owned(),
-                kind: MixKind::Virtual,
-                output_device_id: None,
-                gain_db: 0.0,
-                muted: false,
-                color_accent: "#10B981".to_owned(),
-            },
-        ]
+    let all_extra_specs: &[ExtraBusSpec] = if is_potato {
+        POTATO_EXTRA_BUSES
     } else {
-        Vec::new()
+        BANANA_EXTRA_BUSES
     };
+    let mut active_extra_specs: Vec<ExtraBusSpec> = Vec::new();
+    let mut custom_mixes: Vec<CustomMixState> = Vec::new();
+    for &spec in all_extra_specs {
+        let strip_routed = doc
+            .strips
+            .values()
+            .any(|attrs| parse_bool_attr(attrs, spec.attr) == Some(true));
+        let has_output_dev = spec
+            .output_dev_idx
+            .is_some_and(|idx| doc.output_devs.contains_key(&idx));
+        let has_non_default_bus = doc.buses.get(&spec.bus_idx).is_some_and(|attrs| {
+            parse_f32_attr(attrs, &["dblevel", "gain"]).is_some_and(|db| db.abs() > 0.01)
+                || parse_bool_attr(attrs, "mute") == Some(true)
+        });
+        if strip_routed || has_output_dev || has_non_default_bus {
+            active_extra_specs.push(spec);
+            custom_mixes.push(CustomMixState {
+                id: Uuid::new_v4(),
+                name: spec.name.to_owned(),
+                kind: spec.kind,
+                output_device_id: None,
+                gain_db: 0.0,
+                muted: false,
+                color_accent: spec.color_accent.to_owned(),
+            });
+        }
+    }
 
     let mut matched_devices = 0usize;
     let mut unmatched_devices = Vec::new();
@@ -233,21 +232,16 @@ pub fn parse_voicemeeter_xml(
 
         let routes = parse_strip_routes(&attrs);
         ch.set_bus_routes(routes);
-        if is_potato {
-            ch.custom_sends = [
-                (custom_mixes[0].id, "busa4"),
-                (custom_mixes[1].id, "busa5"),
-                (custom_mixes[2].id, "busb3"),
-            ]
-            .into_iter()
-            .map(|(mix_id, attr)| ChannelMixSend {
-                mix_id,
+        ch.custom_sends = active_extra_specs
+            .iter()
+            .zip(&custom_mixes)
+            .map(|(spec, mix)| ChannelMixSend {
+                mix_id: mix.id,
                 gain_db,
                 muted,
-                routed: parse_bool_attr(&attrs, attr).unwrap_or(false),
+                routed: parse_bool_attr(&attrs, spec.attr).unwrap_or(false),
             })
             .collect();
-        }
         ch.sync_linear_gains();
         apply_strip_dsp(&attrs, &mut ch);
 
@@ -345,19 +339,21 @@ pub fn parse_voicemeeter_xml(
         channels.push(ch);
     }
 
-    // Build MasterBusState (A1=monitor, A2, A3, B1=stream, B2) plus Potato A4/A5/B3 Custom Mixes.
-    let mut master = MasterBusState {
-        dual_output_mirror_audition: false,
-        ..MasterBusState::default()
-    };
+    // Build MasterBusState (A1 = monitor, B1 = stream) and map active A2/A3/B2 (+ Potato A4/A5/B3)
+    // directly into Custom Mixes so Dual Physical Output stays free and never clashes with A2.
+    let mut master = MasterBusState::default();
 
     for (out_idx, raw_name) in &doc.output_devs {
-        let target = match bus_target_for_index(*out_idx, is_potato) {
-            Some(BusTarget::Builtin(bus)) if bus.is_hardware() => BusTarget::Builtin(bus),
-            Some(BusTarget::Custom(idx)) if custom_mixes[idx].kind == MixKind::Hardware => {
-                BusTarget::Custom(idx)
-            }
-            _ => continue,
+        let target = if *out_idx == 1 {
+            Some(BusTarget::Builtin(BananaBus::A1))
+        } else {
+            active_extra_specs
+                .iter()
+                .position(|s| s.output_dev_idx == Some(*out_idx))
+                .map(BusTarget::Custom)
+        };
+        let Some(target) = target else {
+            continue;
         };
         if let Some(dev) = fuzzy_match_device(raw_name, AudioDirection::Output, devices) {
             match target {
@@ -373,18 +369,30 @@ pub fn parse_voicemeeter_xml(
     }
 
     let mut buses_imported = 0usize;
+    let b1_bus_idx = if is_potato { 6 } else { 4 };
+    let max_bus_idx = if is_potato { 8 } else { 5 };
     for (bus_idx, attrs) in doc.buses {
-        let Some(target) = bus_target_for_index(bus_idx, is_potato) else {
+        if !(1..=max_bus_idx).contains(&bus_idx) {
             continue;
-        };
+        }
         buses_imported += 1;
         let db =
             parse_f32_attr(&attrs, &["dblevel", "gain"]).map(|v| v.clamp(MIN_GAIN_DB, MAX_GAIN_DB));
         let muted = parse_bool_attr(&attrs, "mute");
         // `mono` is recognized and validated without error; bus state tracks gain/mute/device.
         let _ = parse_bool_attr(&attrs, "mono");
+        let target = if bus_idx == 1 {
+            Some(BusTarget::Builtin(BananaBus::A1))
+        } else if bus_idx == b1_bus_idx {
+            Some(BusTarget::Builtin(BananaBus::B1))
+        } else {
+            active_extra_specs
+                .iter()
+                .position(|s| s.bus_idx == bus_idx)
+                .map(BusTarget::Custom)
+        };
         match target {
-            BusTarget::Builtin(bus) => {
+            Some(BusTarget::Builtin(bus)) => {
                 let slot = master.bus_mut(bus);
                 if let Some(db) = db {
                     slot.gain_db = db;
@@ -394,7 +402,7 @@ pub fn parse_voicemeeter_xml(
                 }
                 slot.sync_linear_gain();
             }
-            BusTarget::Custom(idx) => {
+            Some(BusTarget::Custom(idx)) => {
                 let mix = &mut custom_mixes[idx];
                 if let Some(db) = db {
                     mix.gain_db = db;
@@ -403,37 +411,50 @@ pub fn parse_voicemeeter_xml(
                     mix.muted = muted;
                 }
             }
+            None => {}
         }
     }
 
-    // Auto-wire the Mic's existing B1/B2 route into a two-way virtual cable for Discord/OBS.
-    // Unrouted mics stay untouched; never reuse the A1 (headphones) device to avoid echo.
+    // Auto-wire the Mic's existing B1 (or B2/B3 Custom Mix) route into a two-way virtual cable
+    // for Discord/OBS. Unrouted mics stay untouched; never reuse the A1 device to avoid echo.
     let mut auto_wired_mic_output = None;
     let sinks = detect_virtual_sink_summary(devices);
     if let (Some((sink, _)), Some(mic)) = (
         &sinks.recommended_discord_output,
         channels.iter().find(|c| c.kind == ChannelKind::Mic),
     ) {
-        let target = if mic.bus_routes.b1 {
-            Some((BananaBus::B1, "B1"))
-        } else if mic.bus_routes.b2 {
-            Some((BananaBus::B2, "B2"))
-        } else {
-            None
-        };
-        if let Some((bus, label)) = target {
-            if master.bus(bus).output_device_id.is_none()
-                && master.monitor.output_device_id.as_deref() != Some(sink.id.as_str())
-            {
-                master.bus_mut(bus).output_device_id = Some(sink.id.clone());
-                matched_devices += 1;
-                let hint = sinks
-                    .discord_capture_hint()
-                    .unwrap_or_else(|| sink.name.clone());
-                auto_wired_mic_output = Some(format!(
-                    "{label} → {} (select \"{hint}\" in Discord/OBS)",
-                    sink.name
-                ));
+        let a1_is_sink = master.monitor.output_device_id.as_deref() == Some(sink.id.as_str());
+        if !a1_is_sink {
+            if mic.route_to_stream {
+                if master.stream.output_device_id.is_none() {
+                    master.stream.output_device_id = Some(sink.id.clone());
+                    matched_devices += 1;
+                    let hint = sinks
+                        .discord_capture_hint()
+                        .unwrap_or_else(|| sink.name.clone());
+                    auto_wired_mic_output = Some(format!(
+                        "B1 → {} (select \"{hint}\" in Discord/OBS)",
+                        sink.name
+                    ));
+                }
+            } else if let Some(mix) = custom_mixes.iter_mut().find(|m| {
+                m.kind == MixKind::Virtual
+                    && mic
+                        .custom_sends
+                        .iter()
+                        .any(|s| s.mix_id == m.id && s.routed)
+            }) {
+                if mix.output_device_id.is_none() {
+                    mix.output_device_id = Some(sink.id.clone());
+                    matched_devices += 1;
+                    let hint = sinks
+                        .discord_capture_hint()
+                        .unwrap_or_else(|| sink.name.clone());
+                    auto_wired_mic_output = Some(format!(
+                        "{} → {} (select \"{hint}\" in Discord/OBS)",
+                        mix.name, sink.name
+                    ));
+                }
             }
         }
     }
@@ -676,34 +697,97 @@ fn insert_channel_strip(channel: usize, is_potato: bool) -> usize {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct ExtraBusSpec {
+    name: &'static str,
+    attr: &'static str,
+    kind: MixKind,
+    color_accent: &'static str,
+    output_dev_idx: Option<usize>,
+    bus_idx: usize,
+}
+
+const BANANA_EXTRA_BUSES: &[ExtraBusSpec] = &[
+    ExtraBusSpec {
+        name: "A2",
+        attr: "busa2",
+        kind: MixKind::Hardware,
+        color_accent: "#38BDF8",
+        output_dev_idx: Some(2),
+        bus_idx: 2,
+    },
+    ExtraBusSpec {
+        name: "A3",
+        attr: "busa3",
+        kind: MixKind::Hardware,
+        color_accent: "#A855F7",
+        output_dev_idx: Some(3),
+        bus_idx: 3,
+    },
+    ExtraBusSpec {
+        name: "B2",
+        attr: "busb2",
+        kind: MixKind::Virtual,
+        color_accent: "#14B8A6",
+        output_dev_idx: None,
+        bus_idx: 5,
+    },
+];
+
+const POTATO_EXTRA_BUSES: &[ExtraBusSpec] = &[
+    ExtraBusSpec {
+        name: "A2",
+        attr: "busa2",
+        kind: MixKind::Hardware,
+        color_accent: "#38BDF8",
+        output_dev_idx: Some(2),
+        bus_idx: 2,
+    },
+    ExtraBusSpec {
+        name: "A3",
+        attr: "busa3",
+        kind: MixKind::Hardware,
+        color_accent: "#A855F7",
+        output_dev_idx: Some(3),
+        bus_idx: 3,
+    },
+    ExtraBusSpec {
+        name: "A4",
+        attr: "busa4",
+        kind: MixKind::Hardware,
+        color_accent: "#F97316",
+        output_dev_idx: Some(4),
+        bus_idx: 4,
+    },
+    ExtraBusSpec {
+        name: "A5",
+        attr: "busa5",
+        kind: MixKind::Hardware,
+        color_accent: "#8B5CF6",
+        output_dev_idx: Some(5),
+        bus_idx: 5,
+    },
+    ExtraBusSpec {
+        name: "B2",
+        attr: "busb2",
+        kind: MixKind::Virtual,
+        color_accent: "#14B8A6",
+        output_dev_idx: None,
+        bus_idx: 7,
+    },
+    ExtraBusSpec {
+        name: "B3",
+        attr: "busb3",
+        kind: MixKind::Virtual,
+        color_accent: "#10B981",
+        output_dev_idx: None,
+        bus_idx: 8,
+    },
+];
+
 enum BusTarget {
     Builtin(BananaBus),
     Custom(usize),
-}
-
-fn bus_target_for_index(index: usize, is_potato: bool) -> Option<BusTarget> {
-    if is_potato {
-        match index {
-            1 => Some(BusTarget::Builtin(BananaBus::A1)),
-            2 => Some(BusTarget::Builtin(BananaBus::A2)),
-            3 => Some(BusTarget::Builtin(BananaBus::A3)),
-            4 => Some(BusTarget::Custom(0)),
-            5 => Some(BusTarget::Custom(1)),
-            6 => Some(BusTarget::Builtin(BananaBus::B1)),
-            7 => Some(BusTarget::Builtin(BananaBus::B2)),
-            8 => Some(BusTarget::Custom(2)),
-            _ => None,
-        }
-    } else {
-        match index {
-            1 => Some(BusTarget::Builtin(BananaBus::A1)),
-            2 => Some(BusTarget::Builtin(BananaBus::A2)),
-            3 => Some(BusTarget::Builtin(BananaBus::A3)),
-            4 => Some(BusTarget::Builtin(BananaBus::B1)),
-            5 => Some(BusTarget::Builtin(BananaBus::B2)),
-            _ => None,
-        }
-    }
 }
 
 fn default_strip_name(index: usize, is_potato: bool) -> String {
@@ -787,28 +871,22 @@ fn infer_strip_kind(
 
 fn parse_strip_routes(attrs: &HashMap<String, String>) -> BusRoutingMatrix {
     let a1 = parse_bool_attr(attrs, "busa1").or_else(|| parse_bool_attr(attrs, "busa"));
-    let a2 = parse_bool_attr(attrs, "busa2");
-    let a3 = parse_bool_attr(attrs, "busa3");
     let b1 = parse_bool_attr(attrs, "busb1").or_else(|| parse_bool_attr(attrs, "busb"));
-    let b2 = parse_bool_attr(attrs, "busb2");
-    let has_potato_route =
-        attrs.contains_key("busa4") || attrs.contains_key("busa5") || attrs.contains_key("busb3");
+    let has_extra_route = ["busa2", "busa3", "busa4", "busa5", "busb2", "busb3"]
+        .iter()
+        .any(|k| attrs.contains_key(*k));
 
-    if a1.is_none()
-        && a2.is_none()
-        && a3.is_none()
-        && b1.is_none()
-        && b2.is_none()
-        && !has_potato_route
-    {
+    if a1.is_none() && b1.is_none() && !has_extra_route {
         return BusRoutingMatrix::default();
     }
+    // A2/A3/B2 (and Potato A4/A5/B3) live in `custom_sends` so Dual Physical Output stays
+    // conflict-free and every imported bus gets independent per-channel faders, mutes & meters.
     BusRoutingMatrix {
         a1: a1.unwrap_or(false),
-        a2: a2.unwrap_or(false),
-        a3: a3.unwrap_or(false),
+        a2: false,
+        a3: false,
         b1: b1.unwrap_or(false),
-        b2: b2.unwrap_or(false),
+        b2: false,
     }
 }
 
@@ -1410,8 +1488,13 @@ mod tests {
         assert_eq!(res.buses_imported, 5);
         assert_eq!(res.matched_devices, 4);
         assert_eq!(res.unmatched_devices, vec!["Unplugged Synth Interface"]);
-        assert!(res.custom_mixes.is_empty());
-        assert!(res.channels.iter().all(|c| c.custom_sends.is_empty()));
+        // Active Banana extra buses (A2, B2) become Custom Mixes; unused A3 is omitted.
+        let extra_names: Vec<&str> = res.custom_mixes.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(extra_names, vec!["A2", "B2"]);
+        for mix in &res.custom_mixes {
+            validate_custom_mix(mix).expect("imported custom mix must pass validation");
+        }
+        let (a2_mix, b2_mix) = (&res.custom_mixes[0], &res.custom_mixes[1]);
 
         for ch in &res.channels {
             validate_channel_state(ch).expect("imported channel must pass validation");
@@ -1432,7 +1515,11 @@ mod tests {
         assert_eq!(s1.stream_gain_db, -2.5);
         assert!(s1.solo && s1.mono && !s1.monitor_muted && !s1.stream_muted);
         assert!(!s1.bus_routes.a1 && !s1.route_to_monitor);
-        assert!(s1.bus_routes.b1 && s1.route_to_stream && s1.bus_routes.b2);
+        assert!(s1.bus_routes.b1 && s1.route_to_stream);
+        assert!(!s1.bus_routes.a2 && !s1.bus_routes.a3 && !s1.bus_routes.b2);
+        assert_eq!(s1.custom_sends.len(), 2);
+        assert!(!s1.custom_sends[0].routed);
+        assert!(s1.custom_sends[1].routed && s1.custom_sends[1].mix_id == b2_mix.id);
         assert!(s1.dsp_chain.noise_gate.enabled);
         assert!(s1.dsp_chain.compressor.enabled);
         assert!(s1.intellipan.enabled);
@@ -1440,11 +1527,13 @@ mod tests {
         assert!((s1.intellipan.color_x - 0.35).abs() < 1e-5);
         assert!((s1.intellipan.color_y - (-0.20)).abs() < 1e-5);
 
-        // Strip 2: busa/busb aliases, quotes decoded, pan Intellipan.
+        // Strip 2: busa/busb aliases, quotes decoded, pan Intellipan, routed to A1 + A2 + B2.
         let s2 = &res.channels[1];
         assert_eq!(s2.name, "Discord \"Comms\"");
         assert_eq!(s2.kind, ChannelKind::VoiceChat);
-        assert!(s2.bus_routes.a1 && s2.bus_routes.a2 && !s2.bus_routes.b1 && s2.bus_routes.b2);
+        assert!(s2.bus_routes.a1 && !s2.bus_routes.b1);
+        assert!(s2.custom_sends[0].routed && s2.custom_sends[0].mix_id == a2_mix.id);
+        assert!(s2.custom_sends[1].routed && s2.custom_sends[1].mix_id == b2_mix.id);
         assert!(s2.intellipan.enabled);
         assert_eq!(s2.intellipan.mode, IntellipanMode::StereoPan);
         assert!((s2.intellipan.pan_x - (-0.40)).abs() < 1e-5);
@@ -1460,21 +1549,21 @@ mod tests {
         assert_eq!(res.channels[3].monitor_gain_db, MAX_GAIN_DB);
         assert_eq!(res.channels[4].name, "VAIO Aux");
 
-        // Master buses A1..B2 + matched output devices.
-        assert!(!res.master.dual_output_mirror_audition);
+        // Master buses A1/B1 + A2/B2 Custom Mixes; Dual Output mirroring stays enabled.
+        assert!(res.master.dual_output_mirror_audition);
         assert_eq!(
             res.master.monitor.output_device_id.as_deref(),
             Some("out-hp")
         );
         assert_eq!(res.master.monitor.gain_db, -1.5);
         assert!(!res.master.monitor.muted);
-        assert_eq!(res.master.a2.output_device_id.as_deref(), Some("out-spk"));
-        assert_eq!(res.master.a2.gain_db, -4.0);
-        assert!(res.master.a2.muted);
-        assert_eq!(res.master.a3.output_device_id, None);
         assert_eq!(res.master.stream.gain_db, 2.0);
-        assert_eq!(res.master.b2.gain_db, -12.0);
-        assert!(res.master.b2.muted);
+        assert_eq!(res.master.a2.output_device_id, None);
+        assert_eq!(a2_mix.kind, MixKind::Hardware);
+        assert_eq!(a2_mix.output_device_id.as_deref(), Some("out-spk"));
+        assert_eq!((a2_mix.gain_db, a2_mix.muted), (-4.0, true));
+        assert_eq!(b2_mix.kind, MixKind::Virtual);
+        assert_eq!((b2_mix.gain_db, b2_mix.muted), (-12.0, true));
     }
 
     #[test]
@@ -1610,7 +1699,7 @@ mod tests {
             validate_channel_state(ch).expect("potato channel valid");
         }
         validate_master_bus(&res.master).expect("potato master valid");
-        assert_eq!(res.custom_mixes.len(), 3);
+        assert_eq!(res.custom_mixes.len(), 6);
         for mix in &res.custom_mixes {
             validate_custom_mix(mix).expect("potato custom mix valid");
         }
@@ -1634,45 +1723,71 @@ mod tests {
         assert_eq!(res.channels[3].kind, ChannelKind::Aux);
         assert_eq!(res.channels[5].kind, ChannelKind::System);
 
-        // Built-in buses: 1->A1, 2->A2, 3->A3, 6->B1, 7->B2.
+        // Built-in buses: 1->A1 (Monitor), 6->B1 (Stream); extra buses A2..A5, B2, B3 -> Custom Mixes.
+        assert!(res.master.dual_output_mirror_audition);
         assert_eq!(
             res.master.monitor.output_device_id.as_deref(),
             Some("out-hp")
         );
         assert_eq!(res.master.monitor.gain_db, -1.0);
         assert!(!res.master.monitor.muted);
-        assert_eq!(res.master.a2.output_device_id.as_deref(), Some("out-spk"));
-        assert_eq!(res.master.a2.gain_db, -2.5);
-        assert!(res.master.a2.muted);
-        assert_eq!(res.master.a3.gain_db, -3.0);
         assert_eq!(res.master.stream.gain_db, 1.5);
         assert!(!res.master.stream.muted);
-        assert_eq!(res.master.b2.gain_db, -8.0);
-        assert!(res.master.b2.muted);
 
-        // Custom mixes: 4->A4 (Hardware, out-lg), 5->A5 (Hardware, unmatched), 8->B3 (Virtual).
-        let (a4, a5, b3) = (
-            &res.custom_mixes[0],
-            &res.custom_mixes[1],
-            &res.custom_mixes[2],
+        let by_name = |name: &str| {
+            res.custom_mixes
+                .iter()
+                .find(|m| m.name == name)
+                .expect(name)
+        };
+        let (a2, a3, a4, a5, b2, b3) = (
+            by_name("A2"),
+            by_name("A3"),
+            by_name("A4"),
+            by_name("A5"),
+            by_name("B2"),
+            by_name("B3"),
         );
-        assert_eq!((a4.name.as_str(), a4.kind), ("A4", MixKind::Hardware));
-        assert_eq!(a4.output_device_id.as_deref(), Some("out-lg"));
-        assert_eq!((a4.gain_db, a4.muted), (-4.5, false));
-
-        assert_eq!((a5.name.as_str(), a5.kind), ("A5", MixKind::Hardware));
-        assert_eq!(a5.output_device_id, None);
-        assert_eq!((a5.gain_db, a5.muted), (-5.5, true));
-
-        assert_eq!((b3.name.as_str(), b3.kind), ("B3", MixKind::Virtual));
-        assert_eq!(b3.output_device_id, None);
-        assert_eq!((b3.gain_db, b3.muted), (-6.5, false));
-
-        // Per-strip custom_sends carry strip gain/mute and busa4/busa5/busb3 routing.
-        let s1 = &res.channels[0];
-        assert_eq!(s1.custom_sends.len(), 3);
         assert_eq!(
-            s1.custom_sends[0],
+            (a2.kind, a2.output_device_id.as_deref()),
+            (MixKind::Hardware, Some("out-spk"))
+        );
+        assert_eq!((a2.gain_db, a2.muted), (-2.5, true));
+        assert_eq!(
+            (a3.kind, a3.gain_db, a3.muted),
+            (MixKind::Hardware, -3.0, false)
+        );
+        assert_eq!(
+            (a4.kind, a4.output_device_id.as_deref()),
+            (MixKind::Hardware, Some("out-lg"))
+        );
+        assert_eq!((a4.gain_db, a4.muted), (-4.5, false));
+        assert_eq!(
+            (a5.kind, a5.output_device_id.as_deref()),
+            (MixKind::Hardware, None)
+        );
+        assert_eq!((a5.gain_db, a5.muted), (-5.5, true));
+        assert_eq!(
+            (b2.kind, b2.gain_db, b2.muted),
+            (MixKind::Virtual, -8.0, true)
+        );
+        assert_eq!(
+            (b3.kind, b3.gain_db, b3.muted),
+            (MixKind::Virtual, -6.5, false)
+        );
+
+        // Per-strip custom_sends carry strip gain/mute and A2/A3/A4/A5/B2/B3 routing.
+        let send_for = |ch: &ChannelState, mix_id: Uuid| {
+            ch.custom_sends
+                .iter()
+                .find(|s| s.mix_id == mix_id)
+                .cloned()
+                .expect("send present")
+        };
+        let s1 = &res.channels[0];
+        assert_eq!(s1.custom_sends.len(), 6);
+        assert_eq!(
+            send_for(s1, a4.id),
             ChannelMixSend {
                 mix_id: a4.id,
                 gain_db: -2.0,
@@ -1681,7 +1796,7 @@ mod tests {
             }
         );
         assert_eq!(
-            s1.custom_sends[1],
+            send_for(s1, a5.id),
             ChannelMixSend {
                 mix_id: a5.id,
                 gain_db: -2.0,
@@ -1690,7 +1805,7 @@ mod tests {
             }
         );
         assert_eq!(
-            s1.custom_sends[2],
+            send_for(s1, b3.id),
             ChannelMixSend {
                 mix_id: b3.id,
                 gain_db: -2.0,
@@ -1702,19 +1817,20 @@ mod tests {
         let s2 = &res.channels[1];
         assert_eq!(
             (
-                s2.custom_sends[0].routed,
-                s2.custom_sends[1].routed,
-                s2.custom_sends[2].routed,
-                s2.custom_sends[1].gain_db,
-                s2.custom_sends[1].muted,
+                send_for(s2, a4.id).routed,
+                send_for(s2, a5.id).routed,
+                send_for(s2, b3.id).routed,
+                send_for(s2, a5.id).gain_db,
+                send_for(s2, a5.id).muted,
             ),
             (false, true, false, -3.5, true)
         );
         // Strip 4 routed only via busa4 stays off A1/B1.
         let s4 = &res.channels[3];
-        assert!(!s4.bus_routes.a1 && !s4.bus_routes.b1 && s4.custom_sends[0].routed);
+        assert!(!s4.bus_routes.a1 && !s4.bus_routes.b1 && send_for(s4, a4.id).routed);
 
-        // Strip 6 renamed to a non-keyword label still infers ChannelKind::System in Potato.
+        // Strip 6 renamed to a non-keyword label still infers ChannelKind::System in Potato,
+        // and only active extra buses (A4) are created.
         let renamed_vaio = r#"<VBAudioVoicemeeterSettings>
             <VoiceMeeterParameters>
                 <Strip index='6' name="Main" busa4='1' />
@@ -1722,7 +1838,8 @@ mod tests {
         </VBAudioVoicemeeterSettings>"#;
         let p2 = parse_voicemeeter_xml(renamed_vaio, &[]).expect("minimal potato");
         assert_eq!(p2.channels[0].kind, ChannelKind::System);
-        assert_eq!(p2.custom_mixes.len(), 3);
+        assert_eq!(p2.custom_mixes.len(), 1);
+        assert_eq!(p2.custom_mixes[0].name, "A4");
     }
 
     fn assert_valid_snapshot(res: &VoicemeeterImportResult) {
@@ -1936,10 +2053,13 @@ mod tests {
 
         let b2 = parse_voicemeeter_xml(&wire_xml(hp, "busa1='1' busb1='0' busb2='1'"), &devices)
             .expect("b2");
-        assert_eq!(
-            b2.master.bus(BananaBus::B2).output_device_id.as_deref(),
-            Some("out-cable")
-        );
+        let b2_mix = b2
+            .custom_mixes
+            .iter()
+            .find(|m| m.name == "B2")
+            .expect("B2 custom mix created");
+        assert_eq!(b2_mix.output_device_id.as_deref(), Some("out-cable"));
+        assert!(b2.master.bus(BananaBus::B2).output_device_id.is_none());
         assert!(b2.auto_wired_mic_output.unwrap().starts_with("B2 → "));
 
         // A1 already plays into the cable: wiring B1 there too would echo into Discord.

@@ -14,21 +14,21 @@ use gpui::{
 use crate::audio::app_routing::classify_virtual_sink_name;
 use crate::domain::models::{
     AudioDeviceInfo, AudioDirection, AuditionTarget, BananaBus, ChannelState, CustomMixState,
-    DualOutputMode, MasterBusState, MixColumnId, MixId, OutputBus, MIN_GAIN_DB,
+    DualOutputMode, MasterBusState, MixColumnId, MixId,
 };
 use crate::system::settings::MixerLayout;
 use crate::ui::components::app_avatar::channel_avatar;
-use crate::ui::components::capsule_fader::{capsule_fader, compact_capsule_fader};
 use crate::ui::components::controls::{
     drag_badge_view, icon_button, segmented_compact, text_input, DragChannel, DragMixColumn,
     TextFieldId, ViewAction,
 };
+use crate::ui::components::live_meters::{CapsuleKey, MeterSource, PeakBadgeVariant};
 use crate::ui::design::icons::{
     icon, BROADCAST, CHEVRON_DOWN, CHEVRON_LEFT, CHEVRON_RIGHT, GRIP_VERTICAL, HEADPHONES,
     IEM_EARPHONE, MORE, PLUS, RECORD_DOT, SLIDERS, STOP_SQUARE, VOLUME, VOLUME_MUTED, WAVEFORM,
     WIN_CLOSE,
 };
-use crate::ui::design::theme::{alpha, Palette};
+use crate::ui::design::theme::{alpha, parse_hex_color, Palette};
 use crate::ui::design::tokens::{RADIUS_CARD, RADIUS_PILL};
 use crate::ui::design::typography::{tabular_nums, MONO_FONT_FAMILY};
 use crate::ui::model::{device_display_name, format_db, format_duration_ms, gain_db_to_ratio};
@@ -319,12 +319,13 @@ impl MixerView {
         let visible: Vec<&ChannelState> =
             self.state.channels.iter().filter(|c| !c.hidden).collect();
 
-        let columns: Vec<MixColumn> = self
-            .state
-            .ordered_visible_mix_columns()
-            .into_iter()
+        let visible_mix_ids = self.state.ordered_visible_mix_columns();
+        let columns: Vec<MixColumn> = visible_mix_ids
+            .iter()
+            .copied()
             .map(MixColumn::from)
             .collect();
+        let outputs = self.devices_in(AudioDirection::Output);
 
         let viewport_w = f32::from(window.viewport_size().width);
         let sidebar_w = self.sidebar_width(window);
@@ -359,7 +360,7 @@ impl MixerView {
                 .gap(px(GAP))
                 .child(div().h(px(HEADER_H)));
             for ch in &visible {
-                col0 = col0.child(self.render_matrix_channel(ch, &p, cx));
+                col0 = col0.child(self.render_matrix_channel(ch, &visible_mix_ids, &p, cx));
             }
             col0 = col0.child(Self::popover_opener(
                 tile("mx-create-channel", &p)
@@ -393,7 +394,7 @@ impl MixerView {
                 .track_scroll(&self.matrix_mix_scroll);
 
             for &col in &columns {
-                let mut header = self.render_mix_header(col, &p, cx);
+                let mut header = self.render_mix_header(col, &outputs, &p, cx);
                 if page_has_v_overflow {
                     let mix_scroll = self.matrix_mix_scroll.clone();
                     header =
@@ -797,6 +798,20 @@ impl MixerView {
                 }
             });
 
+        let spectrum_pill = div()
+            .flex_none()
+            .w(px(120.0))
+            .h(px(36.0))
+            .px(px(10.0))
+            .flex()
+            .items_center()
+            .rounded(px(RADIUS_PILL))
+            .bg(p.bg_inset)
+            .border_1()
+            .border_color(p.border_subtle)
+            .overflow_hidden()
+            .child(self.meter_cache.master_spectrum_matrix.clone());
+
         div()
             .flex_none()
             .w_full()
@@ -825,6 +840,7 @@ impl MixerView {
                     .child(listening)
                     .child(on_device)
                     .children(dual_out_pill)
+                    .child(spectrum_pill)
                     .child(self.render_layout_switcher(MixerLayout::Matrix, cx))
                     .child(rec_btn),
             )
@@ -833,12 +849,15 @@ impl MixerView {
     fn render_matrix_channel(
         &self,
         ch: &ChannelState,
+        visible_mixes: &[MixColumnId],
         p: &Palette,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let id = ch.id;
-        let all_muted = ch.monitor_muted && ch.stream_muted;
-        let reading = self.reading_for_channel(id);
+        let selected = self.selected_channel == Some(id);
+        let has_routes = ch.has_any_routed_mix(visible_mixes);
+        let all_muted = ch.all_routed_muted(visible_mixes);
+        let master_gain = ch.master_fader_gain_db(visible_mixes);
         let fx_on = fx_active(ch);
         let col = MixColumn::My;
 
@@ -850,13 +869,6 @@ impl MixerView {
         let drag_palette = *p;
         let accent = p.accent;
         let hover_bg = p.bg_hover;
-        let peak_hold = self
-            .channel_peak_hold
-            .get(&id)
-            .copied()
-            .unwrap_or(MIN_GAIN_DB)
-            .max(reading.peak_left_db.max(reading.peak_right_db));
-        let clips = self.channel_clips.get(&id).copied().unwrap_or(0);
 
         let name_row: gpui::AnyElement = if renaming {
             text_input(
@@ -889,6 +901,7 @@ impl MixerView {
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |view, ev: &MouseDownEvent, window, cx| {
+                                view.select_channel(id, cx);
                                 if ev.click_count >= 2 {
                                     cx.stop_propagation();
                                     window.focus(&view.focus_handle, cx);
@@ -906,6 +919,29 @@ impl MixerView {
                 .into_any_element()
         };
 
+        let mut mute_btn = glyph_btn(
+            eid("mx-mute", ch, col),
+            if all_muted { VOLUME_MUTED } else { VOLUME },
+            if all_muted {
+                p.danger
+            } else if has_routes {
+                p.text_secondary
+            } else {
+                p.text_muted
+            },
+            p,
+        );
+        if all_muted {
+            mute_btn = mute_btn.border_1().border_color(p.muted_border);
+        }
+        if has_routes {
+            mute_btn = mute_btn
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |view, _, _, cx| view.toggle_channel_mute_all(id, cx)));
+        } else {
+            mute_btn = mute_btn.opacity(0.4);
+        }
+
         tile(eid("mx-ch", ch, col), p)
             .w_full()
             .h(px(ROW_H))
@@ -914,7 +950,14 @@ impl MixerView {
             .flex()
             .items_center()
             .gap(px(6.0))
+            .border_1()
+            .border_color(if selected {
+                alpha(p.accent, 0.72)
+            } else {
+                gpui::transparent_black()
+            })
             .cursor_grab()
+            .on_click(cx.listener(move |view, _, _, cx| view.select_channel(id, cx)))
             .on_drag(
                 DragChannel {
                     id,
@@ -968,42 +1011,11 @@ impl MixerView {
                                 .flex()
                                 .items_center()
                                 .gap(px(4.0))
-                                .child(
-                                    div()
-                                        .id(eid("mx-peak", ch, col))
-                                        .px(px(4.0))
-                                        .h(px(15.0))
-                                        .flex()
-                                        .items_center()
-                                        .rounded(px(4.0))
-                                        .bg(if clips > 0 {
-                                            alpha(p.danger, 0.22)
-                                        } else {
-                                            p.bg_inset
-                                        })
-                                        .text_size(px(9.5))
-                                        .font_family(MONO_FONT_FAMILY)
-                                        .font_features(tabular_nums())
-                                        .text_color(if clips > 0 {
-                                            p.danger
-                                        } else if peak_hold > -6.0 {
-                                            p.warn
-                                        } else {
-                                            p.text_muted
-                                        })
-                                        .cursor_pointer()
-                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                            cx.stop_propagation()
-                                        })
-                                        .on_click(cx.listener(move |view, _, _, cx| {
-                                            view.reset_channel_peak_hold(id, cx)
-                                        }))
-                                        .child(if clips > 0 {
-                                            format!("CLIP {clips}")
-                                        } else {
-                                            format_db(peak_hold)
-                                        }),
-                                )
+                                .child(self.meter_cache.live_peak_badge(
+                                    id,
+                                    PeakBadgeVariant::MatrixRow,
+                                    cx,
+                                ))
                                 .child(
                                     div()
                                         .id(eid("mx-phase", ch, col))
@@ -1029,35 +1041,24 @@ impl MixerView {
                                             cx.stop_propagation()
                                         })
                                         .on_click(cx.listener(move |view, _, _, cx| {
-                                            view.toggle_channel_phase(id, cx)
+                                            view.select_channel(id, cx);
+                                            view.toggle_channel_phase(id, cx);
                                         }))
                                         .child("Ø"),
                                 ),
                         )
                     }),
             )
-            .child(
-                glyph_btn(
-                    eid("mx-mute", ch, col),
-                    if all_muted { VOLUME_MUTED } else { VOLUME },
-                    if all_muted {
-                        p.danger
-                    } else {
-                        p.text_secondary
-                    },
-                    p,
-                )
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(move |view, _, _, cx| view.toggle_channel_mute_all(id, cx))),
-            )
-            .child(capsule_fader(
+            .child(mute_btn)
+            .child(self.meter_cache.live_capsule_fader(
+                CapsuleKey::ChannelMaster(id),
                 eid("mx-fader", ch, col),
-                gain_db_to_ratio(ch.monitor_gain_db),
-                Some(&reading),
-                all_muted,
-                p,
+                gain_db_to_ratio(master_gain),
+                Some(MeterSource::Channel(id)),
+                all_muted || !has_routes,
+                false,
                 cx,
-                move |view, input, cx| view.channel_slider_input(id, OutputBus::Monitor, input, cx),
+                move |view, input, cx| view.channel_master_slider_input(id, input, cx),
             ))
             .child(Self::popover_opener(
                 glyph_btn(
@@ -1075,6 +1076,7 @@ impl MixerView {
     fn render_mix_header(
         &self,
         col: MixColumn,
+        outputs: &[AudioDeviceInfo],
         p: &Palette,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
@@ -1082,11 +1084,10 @@ impl MixerView {
             .state
             .master
             .effective_audition_target(&self.state.custom_mixes);
-        let outputs = self.devices_in(AudioDirection::Output);
         let bus_device = |bus: BananaBus| {
             device_display_name(
                 self.state.master.bus(bus).output_device_id.as_deref(),
-                &outputs,
+                outputs,
                 "System default",
             )
         };
@@ -1095,57 +1096,59 @@ impl MixerView {
         } else {
             HEADPHONES
         };
-        let (name, subtitle, glyph, tint, listened, master_gain, master_muted, meter) = match col {
-            MixColumn::My => {
-                let bus = self.state.master.bus(BananaBus::A1);
-                (
-                    self.state.master.monitor_display_name().to_owned(),
-                    bus_device(BananaBus::A1),
-                    my_glyph,
-                    p.text_accent,
-                    matches!(
-                        audition_target,
-                        AuditionTarget::Monitor | AuditionTarget::Both
-                    ),
-                    bus.gain_db,
-                    bus.muted,
-                    Some(&self.meters.monitor_master),
-                )
-            }
-            MixColumn::Stream => {
-                let bus = self.state.master.bus(BananaBus::B1);
-                (
-                    self.state.master.stream_display_name().to_owned(),
-                    bus_device(BananaBus::B1),
-                    BROADCAST,
-                    p.success,
-                    matches!(
-                        audition_target,
-                        AuditionTarget::Stream | AuditionTarget::Both
-                    ),
-                    bus.gain_db,
-                    bus.muted,
-                    Some(&self.meters.stream_master),
-                )
-            }
-            MixColumn::Custom(id) => {
-                let mix = self.state.custom_mixes.iter().find(|m| m.id == id);
-                (
-                    mix.map_or_else(|| "Custom Mix".to_owned(), |m| m.name.clone()),
-                    device_display_name(
-                        mix.and_then(|m| m.output_device_id.as_deref()),
-                        &outputs,
-                        "System default",
-                    ),
-                    SLIDERS,
-                    p.text_secondary,
-                    audition_target == AuditionTarget::Custom { id },
-                    mix.map_or(0.0, |m| m.gain_db),
-                    mix.is_some_and(|m| m.muted),
-                    None,
-                )
-            }
-        };
+        let (name, subtitle, glyph, tint, listened, master_gain, master_muted, meter_src) =
+            match col {
+                MixColumn::My => {
+                    let bus = self.state.master.bus(BananaBus::A1);
+                    (
+                        self.state.master.monitor_display_name().to_owned(),
+                        bus_device(BananaBus::A1),
+                        my_glyph,
+                        p.text_accent,
+                        matches!(
+                            audition_target,
+                            AuditionTarget::Monitor | AuditionTarget::Both
+                        ),
+                        bus.gain_db,
+                        bus.muted,
+                        MeterSource::MonitorMaster,
+                    )
+                }
+                MixColumn::Stream => {
+                    let bus = self.state.master.bus(BananaBus::B1);
+                    (
+                        self.state.master.stream_display_name().to_owned(),
+                        bus_device(BananaBus::B1),
+                        BROADCAST,
+                        p.success,
+                        matches!(
+                            audition_target,
+                            AuditionTarget::Stream | AuditionTarget::Both
+                        ),
+                        bus.gain_db,
+                        bus.muted,
+                        MeterSource::StreamMaster,
+                    )
+                }
+                MixColumn::Custom(id) => {
+                    let mix = self.state.custom_mixes.iter().find(|m| m.id == id);
+                    (
+                        mix.map_or_else(|| "Custom Mix".to_owned(), |m| m.name.clone()),
+                        device_display_name(
+                            mix.and_then(|m| m.output_device_id.as_deref()),
+                            outputs,
+                            "System default",
+                        ),
+                        SLIDERS,
+                        mix.map(|m| parse_hex_color(&m.color_accent, p.text_secondary))
+                            .unwrap_or(p.text_secondary),
+                        audition_target == AuditionTarget::Custom { id },
+                        mix.map_or(0.0, |m| m.gain_db),
+                        mix.is_some_and(|m| m.muted),
+                        MeterSource::CustomMix(id),
+                    )
+                }
+            };
 
         let tag = col.tag();
         let col_id = col.target().to_column_id();
@@ -1252,11 +1255,7 @@ impl MixerView {
             .hover(|s| s.bg(p.bg_hover))
             .when(master_muted, |d| d.border_1().border_color(p.muted_border))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(move |view, _, _, cx| match col {
-                MixColumn::My => view.toggle_bus_mute(BananaBus::A1, cx),
-                MixColumn::Stream => view.toggle_bus_mute(BananaBus::B1, cx),
-                MixColumn::Custom(id) => view.toggle_custom_mix_mute(id, cx),
-            }))
+            .on_click(cx.listener(move |view, _, _, cx| view.toggle_mix_header_mute(col_id, cx)))
             .child(icon(
                 if master_muted { VOLUME_MUTED } else { VOLUME },
                 14.0,
@@ -1276,18 +1275,15 @@ impl MixerView {
             .gap(px(8.0))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(master_mute)
-            .child(compact_capsule_fader(
+            .child(self.meter_cache.live_capsule_fader(
+                CapsuleKey::MixHeader(col_id),
                 ElementId::Name(format!("mx-head-fdr-{tag}").into()),
                 gain_db_to_ratio(master_gain),
-                meter,
+                Some(meter_src),
                 master_muted,
-                p,
+                true,
                 cx,
-                move |view, input, cx| match col {
-                    MixColumn::My => view.bus_slider_input(BananaBus::A1, input, cx),
-                    MixColumn::Stream => view.bus_slider_input(BananaBus::B1, input, cx),
-                    MixColumn::Custom(id) => view.custom_mix_slider_input(id, input, cx),
-                },
+                move |view, input, cx| view.mix_header_slider_input(col_id, input, cx),
             ))
             .when(self.is_pro(), |d| {
                 d.child(
@@ -1356,41 +1352,42 @@ impl MixerView {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let id = ch.id;
+        let col_id = col.target().to_column_id();
         let (cell, gain) = channel_cell(ch, col);
         let pro = self.is_pro();
         let group = format!("mx-cell-g-{}-{}", id.0, col.tag());
         let base = tile(eid("mx-cell", ch, col), p)
-            .relative()
             .group(group.clone())
             .w_full()
             .h(px(ROW_H))
-            .px(px(if pro { 10.0 } else { 14.0 }))
+            .px(px(if pro { 10.0 } else { 12.0 }))
             .flex()
             .items_center()
-            .gap(px(if pro { 6.0 } else { 10.0 }));
+            .gap(px(if pro { 6.0 } else { 8.0 }));
 
         if cell == MatrixCell::Unrouted {
             return base
                 .justify_center()
+                .bg(p.bg_inset)
+                .border_1()
+                .border_color(p.border_subtle)
                 .cursor_pointer()
-                .hover(|s| s.bg(p.bg_hover))
+                .hover(|s| s.bg(p.bg_hover).border_color(p.border_default))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(move |view, _, _, cx| match col {
-                    MixColumn::My => view.toggle_channel_bus(id, BananaBus::A1, cx),
-                    MixColumn::Stream => view.toggle_channel_bus(id, BananaBus::B1, cx),
-                    MixColumn::Custom(mix) => view.toggle_channel_custom_mix(id, mix, true, cx),
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    view.set_channel_mix_routed(id, col_id, true, cx);
                 }))
                 .child(
                     div()
                         .flex()
                         .items_center()
                         .gap(px(6.0))
-                        .invisible()
-                        .group_hover(group, |s| s.visible())
-                        .text_size(px(13.0))
+                        .opacity(0.42)
+                        .group_hover(group, |s| s.opacity(1.0))
+                        .text_size(px(12.5))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(p.text_secondary)
-                        .child(icon(PLUS, 14.0, p.text_secondary))
+                        .child(icon(PLUS, 13.0, p.text_secondary))
                         .child("Route"),
                 );
         }
@@ -1404,64 +1401,52 @@ impl MixerView {
         )
         .when(muted, |d| d.border_1().border_color(p.muted_border))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_click(cx.listener(move |view, _, _, cx| match col {
-            MixColumn::My => view.toggle_channel_mute(id, OutputBus::Monitor, cx),
-            MixColumn::Stream => view.toggle_channel_mute(id, OutputBus::Stream, cx),
-            MixColumn::Custom(mix) => view.toggle_custom_send_mute(id, mix, cx),
+        .on_click(cx.listener(move |view, _, _, cx| {
+            view.toggle_channel_mix_mute(id, col_id, cx);
         }));
+
+        // Dedicated inline right-aligned unroute slot: never overlaps the fader or Pro dB readout
+        // and never uses `.invisible()` (which leaves phantom ghost hitboxes in GPUI).
         let unroute_btn = div()
             .id(eid("mx-cell-unroute", ch, col))
-            .absolute()
-            .top(px(6.0))
-            .right(px(6.0))
-            .size(px(18.0))
+            .flex_none()
+            .size(px(20.0))
             .flex()
             .items_center()
             .justify_center()
             .rounded(px(RADIUS_PILL))
-            .bg(p.bg_elevated)
-            .border_1()
-            .border_color(p.border_default)
+            .opacity(0.32)
+            .group_hover(group, |s| s.opacity(1.0))
             .cursor_pointer()
-            .invisible()
-            .group_hover(group, |s| s.visible())
-            .hover(|s| s.bg(p.bg_hover).border_color(p.border_strong))
+            .hover(|s| s.bg(p.bg_hover))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(move |view, _, _, cx| match col {
-                MixColumn::My => view.toggle_channel_bus(id, BananaBus::A1, cx),
-                MixColumn::Stream => view.toggle_channel_bus(id, BananaBus::B1, cx),
-                MixColumn::Custom(mix) => view.toggle_channel_custom_mix(id, mix, false, cx),
+            .on_click(cx.listener(move |view, _, _, cx| {
+                view.set_channel_mix_routed(id, col_id, false, cx);
             }))
-            .child(icon(WIN_CLOSE, 10.0, p.text_secondary));
-        let reading = self.reading_for_channel(id);
+            .child(icon(WIN_CLOSE, 11.0, p.text_muted));
 
         base.when(muted, |d| d.bg(p.muted_surface))
+            .on_click(cx.listener(move |view, _, _, cx| view.select_channel(id, cx)))
             .child(mute_btn)
             .child(
-                capsule_fader(
-                    eid("mx-cell-fader", ch, col),
-                    gain_db_to_ratio(gain),
-                    Some(&reading),
-                    muted,
-                    p,
-                    cx,
-                    move |view, input, cx| match col {
-                        MixColumn::My => {
-                            view.channel_slider_input(id, OutputBus::Monitor, input, cx)
-                        }
-                        MixColumn::Stream => {
-                            view.channel_slider_input(id, OutputBus::Stream, input, cx)
-                        }
-                        MixColumn::Custom(mix) => view.custom_send_slider_input(id, mix, input, cx),
-                    },
-                )
-                .min_w(px(110.0)),
+                self.meter_cache
+                    .live_capsule_fader(
+                        CapsuleKey::ChannelCell(id, col_id),
+                        eid("mx-cell-fader", ch, col),
+                        gain_db_to_ratio(gain),
+                        Some(MeterSource::Channel(id)),
+                        muted,
+                        false,
+                        cx,
+                        move |view, input, cx| view.channel_mix_slider_input(id, col_id, input, cx),
+                    )
+                    .min_w(px(96.0)),
             )
             .when(pro, |d| {
                 d.child(
                     div()
                         .flex_none()
-                        .w(px(58.0))
+                        .w(px(54.0))
                         .whitespace_nowrap()
                         .text_right()
                         .text_size(px(11.0))

@@ -370,7 +370,7 @@ impl BusRoutingMatrix {
 }
 
 /// Intellipan pad behavior.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IntellipanMode {
     /// `x`: warmth (-1) ↔ brightness (+1) tilt; `y`: mid presence cut (-1) ↔ boost (+1).
@@ -498,7 +498,7 @@ impl<'de> Deserialize<'de> for IntellipanConfig {
 ///
 /// `MonoLeft` mirrors Ch 0 (XLR mic on 2-ch USB interfaces like Focusrite Scarlett Solo)
 /// to L+R so an unplugged Ch 1 Hi-Z instrument jack never injects hum or static.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InputChannelMode {
     #[default]
@@ -509,7 +509,7 @@ pub enum InputChannelMode {
 }
 
 /// One-click voice chain presets.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VoicePreset {
     #[default]
@@ -800,7 +800,7 @@ impl Default for DeEsserConfig {
 }
 
 /// Spatial & 8D audio operating mode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SpatialMode {
     #[default]
@@ -812,7 +812,7 @@ pub enum SpatialMode {
 }
 
 /// Auto-orbit trajectory used when `SpatialMode::Orbit8D` is active.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OrbitPattern {
     #[default]
@@ -822,7 +822,7 @@ pub enum OrbitPattern {
 }
 
 /// One-click spatial / audiophile staging presets.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SpatialPreset {
     #[default]
@@ -1087,7 +1087,7 @@ pub enum MixColumnId {
 }
 
 /// Custom mix flavor: `Hardware` renders to a physical endpoint, `Virtual` feeds a virtual device.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MixKind {
     #[default]
@@ -1414,6 +1414,109 @@ impl ChannelState {
         self.monitor_gain_linear = db_to_linear(self.monitor_gain_db);
         self.stream_gain_linear = db_to_linear(self.stream_gain_db);
     }
+
+    /// True when this channel currently feeds `col` (Monitor, Stream, or a Custom Mix).
+    pub fn is_routed_to_mix(&self, col: MixColumnId) -> bool {
+        match col {
+            MixColumnId::Monitor => self.route_to_monitor,
+            MixColumnId::Stream => self.route_to_stream,
+            MixColumnId::Custom { id } => {
+                self.custom_sends.iter().any(|s| s.mix_id == id && s.routed)
+            }
+        }
+    }
+
+    /// True when this channel is both routed to `col` and muted in `col`.
+    /// Unrouted mixes always report `false` so stale mute flags never show up as ghost states.
+    pub fn is_muted_in_mix(&self, col: MixColumnId) -> bool {
+        match col {
+            MixColumnId::Monitor => self.route_to_monitor && self.monitor_muted,
+            MixColumnId::Stream => self.route_to_stream && self.stream_muted,
+            MixColumnId::Custom { id } => self
+                .custom_sends
+                .iter()
+                .find(|s| s.mix_id == id)
+                .is_some_and(|s| s.routed && s.muted),
+        }
+    }
+
+    /// Gain in dB for `col` (defaults to `0.0 dB` for an unseen custom mix).
+    pub fn mix_gain_db(&self, col: MixColumnId) -> f32 {
+        match col {
+            MixColumnId::Monitor => self.monitor_gain_db,
+            MixColumnId::Stream => self.stream_gain_db,
+            MixColumnId::Custom { id } => self
+                .custom_sends
+                .iter()
+                .find(|s| s.mix_id == id)
+                .map_or(0.0, |s| s.gain_db),
+        }
+    }
+
+    /// True when this channel feeds at least one mix in `mixes`.
+    pub fn has_any_routed_mix(&self, mixes: &[MixColumnId]) -> bool {
+        mixes.iter().any(|&col| self.is_routed_to_mix(col))
+    }
+
+    /// True when this channel feeds at least one mix in `mixes` and every routed mix is muted.
+    pub fn all_routed_muted(&self, mixes: &[MixColumnId]) -> bool {
+        let mut any = false;
+        for &col in mixes {
+            if self.is_routed_to_mix(col) {
+                any = true;
+                if !self.is_muted_in_mix(col) {
+                    return false;
+                }
+            }
+        }
+        any
+    }
+
+    /// Representative master fader gain (dB) across all currently routed mixes in `mixes`
+    /// (highest routed send dB so ganged dragging preserves relative offsets cleanly).
+    pub fn master_fader_gain_db(&self, mixes: &[MixColumnId]) -> f32 {
+        let mut best: Option<f32> = None;
+        for &col in mixes {
+            if self.is_routed_to_mix(col) {
+                let db = self.mix_gain_db(col);
+                best = Some(match best {
+                    Some(prev) => prev.max(db),
+                    None => db,
+                });
+            }
+        }
+        best.unwrap_or(self.monitor_gain_db)
+    }
+
+    /// True when this channel has divergent per-mix trim gains (>0.15 dB apart) or a partial mute
+    /// across its currently routed mixes in `mixes`. Used by Console strips to highlight the
+    /// on-demand per-mix Trims button.
+    pub fn has_custom_mix_offsets(&self, mixes: &[MixColumnId]) -> bool {
+        let mut first_gain: Option<f32> = None;
+        let mut first_muted: Option<bool> = None;
+        for &col in mixes {
+            if !self.is_routed_to_mix(col) {
+                continue;
+            }
+            let db = self.mix_gain_db(col);
+            let muted = self.is_muted_in_mix(col);
+            if let Some(prev_db) = first_gain {
+                if (db - prev_db).abs() > 0.15 {
+                    return true;
+                }
+            } else {
+                first_gain = Some(db);
+            }
+            if let Some(prev_m) = first_muted {
+                if muted != prev_m {
+                    return true;
+                }
+            } else {
+                first_muted = Some(muted);
+            }
+        }
+        false
+    }
 }
 
 /// State of a single master output bus (Monitor or Stream).
@@ -1571,7 +1674,7 @@ impl MasterBusState {
 }
 
 /// Dynamic recording tap target for the Studio Recorder (built-in buses, combined `Both`, or any Custom Mix).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum RecordingSource {
     Monitor,
@@ -1602,7 +1705,7 @@ impl RecordingSource {
 }
 
 /// WAV sample format / bit depth supported by the Studio Recorder.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WavBitDepth {
     #[default]

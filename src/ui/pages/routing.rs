@@ -17,8 +17,8 @@ use crate::domain::models::{
 };
 use crate::ui::components::app_avatar::channel_avatar;
 use crate::ui::components::controls::{
-    button, drag_badge_view, icon_button, primary_button, segmented, slider, switch, text_input,
-    DragMixColumn, SliderInput, TextFieldId, ViewAction,
+    button, danger_icon_button, drag_badge_view, icon_button, primary_button, segmented, slider,
+    text_input, DragMixColumn, SliderInput, TextFieldId, ViewAction,
 };
 use crate::ui::design::icons::{
     icon, CHECK, CHEVRON_DOWN, FOLDER, GRIP_VERTICAL, PENCIL, PLUS, REFRESH, ROUTING, SHIELD_CHECK,
@@ -88,7 +88,6 @@ impl MixerView {
                     .on_click(cx.listener(|view, _, _, cx| view.refresh_devices(cx))),
             );
 
-        let vm = self.is_voicemeeter();
         let top_detected_vm = self.detected_voicemeeter_xmls.first().cloned();
         let vm_import_actions = div()
             .flex_none()
@@ -132,71 +131,43 @@ impl MixerView {
                 ),
             );
 
-        let vm_toggle_card = div()
+        let import_card = div()
             .p(px(18.0))
             .rounded(px(RADIUS_CARD))
             .bg(p.bg_surface)
             .border_1()
-            .border_color(if vm { alpha(p.warn, 0.45) } else { p.border_subtle })
+            .border_color(p.border_subtle)
             .flex()
-            .flex_col()
+            .items_center()
+            .justify_between()
             .gap(px(12.0))
             .child(
                 div()
+                    .flex_1()
+                    .min_w(px(0.0))
                     .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(12.0))
+                    .flex_col()
+                    .gap(px(2.0))
                     .child(
                         div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .child(
-                                div()
-                                    .text_size(px(TEXT_CONTROL))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child("Voicemeeter Bus Matrix (A1–A3 / B1–B2)"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(TEXT_CAPTION))
-                                    .text_color(p.text_secondary)
-                                    .child("Opt-in: enables A1–A3 / B1–B2 bus switches on channel strips, independent A2/A3/B2 outputs in the Master Dock, and full 5-bus matrix columns."),
-                            ),
+                            .text_size(px(TEXT_CONTROL))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Migration & Voicemeeter Import"),
                     )
-                    .child(switch(
-                        "rt-vm-mode-sw",
-                        vm,
-                        p.warn,
-                        &p,
-                        cx,
-                        |view, cx| view.set_voicemeeter_mode(!view.settings.voicemeeter_mode, cx),
-                    )),
-            )
-            .child(div().h(px(1.0)).w_full().bg(p.bg_subtle))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(12.0))
                     .child(
                         div()
-                            .flex_1()
-                            .min_w(px(0.0))
                             .text_size(px(TEXT_CAPTION))
-                            .text_color(p.text_muted)
-                            .child("Migrating from Voicemeeter Banana / Potato? Saves as a new profile & backs up your current mix first."),
-                    )
-                    .child(vm_import_actions),
-            );
+                            .text_color(p.text_secondary)
+                            .child("Import Voicemeeter Banana / Potato (.xml) strips, DSP, and extra buses (A2/A3/B2/A4/A5/B3) as Custom Mixes. Backs up your current mix first."),
+                    ),
+            )
+            .child(vm_import_actions);
 
         page_scaffold(
             "routing-page",
             page_column()
                 .child(header)
-                .child(vm_toggle_card)
+                .child(import_card)
                 .child(self.render_mixes_section(&outputs, pro, &p, cx))
                 .child(self.render_routing_matrix(&p, cx))
                 .child(self.render_vad_status_card(&p, cx)),
@@ -291,7 +262,6 @@ impl MixerView {
             }
         };
 
-        let vm = self.is_voicemeeter();
         let ordered_cols = self.state.ordered_visible_mix_columns();
         let show_reorder = filter == MixKindFilter::All;
 
@@ -460,12 +430,7 @@ impl MixerView {
                         continue;
                     }
                     shown_count += 1;
-                    let base = self.state.master.monitor_display_name();
-                    let title = if vm {
-                        format!("{base} (A1)")
-                    } else {
-                        base.to_owned()
-                    };
+                    let title = self.state.master.monitor_display_name().to_owned();
                     ordered_rows = ordered_rows.child(render_builtin_row(
                         BananaBus::A1,
                         title,
@@ -481,12 +446,7 @@ impl MixerView {
                         continue;
                     }
                     shown_count += 1;
-                    let base = self.state.master.stream_display_name();
-                    let title = if vm {
-                        format!("{base} (B1)")
-                    } else {
-                        base.to_owned()
-                    };
+                    let title = self.state.master.stream_display_name().to_owned();
                     ordered_rows = ordered_rows.child(render_builtin_row(
                         BananaBus::B1,
                         title,
@@ -530,45 +490,6 @@ impl MixerView {
                     .text_color(p.text_muted)
                     .child(empty_msg),
             );
-        }
-
-        // Extra Voicemeeter buses (A2/A3/B2, plus A1/B1 if hidden from Matrix) when opted in.
-        let mut vm_aux_rows = div().flex().flex_col().gap(px(6.0));
-        if vm {
-            let mut aux_buses: Vec<(BananaBus, String, bool)> = Vec::new();
-            if self.state.master.hide_monitor_mix {
-                aux_buses.push((
-                    BananaBus::A1,
-                    format!("{} (A1)", self.state.master.monitor_display_name()),
-                    device_is_virtual(self.state.master.monitor.output_device_id.as_deref()),
-                ));
-            }
-            if self.state.master.hide_stream_mix {
-                aux_buses.push((
-                    BananaBus::B1,
-                    format!("{} (B1)", self.state.master.stream_display_name()),
-                    device_is_virtual(self.state.master.stream.output_device_id.as_deref()),
-                ));
-            }
-            aux_buses.extend([
-                (
-                    BananaBus::A2,
-                    "Speakers (A2)".to_owned(),
-                    device_is_virtual(self.state.master.a2.output_device_id.as_deref()),
-                ),
-                (
-                    BananaBus::A3,
-                    "Aux Out (A3)".to_owned(),
-                    device_is_virtual(self.state.master.a3.output_device_id.as_deref()),
-                ),
-                (BananaBus::B2, "Voice / Rec (B2)".to_owned(), true),
-            ]);
-            for (bus, title, is_virt) in aux_buses {
-                if matches_filter(is_virt) {
-                    vm_aux_rows =
-                        vm_aux_rows.child(render_builtin_row(bus, title, is_virt, None, cx));
-                }
-            }
         }
 
         let filter_pills = segmented(
@@ -669,17 +590,6 @@ impl MixerView {
                     }),
             )
             .child(ordered_rows)
-            .when(vm, |d| {
-                d.child(
-                    div()
-                        .pt(px(4.0))
-                        .text_size(px(TEXT_CAPTION))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(p.text_muted)
-                        .child("Voicemeeter Aux Buses"),
-                )
-                .child(vm_aux_rows)
-            })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -886,20 +796,18 @@ impl MixerView {
                 ),
             )
             .child(
-                icon_button(
+                danger_icon_button(
                     ElementId::Name(format!("rt-mix-del-{mix_id}").into()),
                     TRASH,
                     p.text_muted,
                     p,
                 )
                 .size(px(26.0))
-                .hover(|s| s.bg(alpha(p.danger, 0.14)))
                 .on_click(cx.listener(move |view, _, _, cx| view.delete_custom_mix(mix_id, cx))),
             )
     }
 
     fn render_routing_matrix(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
-        let vm = self.is_voicemeeter();
         let ordered_cols = self.state.ordered_visible_mix_columns();
 
         enum MatrixCol<'a> {
@@ -908,40 +816,21 @@ impl MixerView {
         }
 
         let mut cols: Vec<MatrixCol<'_>> = Vec::new();
-        if vm {
-            for (bus, label) in [
-                (BananaBus::A1, "A1"),
-                (BananaBus::A2, "A2"),
-                (BananaBus::A3, "A3"),
-                (BananaBus::B1, "B1"),
-                (BananaBus::B2, "B2"),
-            ] {
-                cols.push(MatrixCol::Bus(bus, label.to_owned(), 52.0));
-            }
-            for &col in &ordered_cols {
-                if let MixColumnId::Custom { id } = col {
+        for &col in &ordered_cols {
+            match col {
+                MixColumnId::Monitor => cols.push(MatrixCol::Bus(
+                    BananaBus::A1,
+                    self.state.master.monitor_display_name().to_owned(),
+                    76.0,
+                )),
+                MixColumnId::Stream => cols.push(MatrixCol::Bus(
+                    BananaBus::B1,
+                    self.state.master.stream_display_name().to_owned(),
+                    76.0,
+                )),
+                MixColumnId::Custom { id } => {
                     if let Some(mix) = self.state.custom_mixes.iter().find(|m| m.id == id) {
                         cols.push(MatrixCol::Custom(mix));
-                    }
-                }
-            }
-        } else {
-            for &col in &ordered_cols {
-                match col {
-                    MixColumnId::Monitor => cols.push(MatrixCol::Bus(
-                        BananaBus::A1,
-                        self.state.master.monitor_display_name().to_owned(),
-                        76.0,
-                    )),
-                    MixColumnId::Stream => cols.push(MatrixCol::Bus(
-                        BananaBus::B1,
-                        self.state.master.stream_display_name().to_owned(),
-                        76.0,
-                    )),
-                    MixColumnId::Custom { id } => {
-                        if let Some(mix) = self.state.custom_mixes.iter().find(|m| m.id == id) {
-                            cols.push(MatrixCol::Custom(mix));
-                        }
                     }
                 }
             }

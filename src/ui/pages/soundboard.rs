@@ -11,7 +11,8 @@ use gpui::{
 
 use crate::domain::models::{SoundPad, MAX_GAIN_DB, MIN_GAIN_DB};
 use crate::ui::components::controls::{
-    button, icon_button, primary_button, slider, text_input, toggle_pill, SliderInput, TextFieldId,
+    button, danger_icon_button, primary_button, slider, text_input, toggle_pill, SliderInput,
+    TextFieldId,
 };
 use crate::ui::design::icons::{
     icon, BROADCAST, HEADPHONES, PAD_GRID, PLAY, PLUS, REFRESH, STOP_SQUARE, TRASH,
@@ -553,14 +554,13 @@ impl MixerView {
                             .gap(px(6.0))
                             .child(route_pills)
                             .child(
-                                icon_button(
+                                danger_icon_button(
                                     ElementId::Name(format!("pad-del-{}", pad.id).into()),
                                     TRASH,
                                     p.text_muted,
                                     p,
                                 )
                                 .size(px(24.0))
-                                .hover(|s| s.bg(alpha(p.danger, 0.14)))
                                 .on_click(cx.listener(
                                     move |view, _, _, cx| {
                                         view.delete_sound_pad(&id_del, cx);

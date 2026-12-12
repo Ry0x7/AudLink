@@ -67,13 +67,13 @@ fn paint_bar(
     let length = if vertical { h } else { w };
     let cap_r = (thickness * 0.5).clamp(1.0, 3.0);
 
-    // Inset track capsule
+    // Inset track capsule with a subtle hairline rim so idle stereo channels stay crisp inside dark wells
     window.paint_quad(quad(
         rect,
         Corners::all(px(cap_r)),
-        p.bg_inset,
-        Edges::default(),
-        Hsla::transparent_black(),
+        p.bg_canvas,
+        Edges::all(px(0.5)),
+        p.border_subtle,
         BorderStyle::Solid,
     ));
 

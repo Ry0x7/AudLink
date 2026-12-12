@@ -350,7 +350,7 @@ pub(crate) fn handle_hotkey_service_action(service: &MixerService, action: Hotke
                 .find(|c| c.kind == ChannelKind::Mic)
                 .or_else(|| snap.channels.first());
             if let Some(ch) = target {
-                if let Err(err) = service.toggle_channel_mute(ch.id, OutputBus::Stream) {
+                if let Err(err) = service.toggle_channel_mute_all_routed(ch.id) {
                     warn!("hotkey mic mute failed: {err}");
                 }
             }

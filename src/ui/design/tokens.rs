@@ -30,8 +30,8 @@ pub const TITLEBAR_HEIGHT_PX: f32 = 50.0;
 // Shell geometry.
 pub const SIDEBAR_WIDTH_PX: f32 = 224.0;
 pub const SIDEBAR_COLLAPSED_PX: f32 = 56.0;
-pub const CARD_WIDTH_SIMPLE_PX: f32 = 224.0;
-pub const CARD_WIDTH_PRO_PX: f32 = 248.0;
+pub const CARD_WIDTH_SIMPLE_PX: f32 = 158.0;
+pub const CARD_WIDTH_PRO_PX: f32 = 178.0;
 pub const FULL_WINDOW_WIDTH_PX: f32 = 1280.0;
 pub const FULL_WINDOW_HEIGHT_PX: f32 = 780.0;
 pub const MINI_WINDOW_WIDTH_PX: f32 = 400.0;

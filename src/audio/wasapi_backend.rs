@@ -56,7 +56,7 @@ const GR_DB_EPSILON: f32 = 0.25;
 #[cfg(any(windows, test))]
 const SPECTRUM_GATE_FLOOR_DB: f32 = -64.0;
 #[cfg(any(windows, test))]
-const SPECTRUM_DB_EPSILON: f32 = 1.0;
+const SPECTRUM_DB_EPSILON: f32 = 0.30;
 
 #[cfg(any(windows, test))]
 fn reading_changed(a: &MeterReading, b: &MeterReading) -> bool {
@@ -108,14 +108,28 @@ fn meters_changed(prev: &MeterSnapshot, next: &MeterSnapshot) -> bool {
             .any(|(p, n)| p.mix_id != n.mix_id || reading_changed(&p.reading, &n.reading))
 }
 
-/// Jitter-buffer pre-fill & smooth drift controller for asynchronous USB capture clocks.
+/// Jitter-buffer pre-fill & click-free fractional ASRC drift controller for asynchronous
+/// USB capture & software loopback clocks.
 #[cfg(any(windows, test))]
 struct JitterQueue {
     l: std::collections::VecDeque<f32>,
     r: std::collections::VecDeque<f32>,
     primed: bool,
+    had_underrun: bool,
+    /// Last popped input sample (coordinate `0.0`); `l[0]/r[0]` sits at coordinate `1.0`.
+    prev_l: f32,
+    prev_r: f32,
+    /// Fractional interpolation offset in `[0.0, 1.0)`. `0.0` emits exact `prev`.
+    phase: f64,
+    /// Exponentially smoothed queue depth so 10 ms capture packet bursts never trigger pitch wobble.
+    avg_len: f32,
+    /// Last emitted output sample (used for smooth underrun decay and click-free fade-in).
     last_l: f32,
     last_r: f32,
+    /// Remaining samples in the 32-sample smooth crossfade after recovering from an underrun.
+    fade_in_rem: u16,
+    fade_from_l: f32,
+    fade_from_r: f32,
 }
 
 #[cfg(any(windows, test))]
@@ -125,8 +139,16 @@ impl JitterQueue {
             l: std::collections::VecDeque::with_capacity(cap),
             r: std::collections::VecDeque::with_capacity(cap),
             primed: false,
+            had_underrun: false,
+            prev_l: 0.0,
+            prev_r: 0.0,
+            phase: 0.0,
+            avg_len: 0.0,
             last_l: 0.0,
             last_r: 0.0,
+            fade_in_rem: 0,
+            fade_from_l: 0.0,
+            fade_from_r: 0.0,
         }
     }
 
@@ -134,8 +156,16 @@ impl JitterQueue {
         self.l.clear();
         self.r.clear();
         self.primed = false;
+        self.had_underrun = false;
+        self.prev_l = 0.0;
+        self.prev_r = 0.0;
+        self.phase = 0.0;
+        self.avg_len = 0.0;
         self.last_l = 0.0;
         self.last_r = 0.0;
+        self.fade_in_rem = 0;
+        self.fade_from_l = 0.0;
+        self.fade_from_r = 0.0;
     }
 
     #[inline]
@@ -151,16 +181,18 @@ impl JitterQueue {
         (self.last_l, self.last_r)
     }
 
-    /// Pops `dst_l.len()` frames with ~20 ms pre-fill cushion, smooth underrun decay
-    /// (zero hard zero-stuffing clicks), and 32-sample crossfade trim on fast-clock overflow.
+    /// Pops `dst_l.len()` frames with smooth pre-fill cushion, click-free underrun decay &
+    /// recovery fade-in, continuous fractional ASRC drift control, and 32-sample crossfade
+    /// trim on severe stall overflows.
     #[cfg(test)]
     fn pop_into(&mut self, dst_l: &mut [f32], dst_r: &mut [f32], target: usize) {
         let target = target.max(32);
         self.pop_into_with_limit(dst_l, dst_r, target, target.saturating_mul(3));
     }
 
-    /// Configurable-cushion variant used by low-latency mic monitoring (Karaoke / Anti-Feedback)
-    /// to bypass the 20 ms / 60 ms USB cushion down to ~4 ms / ~8 ms while staying click-free.
+    /// Configurable-cushion variant used by USB mics, software loopbacks, and low-latency
+    /// karaoke monitoring. Zero raw sample drops: normal clock drift is absorbed via smooth
+    /// fractional linear interpolation (±0.5% max) with a bit-exact unity deadband.
     fn pop_into_with_limit(
         &mut self,
         dst_l: &mut [f32],
@@ -168,9 +200,13 @@ impl JitterQueue {
         target: usize,
         overflow_limit: usize,
     ) {
+        let n = dst_l.len().min(dst_r.len());
+        if n == 0 {
+            return;
+        }
         let target = target.max(32);
-        let overflow_limit = overflow_limit.max(target.saturating_add(dst_l.len()));
-        let len = self.l.len().min(self.r.len());
+        let overflow_limit = overflow_limit.max(target.saturating_add(n.saturating_mul(2)));
+        let mut len = self.l.len().min(self.r.len());
         if len > overflow_limit {
             let drop_count = len - target;
             let xfade = 32usize.min(target).min(drop_count);
@@ -185,18 +221,24 @@ impl JitterQueue {
             }
             self.l.drain(..drop_count);
             self.r.drain(..drop_count);
-        } else if self.primed && len > target.saturating_add(dst_l.len()) {
-            // Gentle 1-sample drift trim keeps latency anchored at `target` instead of creeping
-            // up to `overflow_limit` when a capture clock runs slightly faster than primary.
-            let _ = self.l.pop_front();
-            let _ = self.r.pop_front();
+            len = self.l.len().min(self.r.len());
+            self.avg_len = len as f32;
+            self.phase = 0.0;
         }
 
         if !self.primed {
-            if self.l.len().min(self.r.len()) >= target {
+            if len >= target {
                 self.primed = true;
+                self.avg_len = len as f32;
+                self.phase = 0.0;
+                if self.had_underrun || self.last_l.abs() > 1e-5 || self.last_r.abs() > 1e-5 {
+                    self.fade_in_rem = 32;
+                    self.fade_from_l = self.last_l;
+                    self.fade_from_r = self.last_r;
+                }
+                self.had_underrun = false;
             } else {
-                for (dl, dr) in dst_l.iter_mut().zip(dst_r.iter_mut()) {
+                for (dl, dr) in dst_l[..n].iter_mut().zip(&mut dst_r[..n]) {
                     let (l, r) = self.decay_step();
                     *dl = l;
                     *dr = r;
@@ -205,21 +247,104 @@ impl JitterQueue {
             }
         }
 
-        for (dl, dr) in dst_l.iter_mut().zip(dst_r.iter_mut()) {
-            match (self.l.pop_front(), self.r.pop_front()) {
-                (Some(sl), Some(sr)) => {
-                    self.last_l = sl;
-                    self.last_r = sr;
-                    *dl = sl;
-                    *dr = sr;
-                }
-                _ => {
-                    self.primed = false;
-                    let (l, r) = self.decay_step();
-                    *dl = l;
-                    *dr = r;
+        // Smooth queue depth so 10 ms loopback packet arrivals do not jitter pitch.
+        self.avg_len = self.avg_len * 0.92 + (len as f32) * 0.08;
+        let deadband = (target / 2).max(n) as f32;
+        let err = self.avg_len - target as f32;
+        let step: f64 = if err > deadband {
+            let excess = f64::from(err - deadband);
+            (1.0 + excess * 0.000_012).clamp(1.000_05, 1.005)
+        } else if err < -deadband {
+            let deficit = f64::from(-deadband - err);
+            (1.0 - deficit * 0.000_012).clamp(0.995, 0.999_95)
+        } else {
+            if self.phase < 1e-4 {
+                self.phase = 0.0;
+            }
+            1.0
+        };
+
+        // Fast bit-exact unity path when clocks match within deadband.
+        if (step - 1.0).abs() < 1e-9 && self.phase == 0.0 && self.fade_in_rem == 0 {
+            for (dl, dr) in dst_l[..n].iter_mut().zip(&mut dst_r[..n]) {
+                match (self.l.pop_front(), self.r.pop_front()) {
+                    (Some(sl), Some(sr)) => {
+                        self.prev_l = sl;
+                        self.prev_r = sr;
+                        self.last_l = sl;
+                        self.last_r = sr;
+                        *dl = sl;
+                        *dr = sr;
+                    }
+                    _ => {
+                        self.primed = false;
+                        self.had_underrun = true;
+                        let (l, r) = self.decay_step();
+                        *dl = l;
+                        *dr = r;
+                    }
                 }
             }
+            return;
+        }
+
+        // Continuous fractional-interpolation ASRC + smooth recovery fade-in.
+        for (dl, dr) in dst_l[..n].iter_mut().zip(&mut dst_r[..n]) {
+            if !self.primed {
+                let (l, r) = self.decay_step();
+                *dl = l;
+                *dr = r;
+                continue;
+            }
+            let mut underran = false;
+            self.phase += step;
+            while self.phase >= 1.0 {
+                match (self.l.pop_front(), self.r.pop_front()) {
+                    (Some(sl), Some(sr)) => {
+                        self.prev_l = sl;
+                        self.prev_r = sr;
+                        self.phase -= 1.0;
+                    }
+                    _ => {
+                        underran = true;
+                        break;
+                    }
+                }
+            }
+            if underran {
+                self.primed = false;
+                self.had_underrun = true;
+                self.phase = 0.0;
+                self.fade_in_rem = 0;
+                let (l, r) = self.decay_step();
+                *dl = l;
+                *dr = r;
+                continue;
+            }
+            let frac = self.phase as f32;
+            let (mut ol, mut or) = if frac > 0.0 {
+                if let (Some(&nl), Some(&nr)) = (self.l.front(), self.r.front()) {
+                    (
+                        self.prev_l + (nl - self.prev_l) * frac,
+                        self.prev_r + (nr - self.prev_r) * frac,
+                    )
+                } else {
+                    (self.prev_l, self.prev_r)
+                }
+            } else {
+                (self.prev_l, self.prev_r)
+            };
+            if self.fade_in_rem > 0 {
+                let done = 32.0 - f32::from(self.fade_in_rem);
+                let t = (done / 32.0).clamp(0.0, 1.0);
+                ol = self.fade_from_l * (1.0 - t) + ol * t;
+                or = self.fade_from_r * (1.0 - t) + or * t;
+                self.fade_in_rem -= 1;
+            }
+            self.last_l = ol;
+            self.last_r = or;
+            *dl = ol;
+            *dr = or;
         }
     }
 }
@@ -1144,21 +1269,22 @@ pub(crate) fn capture_jitter_limits(
         (
             target,
             target
-                .saturating_mul(2)
-                .max(target.saturating_add(frames.saturating_mul(2))),
+                .saturating_mul(3)
+                .max(target.saturating_add(frames.saturating_mul(4))),
         )
     }
 }
 
 /// Tighter `(prefill_target, overflow_limit)` for OS software loopback & per-app loopback streams
-/// (clocked by `audiodg.exe` in crisp ~10 ms packets, unlike jittery external USB mic hardware).
+/// (clocked by `audiodg.exe` in ~10 ms packets: ~15 ms cushion absorbs 10 ms bursts cleanly
+/// without starving or false-tripping overflow trim).
 #[cfg(any(windows, test))]
 pub(crate) fn loopback_jitter_limits(sample_rate: u32, frames: usize) -> (usize, usize) {
     let sr = sample_rate.max(1) as usize;
-    let target = (sr / 100).max(frames); // ~10 ms at 48 kHz (480 frames)
+    let target = (sr / 65).max(frames.saturating_mul(2)); // ~15.4 ms @ 48 kHz (738 frames)
     let limit = target
-        .saturating_mul(2)
-        .max(target.saturating_add(frames.saturating_mul(2)));
+        .saturating_mul(3)
+        .max(target.saturating_add(frames.saturating_mul(4)));
     (target, limit)
 }
 
@@ -1173,8 +1299,9 @@ pub(crate) fn is_software_loopback_source(source: &crate::domain::models::AudioS
     )
 }
 
-/// Target queued padding (in frames) for secondary `PollingShared`/`PollingExclusive` render
-/// endpoints so they never sit permanently jammed at a 30–40 ms full-buffer latency.
+/// Target pre-write hardware padding (in frames) for secondary `PollingShared`/`PollingExclusive`
+/// render endpoints: leaves ~12–18 ms of underrun armor across 10 ms Windows shared-mode wakes
+/// while keeping total latency far below 100% buffer bloat.
 #[cfg(any(windows, test))]
 pub(crate) fn secondary_target_padding(
     sample_rate: u32,
@@ -1182,124 +1309,207 @@ pub(crate) fn secondary_target_padding(
     buffer_size: usize,
 ) -> usize {
     let sr = sample_rate.max(1) as usize;
-    let desired = (sr / 100).max(frames.saturating_mul(2)); // ~10.7 ms @ 48 kHz / 256 buf
-    let max_half = (buffer_size / 2).max(frames.min(buffer_size));
-    desired.min(max_half).max(32.min(buffer_size))
+    let desired = (sr / 58).max(frames.saturating_mul(3)); // ~17.2 ms @ 48 kHz (827 frames)
+    let max_safe = ((buffer_size * 2) / 5).max(frames.min(buffer_size));
+    desired.min(max_safe).max(32.min(buffer_size))
 }
 
-/// Adaptive drift-compensated write plan for a secondary render stream driven by a different
-/// hardware crystal than the primary clocking output.
+/// Click-free continuous fractional-interpolation ASRC pacer for secondary render streams
+/// driven by a different hardware crystal than the primary clocking output.
+///
+/// Replaces raw ±1-sample drops/repeats (audible clicks/static) with smooth variable-rate
+/// linear interpolation across the entire block (±0.5% nominal, bit-exact unity inside deadband)
+/// plus 32-sample crossfade recovery after any underrun or severe OS stall.
 #[cfg(any(windows, test))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct SecondaryWritePlan {
-    /// Smooth-decay silence frames prepended when recovering from a complete underrun (`padding == 0`).
-    pub prepend_decay: usize,
-    /// Leading frames skipped from the incoming block when trimming severe latency spikes.
-    pub skip_head: usize,
-    /// Incoming frames copied from `l[skip_head..skip_head + copy_frames]`.
-    pub copy_frames: usize,
-    /// Extra duplicated tail sample (`0` or `1`) to gently counter a slightly faster secondary clock.
-    pub repeat_tail: usize,
+#[derive(Debug, Clone)]
+pub(crate) struct SecondaryPacer {
+    /// Last raw input sample of the previous block (virtual coordinate `0.0`; new `l[0]` is `1.0`).
+    prev_in_l: f32,
+    prev_in_r: f32,
+    /// Continuous fractional read cursor (`1.0` = exact `l[0]`).
+    read_pos: f64,
+    /// Smoothed resampling step (`1.0` = unity, `< 1.0` expands for fast DAC, `> 1.0` compresses for slow DAC).
+    step: f64,
+    /// Exponentially smoothed wake-boundary hardware padding.
+    avg_padding: f32,
+    avg_initialized: bool,
+    /// Last emitted output sample (used for smooth underrun decay and fade-in recovery).
+    last_out_l: f32,
+    last_out_r: f32,
+    /// Remaining samples in the 32-sample smooth crossfade ramp after underrun/stall recovery.
+    fade_in_rem: u16,
+    fade_from_l: f32,
+    fade_from_r: f32,
 }
 
 #[cfg(any(windows, test))]
-impl SecondaryWritePlan {
-    pub(crate) const fn total_frames(self) -> usize {
-        self.prepend_decay + self.copy_frames + self.repeat_tail
-    }
-}
-
-/// Pure per-block secondary render pacing controller:
-/// - Keeps queue depth anchored near `target_pad` (~10–12 ms) instead of 100% buffer bloat (30–40 ms).
-/// - Uses inaudible +/-1-sample slip compensation across mismatched hardware crystals (e.g. speakers
-///   vs Focusrite USB DAC) so the secondary output never underruns or drops sample bursts.
-/// - Recovers cleanly from complete underruns (`padding == 0`) or severe OS stalls (`padding > max_pad`).
-#[cfg(any(windows, test))]
-pub(crate) fn compute_secondary_write_plan(
-    padding: usize,
-    buffer_size: usize,
-    block_len: usize,
-    target_pad: usize,
-) -> SecondaryWritePlan {
-    let available = buffer_size.saturating_sub(padding);
-    if available == 0 || block_len == 0 {
-        return SecondaryWritePlan {
-            prepend_decay: 0,
-            skip_head: 0,
-            copy_frames: 0,
-            repeat_tail: 0,
-        };
-    }
-
-    let target = target_pad.clamp(32.min(buffer_size), (buffer_size / 2).max(1));
-    let min_pad = (target / 2).max(block_len / 2).min(target);
-    let drift_high = target.saturating_add(block_len);
-    let max_pad = target
-        .saturating_mul(2)
-        .saturating_add(block_len)
-        .min(buffer_size.saturating_sub(block_len / 2).max(drift_high));
-
-    if padding == 0 {
-        // Recover immediately from dry buffer by prepending a short smooth cushion.
-        let want_prepend = target.saturating_sub(block_len);
-        let prepend_decay = want_prepend.min(available.saturating_sub(block_len));
-        let copy_frames = block_len.min(available.saturating_sub(prepend_decay));
-        return SecondaryWritePlan {
-            prepend_decay,
-            skip_head: 0,
-            copy_frames,
-            repeat_tail: 0,
-        };
-    }
-
-    if padding < min_pad {
-        // Secondary clock draining slightly faster than primary: add +1 sample before underrun.
-        if available > block_len {
-            return SecondaryWritePlan {
-                prepend_decay: 0,
-                skip_head: 0,
-                copy_frames: block_len,
-                repeat_tail: 1,
-            };
+impl SecondaryPacer {
+    pub(crate) fn new() -> Self {
+        Self {
+            prev_in_l: 0.0,
+            prev_in_r: 0.0,
+            read_pos: 1.0,
+            step: 1.0,
+            avg_padding: 0.0,
+            avg_initialized: false,
+            last_out_l: 0.0,
+            last_out_r: 0.0,
+            fade_in_rem: 0,
+            fade_from_l: 0.0,
+            fade_from_r: 0.0,
         }
-        return SecondaryWritePlan {
-            prepend_decay: 0,
-            skip_head: 0,
-            copy_frames: block_len.min(available),
-            repeat_tail: 0,
-        };
     }
 
-    if padding > max_pad {
-        // Severe latency spike (e.g. wake from sleep / OS stall): trim up to half a block per wake.
-        let excess = padding.saturating_sub(target);
-        let max_trim = (block_len / 2).max(1).min(block_len.saturating_sub(1));
-        let skip_head = excess.min(max_trim);
-        let copy_frames = block_len.saturating_sub(skip_head).min(available);
-        return SecondaryWritePlan {
-            prepend_decay: 0,
-            skip_head,
-            copy_frames,
-            repeat_tail: 0,
-        };
-    }
+    /// Resamples/paces one stereo block into `out_l`/`out_r` without heap allocation (once primed).
+    /// Pass `update_clock = true` on the first sub-block of each primary WASAPI wake so splitting a
+    /// 10 ms wake into sub-blocks (`256 + 224`) does not introduce artificial padding sawtooth.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn pace_block(
+        &mut self,
+        l: &[f32],
+        r: &[f32],
+        padding: usize,
+        buffer_size: usize,
+        target_pad: usize,
+        update_clock: bool,
+        out_l: &mut Vec<f32>,
+        out_r: &mut Vec<f32>,
+    ) {
+        out_l.clear();
+        out_r.clear();
+        let block_len = l.len().min(r.len());
+        let available = buffer_size.saturating_sub(padding);
+        if block_len == 0 {
+            return;
+        }
+        if available == 0 {
+            self.prev_in_l = l[block_len - 1];
+            self.prev_in_r = r[block_len - 1];
+            self.read_pos = 1.0;
+            self.fade_in_rem = 32;
+            self.fade_from_l = self.last_out_l;
+            self.fade_from_r = self.last_out_r;
+            return;
+        }
 
-    if padding > drift_high && block_len > 1 {
-        // Secondary clock draining slightly slower than primary: drop 1 sample to glide back to target.
-        let copy_frames = (block_len - 1).min(available);
-        return SecondaryWritePlan {
-            prepend_decay: 0,
-            skip_head: 0,
-            copy_frames,
-            repeat_tail: 0,
-        };
-    }
+        let target = target_pad.clamp(32.min(buffer_size), (buffer_size / 2).max(1));
 
-    SecondaryWritePlan {
-        prepend_decay: 0,
-        skip_head: 0,
-        copy_frames: block_len.min(available),
-        repeat_tail: 0,
+        // 1. Hardware underrun (`padding == 0`): prepend smooth decay cushion and fade audio back in.
+        if padding == 0 {
+            let want_prepend = target.saturating_sub(block_len);
+            let prepend_decay = want_prepend.min(available.saturating_sub(block_len));
+            for _ in 0..prepend_decay {
+                self.last_out_l *= 0.92;
+                self.last_out_r *= 0.92;
+                if self.last_out_l.abs() < 1e-6 {
+                    self.last_out_l = 0.0;
+                }
+                if self.last_out_r.abs() < 1e-6 {
+                    self.last_out_r = 0.0;
+                }
+                out_l.push(self.last_out_l);
+                out_r.push(self.last_out_r);
+            }
+            self.read_pos = 1.0;
+            self.step = 1.0;
+            self.avg_padding = target as f32;
+            self.avg_initialized = true;
+            self.fade_in_rem = 32;
+            self.fade_from_l = self.last_out_l;
+            self.fade_from_r = self.last_out_r;
+        } else if update_clock {
+            if !self.avg_initialized {
+                self.avg_padding = padding as f32;
+                self.avg_initialized = true;
+            } else {
+                self.avg_padding = self.avg_padding * 0.88 + (padding as f32) * 0.12;
+            }
+            let deadband = (target / 3).max(128) as f32;
+            let err = self.avg_padding - target as f32;
+            let urgent_low = target / 3;
+            let urgent_high = (buffer_size.saturating_mul(3)) / 4;
+            let target_step: f64 = if padding < urgent_low {
+                // Fast secondary DAC approaching underrun: gently expand output smoothly.
+                0.992
+            } else if padding > urgent_high {
+                // Severe latency buildup (OS stall / slow DAC): smoothly compress without hard drops.
+                1.015
+            } else if err > deadband {
+                (1.0 + f64::from(err - deadband) * 0.000_012).clamp(1.000_05, 1.005)
+            } else if err < -deadband {
+                (1.0 - f64::from(-deadband - err) * 0.000_012).clamp(0.995, 0.999_95)
+            } else {
+                1.0
+            };
+            self.step = self.step * 0.75 + target_step * 0.25;
+            if target_step == 1.0 && (self.step - 1.0).abs() < 5e-5 {
+                self.step = 1.0;
+                if (self.read_pos - 1.0).abs() < 1e-4 {
+                    self.read_pos = 1.0;
+                }
+            }
+        }
+
+        let remaining_avail = available.saturating_sub(out_l.len());
+        // Fast bit-exact unity path when clocks are locked within deadband.
+        if (self.step - 1.0).abs() < 1e-9
+            && (self.read_pos - 1.0).abs() < 1e-9
+            && self.fade_in_rem == 0
+            && remaining_avail >= block_len
+        {
+            out_l.extend_from_slice(&l[..block_len]);
+            out_r.extend_from_slice(&r[..block_len]);
+            self.prev_in_l = l[block_len - 1];
+            self.prev_in_r = r[block_len - 1];
+            self.last_out_l = self.prev_in_l;
+            self.last_out_r = self.prev_in_r;
+            return;
+        }
+
+        // Continuous fractional linear interpolation across `[prev_in, l[0..block_len]]`.
+        let end_pos = block_len as f64;
+        while self.read_pos <= end_pos && out_l.len() < available {
+            let p = self.read_pos;
+            let (mut ol, mut or) = if p <= 0.0 {
+                (self.prev_in_l, self.prev_in_r)
+            } else if p >= end_pos {
+                (l[block_len - 1], r[block_len - 1])
+            } else {
+                let i0 = p.floor() as usize;
+                let frac = (p - i0 as f64) as f32;
+                let (s0l, s0r) = if i0 == 0 {
+                    (self.prev_in_l, self.prev_in_r)
+                } else {
+                    (l[i0 - 1], r[i0 - 1])
+                };
+                let (s1l, s1r) = (l[i0], r[i0]);
+                (s0l + (s1l - s0l) * frac, s0r + (s1r - s0r) * frac)
+            };
+            if self.fade_in_rem > 0 {
+                let done = 32.0 - f32::from(self.fade_in_rem);
+                let t = (done / 32.0).clamp(0.0, 1.0);
+                ol = self.fade_from_l * (1.0 - t) + ol * t;
+                or = self.fade_from_r * (1.0 - t) + or * t;
+                self.fade_in_rem -= 1;
+            }
+            out_l.push(ol);
+            out_r.push(or);
+            self.last_out_l = ol;
+            self.last_out_r = or;
+            self.read_pos += self.step;
+        }
+
+        if self.read_pos <= end_pos {
+            // Ran out of WASAPI free space mid-block (severe stall): resync cleanly with fade-in.
+            self.read_pos = 1.0;
+            self.fade_in_rem = 32;
+            self.fade_from_l = self.last_out_l;
+            self.fade_from_r = self.last_out_r;
+        } else {
+            self.read_pos = (self.read_pos - end_pos).clamp(0.0, 2.0);
+        }
+        self.prev_in_l = l[block_len - 1];
+        self.prev_in_r = r[block_len - 1];
     }
 }
 /// How often unresolved sources/outputs are retried and app PIDs re-checked.
@@ -1408,12 +1618,6 @@ pub(crate) fn interleave_format(buf: &mut Vec<u8>, l: &[f32], r: &[f32], fmt: Re
     interleave_format_append(buf, l, r, fmt);
 }
 
-#[cfg(any(windows, test))]
-#[inline]
-fn interleave_single_frame(buf: &mut Vec<u8>, l: f32, r: f32, fmt: RenderWireFormat) {
-    interleave_format_append(buf, &[l], &[r], fmt);
-}
-
 #[cfg(windows)]
 struct RenderStream {
     device_id: String,
@@ -1423,8 +1627,7 @@ struct RenderStream {
     exclusive: bool,
     buffer_size_frames: usize,
     target_padding_frames: usize,
-    last_l: f32,
-    last_r: f32,
+    pacer: SecondaryPacer,
 }
 
 #[cfg(windows)]
@@ -1448,8 +1651,7 @@ impl RenderStream {
             exclusive: false,
             buffer_size_frames,
             target_padding_frames: buffer_size_frames / 2,
-            last_l: 0.0,
-            last_r: 0.0,
+            pacer: SecondaryPacer::new(),
         })
     }
 
@@ -1514,11 +1716,11 @@ impl RenderStream {
                 } else {
                     let buf_hns = client
                         .calculate_aligned_period_near(
-                            (desired_hns * 4).max(300_000).max(period_hns),
+                            (desired_hns * 8).max(400_000).max(period_hns * 4),
                             Some(128),
                             &negotiated,
                         )
-                        .unwrap_or(period_hns.max(300_000));
+                        .unwrap_or(period_hns.max(400_000));
                     StreamMode::PollingExclusive {
                         buffer_duration_hns: buf_hns,
                         period_hns,
@@ -1538,8 +1740,7 @@ impl RenderStream {
                             exclusive: true,
                             buffer_size_frames,
                             target_padding_frames: buffer_size_frames / 2,
-                            last_l: 0.0,
-                            last_r: 0.0,
+                            pacer: SecondaryPacer::new(),
                         });
                     }
                     Err(e) => {
@@ -1581,48 +1782,33 @@ impl RenderStream {
         self.client.start_stream()
     }
 
-    /// Adaptive drift-compensated write for secondary render streams: keeps latency anchored at
-    /// `target_padding_frames` (~10–12 ms) and absorbs crystal drift across mismatched DACs with
-    /// inaudible +/-1-sample slip so secondary outputs neither underrun nor accumulate lag.
+    /// Click-free fractional-ASRC write for secondary render streams: absorbs crystal drift
+    /// across mismatched DACs with continuous linear interpolation (zero raw sample drops/repeats).
     fn write_paced(
         &mut self,
         l: &[f32],
         r: &[f32],
+        update_clock: bool,
+        scratch_l: &mut Vec<f32>,
+        scratch_r: &mut Vec<f32>,
         buf: &mut Vec<u8>,
     ) -> std::result::Result<(), wasapi::WasapiError> {
         let padding = self.client.get_current_padding()? as usize;
-        let block_len = l.len().min(r.len());
-        let plan = compute_secondary_write_plan(
+        self.pacer.pace_block(
+            l,
+            r,
             padding,
             self.buffer_size_frames,
-            block_len,
             self.target_padding_frames,
+            update_clock,
+            scratch_l,
+            scratch_r,
         );
-        if plan.total_frames() == 0 {
+        if scratch_l.is_empty() {
             return Ok(());
         }
         buf.clear();
-        for _ in 0..plan.prepend_decay {
-            self.last_l *= 0.92;
-            self.last_r *= 0.92;
-            if self.last_l.abs() < 1e-6 {
-                self.last_l = 0.0;
-            }
-            if self.last_r.abs() < 1e-6 {
-                self.last_r = 0.0;
-            }
-            interleave_single_frame(buf, self.last_l, self.last_r, self.wire_format);
-        }
-        if plan.copy_frames > 0 {
-            let start = plan.skip_head;
-            let end = start + plan.copy_frames;
-            interleave_format_append(buf, &l[start..end], &r[start..end], self.wire_format);
-            self.last_l = l[end - 1];
-            self.last_r = r[end - 1];
-        }
-        for _ in 0..plan.repeat_tail {
-            interleave_single_frame(buf, self.last_l, self.last_r, self.wire_format);
-        }
+        interleave_format_append(buf, scratch_l, scratch_r, self.wire_format);
         self.render.write_to_device(buf, None)
     }
 }
@@ -2010,14 +2196,15 @@ fn open_output(
             let target_pad =
                 secondary_target_padding(ctx.sample_rate, ctx.frames, stream.buffer_size_frames);
             stream.target_padding_frames = target_pad;
-            if stream.start_with_prefill(Some(target_pad)).is_ok() {
+            let prefill = (target_pad + ctx.frames).min((stream.buffer_size_frames * 3) / 4);
+            if stream.start_with_prefill(Some(prefill)).is_ok() {
                 return (Some(stream), true);
             }
         }
     }
     let mode = wasapi::StreamMode::PollingShared {
         autoconvert: true,
-        buffer_duration_hns: (ctx.buffer_hns * 4).max(200_000),
+        buffer_duration_hns: (ctx.buffer_hns * 8).max(400_000),
     };
     let stream = RenderStream::open_shared(&device, &ctx.format, mode)
         .ok()
@@ -2025,7 +2212,8 @@ fn open_output(
             let target_pad =
                 secondary_target_padding(ctx.sample_rate, ctx.frames, s.buffer_size_frames);
             s.target_padding_frames = target_pad;
-            s.start_with_prefill(Some(target_pad)).ok().map(|()| s)
+            let prefill = (target_pad + ctx.frames).min((s.buffer_size_frames * 3) / 4);
+            s.start_with_prefill(Some(prefill)).ok().map(|()| s)
         });
     (stream, device_is_virtual)
 }
@@ -2384,7 +2572,10 @@ fn run_stream(
     let mut stream_r = vec![0.0f32; frames];
     let silent_buf = vec![0.0f32; frames];
     // Pre-sized for worst-case underrun cushion + full stereo block: zero RT reallocations.
-    let mut byte_buf: Vec<u8> = Vec::with_capacity((frames * 4).max(2_048) * 8);
+    let sec_cap = (frames * 4).max(2_048);
+    let mut sec_out_l: Vec<f32> = Vec::with_capacity(sec_cap);
+    let mut sec_out_r: Vec<f32> = Vec::with_capacity(sec_cap);
+    let mut byte_buf: Vec<u8> = Vec::with_capacity(sec_cap * 8);
     let init_primary_frames = primary.buffer_size_frames.max(frames);
     let mut primary_byte_buf: Vec<u8> = Vec::with_capacity(init_primary_frames * 8);
     // Pre-allocated meter snapshot scratch reused across ~30 Hz publishes (zero per-block allocs).
@@ -2398,7 +2589,9 @@ fn run_stream(
         master_spectrum: SpectrumData::default(),
         selected_spectrum: SpectrumData::default(),
     };
-    let publish_interval_samples = (sr as usize / 30).max(frames);
+    // Publish at ~60 Hz (768 samples = 16.0 ms @ 48 kHz / 256 frames) while audio is moving,
+    // staying strictly zero-wakeup when silent via `send_if_modified`.
+    let publish_interval_samples = (sr as usize / 65).max(frames);
     let mut publish_samples = 0usize;
 
     loop {
@@ -2542,7 +2735,9 @@ fn run_stream(
         primary_byte_buf.clear();
         let mut written = 0usize;
         let has_meter_subs = meter_tx.receiver_count() > 0;
-        let spectrum_hop = has_meter_subs.then_some(1_024);
+        // 75% overlapping Hann FFT (512-sample hop on 2048-pt FFT = 10.7 ms @ 48 kHz) eliminates
+        // window-edge amplitude modulation flicker.
+        let spectrum_hop = has_meter_subs.then_some(512);
         while written < available {
             if stop.load(Ordering::SeqCst) {
                 break;
@@ -2625,7 +2820,17 @@ fn run_stream(
                         },
                     },
                 };
-                if stream.write_paced(l, r, &mut byte_buf).is_err() {
+                if stream
+                    .write_paced(
+                        l,
+                        r,
+                        written == 0,
+                        &mut sec_out_l,
+                        &mut sec_out_r,
+                        &mut byte_buf,
+                    )
+                    .is_err()
+                {
                     o.stream = None;
                     monitor_spec_dirty = true;
                 }
@@ -2889,14 +3094,14 @@ mod tests {
         assert!(!meters_changed(&silent, &make(300, -61.5, false, 0.0)));
         assert!(!meters_changed(&silent, &make(350, -59.9, false, 0.0)));
         assert!(meters_changed(&silent, &make(400, -59.7, false, 0.0)));
-        // Sub-floor spectrum noise (< -64 dBFS) or < 1.0 dB jitter stays suppressed.
+        // Sub-floor spectrum noise (< -64 dBFS) or < 0.30 dB jitter stays suppressed.
         let mut spec_subfloor = silent.clone();
         spec_subfloor.master_spectrum.bands_db[10] = -65.0;
         assert!(!meters_changed(&silent, &spec_subfloor));
         let mut spec_tiny = silent.clone();
-        spec_tiny.master_spectrum.bands_db[10] = -63.5;
+        spec_tiny.master_spectrum.bands_db[10] = -63.8;
         assert!(!meters_changed(&silent, &spec_tiny));
-        // Visible spectrum movement (>= 1.0 dB above -64 dBFS) fires immediately.
+        // Visible spectrum movement (>= 0.30 dB above -64 dBFS) fires immediately.
         let mut spec_visible = silent.clone();
         spec_visible.selected_spectrum.bands_db[18] = -20.0;
         assert!(meters_changed(&silent, &spec_visible));
@@ -3293,46 +3498,117 @@ mod tests {
     }
 
     #[test]
-    fn secondary_write_plan_paces_crystal_drift_and_caps_latency() {
-        let buf = 1_440; // 30 ms @ 48 kHz
+    fn secondary_pacer_absorbs_crystal_drift_smoothly_without_step_clicks() {
+        let buf = 2_048; // ~42.7 ms @ 48 kHz
         let block = 256;
         let target = secondary_target_padding(48_000, block, buf);
-        assert_eq!(target, 512, "target padding should anchor near ~10.7 ms");
+        assert!(
+            target >= 720 && target <= buf / 2,
+            "target padding should give solid >10 ms wake armor inside 42 ms buffer, got {target}"
+        );
 
-        // Sweet spot (padding == target): exact passthrough, zero slip.
-        let steady = compute_secondary_write_plan(target, buf, block, target);
-        assert_eq!(steady.prepend_decay, 0);
-        assert_eq!(steady.skip_head, 0);
-        assert_eq!(steady.copy_frames, block);
-        assert_eq!(steady.repeat_tail, 0);
+        let mut pacer = SecondaryPacer::new();
+        let mut out_l = Vec::with_capacity(2_048);
+        let mut out_r = Vec::with_capacity(2_048);
 
-        // Complete underrun (padding == 0): prepends smooth cushion so DAC immediately recovers headroom.
-        let dry = compute_secondary_write_plan(0, buf, block, target);
-        assert_eq!(dry.prepend_decay, target - block);
-        assert_eq!(dry.copy_frames, block);
-        assert!(dry.total_frames() <= buf);
+        // 1. Steady state inside deadband: 100% bit-exact unity passthrough.
+        let sine = |start: usize, len: usize| -> Vec<f32> {
+            (0..len)
+                .map(|k| {
+                    (2.0 * std::f32::consts::PI * 1_500.0 * (start + k) as f32 / 48_000.0).sin()
+                        * 0.6
+                })
+                .collect()
+        };
+        let b0 = sine(0, block);
+        pacer.pace_block(&b0, &b0, target, buf, target, true, &mut out_l, &mut out_r);
+        assert_eq!(out_l, b0, "steady state inside deadband must be bit-exact");
 
-        // Fast secondary crystal (padding dipping below min_pad): slips +1 sample before underrun.
-        let fast = compute_secondary_write_plan(120, buf, block, target);
-        assert_eq!(fast.prepend_decay, 0);
-        assert_eq!(fast.copy_frames, block);
-        assert_eq!(fast.repeat_tail, 1);
+        // 2. Fast secondary DAC (low padding) + slow secondary DAC (high padding):
+        //    output count adapts smoothly with ZERO step-discontinuity clicks across 80 blocks!
+        let mut prev_sample = *out_l.last().unwrap();
+        let max_expected_step = 0.6 * (2.0 * std::f32::consts::PI * 1_500.0 / 48_000.0) * 1.15;
+        let mut expanded_total = 0usize;
+        for blk in 1..40 {
+            let sig = sine(blk * block, block);
+            // Simulate fast DAC draining below target - deadband.
+            pacer.pace_block(
+                &sig,
+                &sig,
+                target / 4,
+                buf,
+                target,
+                true,
+                &mut out_l,
+                &mut out_r,
+            );
+            expanded_total += out_l.len();
+            for &s in &out_l {
+                assert!(
+                    (s - prev_sample).abs() <= max_expected_step,
+                    "fast-clock ASRC step click detected: {} -> {} (diff {})",
+                    prev_sample,
+                    s,
+                    (s - prev_sample).abs()
+                );
+                prev_sample = s;
+            }
+        }
+        assert!(
+            expanded_total > 39 * block,
+            "fast-clock pacer must smoothly produce extra frames ({expanded_total} vs {})",
+            39 * block
+        );
 
-        // Slow secondary crystal (padding drifting past target + block): drops 1 sample gently.
-        let slow = compute_secondary_write_plan(target + block + 32, buf, block, target);
-        assert_eq!(slow.prepend_decay, 0);
-        assert_eq!(slow.skip_head, 0);
-        assert_eq!(slow.copy_frames, block - 1);
-        assert_eq!(slow.repeat_tail, 0);
+        let mut compressed_total = 0usize;
+        for blk in 40..80 {
+            let sig = sine(blk * block, block);
+            // Simulate slow DAC piling up near 80% buffer.
+            pacer.pace_block(
+                &sig,
+                &sig,
+                (buf * 4) / 5,
+                buf,
+                target,
+                true,
+                &mut out_l,
+                &mut out_r,
+            );
+            compressed_total += out_l.len();
+            for &s in &out_l {
+                assert!(
+                    (s - prev_sample).abs() <= max_expected_step,
+                    "slow-clock ASRC step click detected: {} -> {} (diff {})",
+                    prev_sample,
+                    s,
+                    (s - prev_sample).abs()
+                );
+                prev_sample = s;
+            }
+        }
+        assert!(
+            compressed_total < 40 * block,
+            "slow-clock pacer must smoothly compress frames ({compressed_total} vs {})",
+            40 * block
+        );
 
-        // Severe OS stall spike (padding near full): trims aggressively while never overflowing available.
-        let full = compute_secondary_write_plan(buf - 100, buf, block, target);
-        assert!(full.skip_head > 0);
-        assert!(full.total_frames() <= 100);
+        // 3. Complete underrun (`padding == 0`): prepends smooth decay AND fades audio back in click-free.
+        let b80 = sine(80 * block, block);
+        pacer.pace_block(&b80, &b80, 0, buf, target, true, &mut out_l, &mut out_r);
+        assert!(out_l.len() > block && out_l.len() <= buf);
+        for &s in &out_l {
+            assert!(
+                (s - prev_sample).abs() <= max_expected_step.max(0.15),
+                "underrun recovery click detected: {} -> {}",
+                prev_sample,
+                s
+            );
+            prev_sample = s;
+        }
     }
 
     #[test]
-    fn loopback_jitter_limits_tighter_than_usb_mic_and_drift_trims_gently() {
+    fn loopback_jitter_limits_tighter_than_usb_mic_and_asrc_eliminates_clicks() {
         let (usb_target, usb_limit) = capture_jitter_limits(48_000, 256, false);
         let (loop_target, loop_limit) = loopback_jitter_limits(48_000, 256);
         assert!(
@@ -3346,29 +3622,44 @@ mod tests {
             &crate::domain::models::AudioSource::DefaultInput
         ));
 
-        // Primed JitterQueue slightly above `target + block` trims 1 sample per block gently.
+        // Simulate a capture clock running 0.25% faster than render on a 2 kHz sine wave:
+        // JitterQueue must absorb drift via smooth fractional ASRC with zero step clicks.
         let mut q = JitterQueue::with_capacity(4_096);
-        let target = 64;
-        let limit = 256;
-        let mut out_l = [0.0f32; 32];
-        let mut out_r = [0.0f32; 32];
-        for i in 0..120 {
-            q.l.push_back(i as f32);
-            q.r.push_back(i as f32);
+        let target = 256;
+        let limit = 1_024;
+        let mut out_l = [0.0f32; 64];
+        let mut out_r = [0.0f32; 64];
+        let mut sample_idx = 0usize;
+        let push_sine = |q: &mut JitterQueue, count: usize, idx: &mut usize| {
+            for _ in 0..count {
+                let v = (2.0 * std::f32::consts::PI * 2_000.0 * *idx as f32 / 48_000.0).sin() * 0.7;
+                q.l.push_back(v);
+                q.r.push_back(v);
+                *idx += 1;
+            }
+        };
+        push_sine(&mut q, target + 220, &mut sample_idx);
+        let max_step = 0.7 * (2.0 * std::f32::consts::PI * 2_000.0 / 48_000.0) * 1.15;
+        let mut prev: Option<f32> = None;
+        for blk in 0..80 {
+            // Fast capture: push 64 samples plus 1 extra every 5th block (~0.3% fast).
+            push_sine(&mut q, if blk % 5 == 0 { 65 } else { 64 }, &mut sample_idx);
+            q.pop_into_with_limit(&mut out_l, &mut out_r, target, limit);
+            for &s in &out_l {
+                if let Some(p) = prev {
+                    assert!(
+                        (s - p).abs() <= max_step,
+                        "JitterQueue ASRC step click on fast capture: {p} -> {s} (diff {})",
+                        (s - p).abs()
+                    );
+                }
+                prev = Some(s);
+            }
         }
-        q.pop_into_with_limit(&mut out_l, &mut out_r, target, limit);
-        assert!(q.primed);
-        assert_eq!(q.l.len(), 88); // first priming block pops 32 without drift trim
-                                   // Push 32 more -> len = 120 (> target + 32 = 96), already primed -> trims 1 + pops 32.
-        for i in 0..32 {
-            q.l.push_back(i as f32);
-            q.r.push_back(i as f32);
-        }
-        q.pop_into_with_limit(&mut out_l, &mut out_r, target, limit);
-        assert_eq!(
-            q.l.len(),
-            87,
-            "primed queue above target+block must gently shed 1 sample per block"
+        assert!(
+            q.l.len() < limit,
+            "ASRC drift compensation must stabilize queue well below overflow_limit (got {})",
+            q.l.len()
         );
     }
 }
