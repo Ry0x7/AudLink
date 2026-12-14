@@ -168,6 +168,7 @@ export function formatClockSec(totalSec) {
   return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
 }
 
+export const SUPPORT_SPONSORS_URL = "https://github.com/sponsors/Ry0x7";
 export const SUPPORT_KOFI_URL = "https://ko-fi.com/ry0x7";
 export const SUPPORT_POPUP_STORAGE_KEY = "audlink.supportPopup.v1";
 export const SUPPORT_POPUP_DELAY_MS = 25_000;
@@ -213,14 +214,14 @@ export function shouldShowSupportPopup(state, nowMs = Date.now()) {
 }
 
 /**
- * Computes the next Ko-fi popup preference state after user action ("later" | "close" | "kofi" | "never").
+ * Computes the next support popup preference state after user action ("later" | "close" | "sponsors" | "kofi" | "never").
  */
 export function applySupportPopupAction(_state, action, nowMs = Date.now()) {
   const safeNow = Number.isFinite(nowMs) ? nowMs : Date.now();
   if (action === "never") {
     return { dismissedForever: true, snoozedUntil: 0 };
   }
-  if (action === "kofi") {
+  if (action === "sponsors" || action === "kofi") {
     return { dismissedForever: false, snoozedUntil: safeNow + SUPPORT_POPUP_THANKED_MS };
   }
   return { dismissedForever: false, snoozedUntil: safeNow + SUPPORT_POPUP_SNOOZE_MS };
@@ -693,9 +694,11 @@ function initSupportPopup(appState) {
   const popup = document.getElementById("support-popup");
   if (!popup) return;
 
+  const navSupportBtn = document.getElementById("nav-support-btn");
   const btnClose = document.getElementById("support-popup-close");
   const btnLater = document.getElementById("support-popup-later");
   const btnNever = document.getElementById("support-popup-never");
+  const btnSponsors = document.getElementById("support-popup-sponsors");
   const btnKofi = document.getElementById("support-popup-kofi");
   const consoleFrame = document.getElementById("console-frame");
   const installSection = document.getElementById("install");
@@ -725,10 +728,6 @@ function initSupportPopup(appState) {
   }
 
   let currentState = readState();
-  if (!previewMode && !shouldShowSupportPopup(currentState, Date.now())) {
-    return;
-  }
-
   let timerId = 0;
   let shown = false;
   let closedThisSession = false;
@@ -760,13 +759,20 @@ function initSupportPopup(appState) {
     }
   };
 
-  const openPopup = () => {
-    if (shown || closedThisSession) return;
+  const syncAriaExpanded = (expanded) => {
+    if (navSupportBtn) {
+      navSupportBtn.setAttribute("aria-expanded", String(expanded));
+    }
+  };
+
+  const openPopup = ({ force = false, immediate = false } = {}) => {
+    if (!force && (shown || closedThisSession)) return;
     shown = true;
     clearPendingTimer();
     cleanupEngagementWatchers();
     popup.hidden = false;
-    if (previewMode || appState.reducedMotion) {
+    syncAriaExpanded(true);
+    if (immediate || previewMode || appState.reducedMotion) {
       popup.classList.add("is-open");
     } else {
       window.requestAnimationFrame(() => {
@@ -775,14 +781,19 @@ function initSupportPopup(appState) {
     }
   };
 
+  const hidePopupWithoutSaving = () => {
+    popup.classList.remove("is-open");
+    popup.hidden = true;
+    syncAriaExpanded(false);
+  };
+
   const dismissPopup = (action) => {
     clearPendingTimer();
     cleanupEngagementWatchers();
     closedThisSession = true;
     currentState = applySupportPopupAction(currentState, action, Date.now());
     writeState(currentState);
-    popup.classList.remove("is-open");
-    popup.hidden = true;
+    hidePopupWithoutSaving();
   };
 
   const targetDelayMs = () =>
@@ -823,7 +834,19 @@ function initSupportPopup(appState) {
   if (btnClose) btnClose.addEventListener("click", () => dismissPopup("close"));
   if (btnLater) btnLater.addEventListener("click", () => dismissPopup("later"));
   if (btnNever) btnNever.addEventListener("click", () => dismissPopup("never"));
+  if (btnSponsors) btnSponsors.addEventListener("click", () => dismissPopup("sponsors"));
   if (btnKofi) btnKofi.addEventListener("click", () => dismissPopup("kofi"));
+
+  if (navSupportBtn) {
+    navSupportBtn.addEventListener("click", (ev) => {
+      ev.preventDefault();
+      if (!popup.hidden) {
+        hidePopupWithoutSaving();
+      } else {
+        openPopup({ force: true, immediate: appState.reducedMotion });
+      }
+    });
+  }
 
   document.addEventListener("keydown", (ev) => {
     if (ev.key === "Escape" && !popup.hidden) {
@@ -832,7 +855,11 @@ function initSupportPopup(appState) {
   });
 
   if (previewMode) {
-    openPopup();
+    openPopup({ force: true, immediate: true });
+    return;
+  }
+
+  if (!shouldShowSupportPopup(currentState, Date.now())) {
     return;
   }
 

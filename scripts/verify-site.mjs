@@ -65,6 +65,7 @@ const {
   computeStageWeights,
   resolveMatrixCellState,
   formatClockSec,
+  SUPPORT_SPONSORS_URL,
   SUPPORT_KOFI_URL,
   SUPPORT_POPUP_STORAGE_KEY,
   SUPPORT_POPUP_DELAY_MS,
@@ -115,7 +116,8 @@ assert.equal(formatClockSec(65), "01:05");
 assert.equal(formatClockSec(-5), "00:00");
 assert.equal(formatClockSec(Number.NaN), "00:00");
 
-// Ko-fi Support Popup unit tests
+// Dual Support Popup unit tests (GitHub Sponsors + Ko-fi)
+assert.equal(SUPPORT_SPONSORS_URL, "https://github.com/sponsors/Ry0x7");
 assert.equal(SUPPORT_KOFI_URL, "https://ko-fi.com/ry0x7");
 assert.equal(SUPPORT_POPUP_STORAGE_KEY, "audlink.supportPopup.v1");
 assert.equal(SUPPORT_POPUP_DELAY_MS, 25_000);
@@ -165,6 +167,15 @@ assert.equal(shouldShowSupportPopup(thankedState, now + SUPPORT_POPUP_SNOOZE_MS)
 assert.equal(shouldShowSupportPopup(thankedState, now + SUPPORT_POPUP_THANKED_MS - 1), false);
 assert.equal(shouldShowSupportPopup(thankedState, now + SUPPORT_POPUP_THANKED_MS), true);
 
+const thankedSponsors = applySupportPopupAction(initialState, "sponsors", now);
+assert.deepEqual(thankedSponsors, {
+  dismissedForever: false,
+  snoozedUntil: now + SUPPORT_POPUP_THANKED_MS,
+});
+assert.equal(shouldShowSupportPopup(thankedSponsors, now + SUPPORT_POPUP_SNOOZE_MS), false);
+assert.equal(shouldShowSupportPopup(thankedSponsors, now + SUPPORT_POPUP_THANKED_MS - 1), false);
+assert.equal(shouldShowSupportPopup(thankedSponsors, now + SUPPORT_POPUP_THANKED_MS), true);
+
 const neverState = applySupportPopupAction(initialState, "never", now);
 assert.deepEqual(neverState, { dismissedForever: true, snoozedUntil: 0 });
 assert.equal(shouldShowSupportPopup(neverState, now), false);
@@ -184,11 +195,16 @@ const navActionsMatch = indexHtml.match(/<div class="nav-actions">([\s\S]*?)<\/d
 assert.ok(navActionsMatch, "site/index.html must contain .nav-actions");
 const navSupportTag = navActionsMatch[1].match(/<a[^>]*id="nav-support-btn"[^>]*>/);
 assert.ok(navSupportTag, ".nav-actions must contain #nav-support-btn");
-assert.match(navSupportTag[0], /href="https:\/\/ko-fi\.com\/ry0x7"/);
-assert.match(navSupportTag[0], /rel="noopener noreferrer"/);
+assert.match(navSupportTag[0], /href="#sponsor"/);
+assert.match(navSupportTag[0], /aria-controls="support-popup"/);
 
 const mobileNavMatch = indexHtml.match(/<div class="mobile-nav" id="mobile-nav" hidden>([\s\S]*?)<\/div>\s*<\/header>/);
 assert.ok(mobileNavMatch, "site/index.html must contain #mobile-nav");
+assert.match(
+  mobileNavMatch[1],
+  /href="https:\/\/github\.com\/sponsors\/Ry0x7"/,
+  "#mobile-nav must include GitHub Sponsors link",
+);
 assert.match(
   mobileNavMatch[1],
   /href="https:\/\/ko-fi\.com\/ry0x7"/,
@@ -202,11 +218,18 @@ assert.match(popupTagMatch[0], /\bhidden\b/, "#support-popup must be hidden by d
 const popupBlockMatch = indexHtml.match(/<aside\b[^>]*id="support-popup"[\s\S]*?<\/aside>/);
 assert.ok(popupBlockMatch, "site/index.html must contain complete #support-popup block");
 const popupBlock = popupBlockMatch[0];
+assert.match(popupBlock, /\bv0\.2\.3\b/, "#support-popup must display AudLink version");
+assert.match(popupBlock, /id="support-popup-sponsors"/);
+assert.match(popupBlock, /href="https:\/\/github\.com\/sponsors\/Ry0x7"/);
 assert.match(popupBlock, /id="support-popup-kofi"/);
 assert.match(popupBlock, /href="https:\/\/ko-fi\.com\/ry0x7"/);
 assert.match(popupBlock, /id="support-popup-later"/);
 assert.match(popupBlock, /id="support-popup-never"/);
 assert.match(popupBlock, /id="support-popup-close"/);
+
+const fundingYml = readRepoFile(".github/FUNDING.yml");
+assert.match(fundingYml, /github:\s*\[?\s*Ry0x7\s*\]?/i, ".github/FUNDING.yml must include github: [Ry0x7]");
+assert.match(fundingYml, /ko_fi:\s*ry0x7\b/i, ".github/FUNDING.yml must include ko_fi: ry0x7");
 
 assert.match(stylesCss, /\.btn-support\s*\{/, "styles.css must style .btn-support");
 assert.match(stylesCss, /\.support-popup\s*\{/, "styles.css must style .support-popup");
