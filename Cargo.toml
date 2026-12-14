@@ -7,7 +7,7 @@ license = "MIT"
 description = "Ultra-fast, lightweight Rust + GPUI studio audio mixer, per-app router, and spatial DSP engine"
 keywords = ["audio", "mixer", "wasapi", "dsp", "gpui"]
 categories = ["multimedia::audio"]
-homepage = "https://Ry0x7.github.io/AudLink/"
+homepage = "https://audlink.chryypt.cv/"
 repository = "https://github.com/Ry0x7/AudLink"
 
 [dependencies]

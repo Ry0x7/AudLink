@@ -8,10 +8,10 @@ AudLink is a 100% standalone, native Windows desktop audio mixer and multi-bus r
 
 ### Core Performance & Reliability Principles
 
-- **Real-Time Audio Safety**: Zero heap allocations, zero blocking mutexes, zero syscalls, and zero logging inside the audio processing path. State snapshots reach the WASAPI worker over a lock-free SPSC ring buffer (`rtrb`), plugins enter via non-blocking `PluginRack::try_process()` (`try_lock`), and every sample is sanitized against `NaN`, `±Inf`, and subnormals. Heavy DSP modules (`NoiseSuppressor`, `AntiFeedbackProcessor`, `SpatialProcessor`, `selected_spectrum`) and per-capture `JitterQueue` buffers are lazily allocated on demand and released when inactive, silent channels and unused buses short-circuit DSP cleanly once filter tails decay, slot-ID swaps reset stateful DSP/mix buffers to prevent cross-profile bleed, and mode switches crossfade click-free over 64 samples.
-- **Zero-Idle-Spin Event-Driven Delivery & Eco Mode**: `WasapiAudioBackend` publishes meter & 32-band FFT spectrum updates through `tokio::sync::watch::Sender::send_if_modified`, suppressing notifications when readings stay below the `-60 dBFS` meter floor / `-64 dBFS` spectrum floor or shift by less than visual resolution (`0.5 dB` level / `0.25 dB` GR / `1.0 dB` spectrum). Hidden/minimized windows (`--minimized` or tray-hidden) gate FFT spectrum computation completely via `set_telemetry_power_mode`, while **Settings → Low-Resource / Eco Laptop Mode** (`low_resource_mode`) throttles meter cadence to `~15 Hz` with a low-cost static spectrum floor. `MixerView` and `/api/v1/ws` await domain `MixerEvent` broadcasts and `watch::Receiver<MeterSnapshot>::changed()`, and `MixerView` further skips `cx.notify()` on meter ticks while onboarding or non-meter pages (`Soundboard`, `Routing`, `Settings`) are active. The only periodic UI timer is a 1 s clock running strictly while WAV recording is active.
+- **Real-Time Audio Safety & OS Scheduling**: Zero heap allocations, zero blocking mutexes, zero syscalls, and zero logging inside the audio processing path. `src/system/realtime.rs` lifts the process out of Windows 11 Efficiency Mode / EcoQoS throttling (`ProcessPowerThrottling`), promotes audio threads via MMCSS (`"Pro Audio"`, `AVRT_PRIORITY_CRITICAL`), and enables x86_64 SSE Flush-To-Zero / Denormals-Are-Zero (`FTZ` + `DAZ`). State snapshots reach the WASAPI worker over a lock-free SPSC ring buffer (`rtrb`), plugins enter via non-blocking `PluginRack::try_process()` (`try_lock`), and every sample is sanitized against `NaN`, `±Inf`, and subnormals. Heavy DSP modules (`NoiseSuppressor`, `AntiFeedbackProcessor`, `SpatialProcessor`, `selected_spectrum`) and per-capture `JitterQueue` buffers are lazily allocated on demand and released when inactive, silent channels and unused buses short-circuit DSP cleanly once filter tails decay, slot-ID swaps reset stateful DSP/mix buffers to prevent cross-profile bleed, and mode switches crossfade click-free over 64 samples.
+- **Zero-Idle-Spin Event-Driven Delivery, 60 Hz Leaf Meters & Eco Mode**: `WasapiAudioBackend` publishes meter & 32-band FFT spectrum updates through `tokio::sync::watch::Sender::send_if_modified`, suppressing notifications when readings stay below the `-60 dBFS` meter floor / `-64 dBFS` spectrum floor or shift by less than visual resolution (`0.5 dB` level / `0.25 dB` GR / `1.0 dB` spectrum). Incoming 60 Hz snapshots update only `MeterStore` and its decoupled leaf canvas entities (`src/ui/components/live_meters.rs`) so `MixerView::render` is never rebuilt on meter ticks. Hidden/minimized windows (`--minimized` or tray-hidden) gate FFT spectrum computation completely via `set_telemetry_power_mode`, while **Settings → Low-Resource / Eco Laptop Mode** (`low_resource_mode`) throttles meter cadence to `~15 Hz` with a low-cost static spectrum floor. `MixerView` and `/api/v1/ws` await domain `MixerEvent` broadcasts and `watch::Receiver<MeterSnapshot>::changed()`. The only periodic UI timer is a 1 s clock running strictly while WAV recording is active.
 - **Self-Healing Disconnect Recovery**: A zero-busy-spin WASAPI supervisor loop detects USB DAC unplugs, HDMI/sleep-wake transitions, `AUDCLNT_E_DEVICE_INVALIDATED`, and 3-second hung-clock stalls, falling back and recovering cleanly while automatically re-attaching preferred devices when they reconnect.
-- **Minimal Footprint**: Single native binary (`opt-level = 3`, `lto = "thin"`, `codegen-units = 1`, `strip = true`, `panic = "abort"`): `14.80 MB` release exe, `62.58 MB` settled desktop working set, `0.0469 s` / 2 s true silent idle CPU delta (`0.0156 s` UI thread).
+- **Minimal Footprint**: Single native binary (`opt-level = 3`, `lto = "thin"`, `codegen-units = 1`, `strip = true`, `panic = "abort"`): `18.0 MB` (`18,870,784` B) `v0.2.3` release exe, `~65 MB` settled desktop working set (`62.58 MB` measured baseline, `0.0469 s` / 2 s silent idle CPU delta), and `327` automated tests.
 - **Strict Inward Dependencies**: Domain types, validation rules, and service invariants depend on zero UI, transport, or OS audio SDK crates. External adapters implement domain-owned traits (`AudioBackend`, `ProfileRepository`) with deterministic mocks for headless execution and tests.
 
 ## Crate & Module Layout
@@ -29,14 +29,17 @@ AudLink/
 │   ├── config.rs                 # Environment-driven AUDLINK_* runtime configuration & validation
 │   ├── error.rs                  # Structured AudLinkError (thiserror) + HTTP status / error_code mapping
 │   ├── domain/
-│   │   ├── mod.rs                # Re-exports domain models, presets, validation, ports, and MixerService
+│   │   ├── mod.rs                # Re-exports domain models, presets, importers, validation, ports, and MixerService
 │   │   ├── models.rs             # Channels, AudioSource (per-app/device/loopback), 5 buses, CustomMix (<=8), DSP, plugins, soundboard, recorder
 │   │   ├── presets.rs            # Pure deterministic 5 Voice Presets & 1-knob Comp/Gate macros
 │   │   ├── validation.rs         # Edge validation (finite floats, dB/Hz/Q/ratio/Intellipan bounds, names, path safety)
+│   │   ├── voicemeeter_import.rs # Pure Voicemeeter / Banana / Potato (.xml) preset & VAIO endpoint importer
+│   │   ├── vst_chain_import.rs   # Pure plugin-chain importer (Cantabile, Wave Link, Light Host JSON/XML)
 │   │   ├── ports.rs              # AudioBackend & ProfileRepository traits
 │   │   └── service.rs            # MixerService pure domain coordinator, plugin/mix/soundboard/recorder & event broadcaster
 │   ├── dsp/
 │   │   ├── mod.rs                # Per-channel ChannelDspProcessor (zero-alloc process_block) & evaluate_eq_response_db
+│   │   ├── anti_feedback.rs      # 85 Hz HPF, 0.0 ms PBFDAF Acoustic Echo Canceller, 8-notch Feedback Destroyer & Hilbert SSB shifter
 │   │   ├── noise_suppressor.rs   # Real-time RNNoise wrapper (nnnoiseless, 48 kHz 480-sample framing)
 │   │   ├── biquad.rs             # Biquad filters (HPF + 8-band parametric EQ) & sample sanitization
 │   │   ├── de_esser.rs           # Split-band sibilance de-esser
@@ -45,6 +48,7 @@ AudLink/
 │   │   ├── compressor.rs         # Feed-forward compressor with makeup gain & GR telemetry
 │   │   ├── limiter.rs            # Stereo-linked brickwall peak limiter for output protection
 │   │   ├── meter.rs              # Stereo peak/RMS/clipping/gate/GR meter accumulator
+│   │   ├── spatial.rs            # Real-time 3D binaural spatializer (ITD/ILD/room taps), crossfeed, <120 Hz bass mono & 8D orbit
 │   │   └── spectrum.rs           # Zero-alloc 1024-pt FFT 32-band logarithmic spectrum analyzer (20 Hz–20 kHz)
 │   ├── plugins/
 │   │   ├── mod.rs                # PluginInstance/PluginEditor traits, non-blocking PluginRack, output sanitization
@@ -62,15 +66,21 @@ AudLink/
 │   │   ├── mixer_engine.rs       # Zero-alloc 5-bus + 8-Custom-Mix AudioMixerEngine (solo, audition, dual-out, FFT, limiters)
 │   │   ├── extras.rs             # Shared backend extras (PluginRack + Soundboard engine attachment)
 │   │   ├── soundboard.rs         # 6 built-in synths + WAV file soundboard & recording playback/management
-│   │   ├── recorder.rs           # Lock-free rtrb 16-bit WAV Tape Recorder (.audlink-data/recordings/)
+│   │   ├── recorder.rs           # Lock-free rtrb 16/24/32-bit float WAV Tape Recorder (.audlink-data/recordings/)
 │   │   ├── mock.rs               # Deterministic MockAudioBackend for headless runs & automated tests
 │   │   └── wasapi_backend.rs     # Multi-device/per-app WASAPI capture (20 ms JitterQueue) + dual/multi-output render + change-gated metering
 │   ├── system/
 │   │   ├── mod.rs                # Windows desktop integration exports
-│   │   ├── settings.rs           # Atomic %LOCALAPPDATA%\AudLink\settings.json persistence
-│   │   ├── tray.rs               # Event-driven Windows System Tray (tray-icon, procedural 32x32 RGBA icon, zero polling)
+│   │   ├── app_icons.rs          # Real Win32 .exe icon extraction & 32x32 BGRA downsampling
+│   │   ├── hotkeys.rs            # Zero-polling Win32 RegisterHotKey global hotkey thread & GPUI VK mapper
+│   │   ├── realtime.rs           # MMCSS "Pro Audio" scheduling, Windows 11 EcoQoS opt-out & SSE FTZ/DAZ
+│   │   ├── settings.rs           # Atomic %LOCALAPPDATA%\AudLink\settings.json persistence (17 themes, 9 accents, workspace prefs)
+│   │   ├── single_instance.rs    # Named Win32 mutex + event activation guard bringing existing instance forward
 │   │   ├── startup.rs            # HKCU\Software\Microsoft\Windows\CurrentVersion\Run logon startup toggle
-│   │   └── app_icons.rs          # Real Win32 .exe icon extraction & 32x32 BGRA downsampling
+│   │   ├── state_store.rs        # Event-driven debounced atomic persistence for state.json & isolated workspace snapshots
+│   │   ├── tray.rs               # Event-driven Windows System Tray (tray-icon, procedural 32x32 RGBA icon, zero polling)
+│   │   ├── updater.rs            # Opt-in WinHTTP GitHub Releases check, SHA-256 verification & silent/portable upgrade
+│   │   └── voicemeeter.rs        # Lazy, zero-polling discovery of existing Voicemeeter .xml exports on Windows
 │   ├── storage/
 │   │   ├── mod.rs                # ProfileRepository exports & factory
 │   │   ├── memory.rs             # InMemoryProfileRepository (deterministic, zero I/O, optional defaults)
@@ -90,8 +100,10 @@ AudLink/
 │       │   ├── typography.rs     # UI / numeric-readout font families and the 5-step type scale
 │       │   └── icons.rs          # Embedded Lucide stroke icons from the gpui-kit asset bundle (only listed glyphs ship)
 │       ├── components/           # Reusable RenderOnce controls
-│       │   ├── controls.rs       # Pill sliders, switches, segmented controls, buttons, menu rows
 │       │   ├── app_avatar.rs     # Cached gpui::RenderImage .exe app logos + fallback studio badges
+│       │   ├── capsule_fader.rs  # Wave Link 3.0-style horizontal capsule fader with embedded live meter & unity tick
+│       │   ├── controls.rs       # Pill sliders, switches, segmented controls, buttons, menu rows
+│       │   ├── live_meters.rs    # Decoupled MeterStore & 60 Hz leaf canvas entities (zero MixerView DOM rebuilds)
 │       │   ├── meter_bar.rs      # Anti-aliased canvas stereo peak/RMS meters & compressor GR bar
 │       │   └── spectrum_view.rs  # Event-driven 32-band logarithmic FFT spectrum (Bars/Curve/Mirror dock, Master & EQ backdrop)
 │       ├── layout/               # Root studio shell
@@ -120,6 +132,7 @@ AudLink/
     ├── api_integration.rs        # End-to-end Axum HTTP, JSON persistence, apps/mixes & live WebSocket tests
     ├── adversarial_invariants.rs # DSP extreme abuse/determinism, endpoint parity, multi-thread & storage resilience tests
     ├── banana_backend.rs         # Multi-bus A1-A3/B1-B2, Voice Preset & end-to-end WAV Tape Recorder tests
+    ├── icon_format.rs            # Windows .ico DIB/PNG frame format verification tests
     ├── plugins_and_dsp_live.rs   # RNNoise, 8-band EQ, De-Esser, real VST3/VST2 scan+process, Soundboard, icons, tray, settings, startup
     └── wasapi_live_capture.rs    # Live Windows app discovery, process-loopback, multi-output & hot-rebind smoke test
 ```
@@ -147,18 +160,20 @@ All domain contracts live under `src/domain/` and derive `Serialize`/`Deserializ
 - **Fixed Buses (`BananaBus`), Voicemeeter Potato, 3-Way Audition & Dual Physical Output**: `A1` (`Monitor`), `A2`, `A3` (hardware outputs), `B1` (`Stream`), `B2` (virtual/secondary output), with 3-way `audition_mode` (`Monitor` / `Stream` / non-doubling `Both`), Dual Physical Output (`dual_output_mode`: `Primary` [IEM/Headset] / `Secondary` [Speakers] / `Both`, optional `dual_output_mirror_audition`), and opt-in Voicemeeter Bus Mode (`voicemeeter_mode`). The 1-click Voicemeeter Potato preset (`POST /api/v1/presets/voicemeeter-potato`) configures `A1`–`A5` hardware + `B1`–`B3` virtual buses in canonical order, and Voicemeeter `.xml` import binds VAIO / VAIO Aux / VAIO 3 endpoints and enables `voicemeeter_mode`.
 - **Dual-Workspace Isolation & 1-Screen Potato Console**: Wave Link and Voicemeeter Potato maintain isolated workspace snapshots (`workspace_wavelink.json` and `workspace_voicemeeter.json` alongside `state.json`), independent Simple/Pro mode memory (`wavelink_pro_mode` / `voicemeeter_pro_mode`), and automatic startup workspace alignment (`align_startup_workspace` in `src/main.rs`), backed by slot-ID DSP resets and click-free 64-sample mode crossfades. In the UI, a unified frameless titlebar displays a live engine status pill (without the legacy Simple/Pro toggle), a single `Wave Link | Potato` switcher toggles between the Wave Link Matrix (with pinned non-clipping mix column headers) and the 1-screen Voicemeeter Potato Console (6 default strips: 3 Hardware Inputs + 3 VAIO Virtual Inputs with smart hardware/app default source picker tabs, inline per-app Windows session volume & mute sub-mixer via `IAudioSessionManager2` / `ISimpleAudioVolume` inside Virtual strips, top-right `HARDWARE OUT` `A1–A5` slots, and all 8 slim `A1–A5 | B1–B3` master bus faders visible simultaneously), and Studio Recorder uses a wrapping `Source Mix` selector.
 - **Dynamic Custom Mixes (`CustomMixState`, `MAX_CUSTOM_MIXES = 8`)**: Independent user-named hardware or virtual mixes with dedicated output device assignment, master gain/mute, and per-channel send levels. Secondary outputs sharing a target device ID are deduplicated against primary `A1`.
-- **Soundboard & WAV Tape Recorder**: Lock-free `rtrb` 16-bit PCM WAV recorder writing `.audlink-data/recordings/` (writer thread runs only while recording) plus a lock-free Soundboard mixing 6 built-in synths and WAV previews directly into Monitor/Stream buses.
+- **Soundboard & Multi-Depth WAV Tape Recorder**: Lock-free `rtrb` WAV recorder (`WavBitDepth`: 16-bit PCM, 24-bit PCM, or 32-bit float) writing `.audlink-data/recordings/` (writer thread runs only while recording) plus a lock-free Soundboard mixing 6 built-in synths and WAV previews directly into Monitor/Stream buses.
 
 ### 3. Real-Time DSP Chain & Native Plugin Rack
 
 Each channel executes a fixed-topology, zero-allocation `ChannelDspProcessor` followed by its non-blocking `PluginRack` slots:
 
 1. **RNNoise (`NoiseSuppressor`)**: `nnnoiseless` AI denoiser operating in exact 480-sample frames at 48 kHz (transparent pass-through off 48 kHz).
-2. **HPF + 8-Band Parametric EQ (`EqConfig`, `EQ_BAND_COUNT = 8`)**: Dedicated rumble HPF + 8 configurable biquad bands (`HighPass`, `LowShelf`, `Peak`, `HighShelf`) sharing exact coefficients with `evaluate_eq_response_db` for the interactive visual EQ graph.
-3. **Split-Band De-Esser (`DeEsser`)**: High-band sibilance detector/attenuator preserving vocal fundamentals.
-4. **2D Intellipan (`Color`/`Position`) & Mono Downmix**: Tone shaping and constant-power stereo placement.
-5. **Noise Gate, Feed-Forward Compressor & Brickwall Peak Limiter**: Full envelope dynamics + gain-reduction telemetry, driven directly or via 5 Voice Presets and 1-knob `comp_amount`/`gate_amount` macros.
-6. **Native VST3 / VST2 / CLAP Rack (`src/plugins/`)**: Non-blocking `try_process()` audio execution with `±4.0` (`+12 dBFS`) NaN/Inf/subnormal output clamping and a dedicated STA Win32 `HWND` thread for native plugin UIs.
+2. **Anti-Feedback & Karaoke Shield (`AntiFeedbackProcessor`)**: 85 Hz rumble HPF, 1-frame-causal PBFDAF Acoustic Echo Canceller (`0.0 ms` added mic latency), adaptive 8-notch Feedback Destroyer (`1024-pt` Hann FFT), and zero-latency Hilbert SSB Frequency Shifter (`+4.0 Hz` default).
+3. **HPF + 8-Band Parametric EQ (`EqConfig`, `EQ_BAND_COUNT = 8`)**: Dedicated rumble HPF + 8 configurable biquad bands (`HighPass`, `LowShelf`, `Peak`, `HighShelf`) sharing exact coefficients with `evaluate_eq_response_db` for the interactive visual EQ graph.
+4. **Split-Band De-Esser (`DeEsser`)**: High-band sibilance detector/attenuator preserving vocal fundamentals.
+5. **2D Intellipan (`Color`/`Position`) & Mono Downmix**: Tone shaping and constant-power stereo placement.
+6. **3D Binaural Spatializer, Crossfeed & 8D Orbit (`SpatialProcessor`)**: Fractional ITD delay lines, far-ear head-shadow ILD + LPF, early room reflections, `<120 Hz` bass mono preservation, audiophile crossfeed, and continuous 360° 8D orbit.
+7. **Noise Gate, Feed-Forward Compressor & Brickwall Peak Limiter**: Full envelope dynamics + gain-reduction telemetry, driven directly or via 5 Voice Presets and 1-knob `comp_amount`/`gate_amount` macros.
+8. **Native VST3 / VST2 / CLAP Rack (`src/plugins/`)**: Non-blocking `try_process()` audio execution with `±4.0` (`+12 dBFS`) NaN/Inf/subnormal output clamping, crash Safe-Boot, plugin-chain import (`src/domain/vst_chain_import.rs`), and a dedicated STA Win32 `HWND` thread for native plugin UIs.
 
 ### 4. Edge Validation Invariants (`src/domain/validation.rs`)
 
@@ -174,7 +189,7 @@ Every untrusted boundary (REST payloads, WebSocket frames, UI edits, loaded prof
 Bound locally by default (`127.0.0.1:1824`, configurable via `AUDLINK_BIND_ADDR`) using `serve_listener` / `serve_http` with graceful shutdown. All errors serialize as `{ "error": { "code": "...", "message": "...", "field": "..." } }`.
 
 - Core & discovery: `GET /health`, `GET /api/v1/state`, `GET /api/v1/devices`, `GET /api/v1/apps`, `GET /api/v1/sessions`, `PATCH /api/v1/sessions/volume`, `PATCH /api/v1/sessions/mute`, `GET /api/v1/diagnostics/routing`
-- Channels & sources: `GET/POST /api/v1/channels`, `POST /api/v1/channels/from-app`, `POST /api/v1/channels/auto-separate`, `POST /api/v1/channels/reorder`, `GET/PATCH/DELETE /api/v1/channels/{id}`, `PUT /api/v1/channels/{id}/source`, `PUT /api/v1/channels/{id}/dsp`, `POST /api/v1/channels/{id}/preset`, `PUT /api/v1/channels/{id}/mixes/{mix_id}`
+- Channels & sources: `GET/POST /api/v1/channels`, `POST /api/v1/channels/from-app`, `POST /api/v1/channels/auto-separate`, `POST /api/v1/channels/reorder`, `GET/PATCH/DELETE /api/v1/channels/{id}`, `PUT /api/v1/channels/{id}/source`, `PUT /api/v1/channels/{id}/dsp`, `PUT /api/v1/channels/{id}/spatial`, `PUT /api/v1/channels/{id}/anti-feedback`, `POST /api/v1/channels/{id}/preset`, `PUT /api/v1/channels/{id}/mixes/{mix_id}`
 - Mixes, buses & presets: `GET/POST /api/v1/mixes`, `PATCH/DELETE /api/v1/mixes/{id}`, `PATCH /api/v1/buses/{bus}`, `PUT /api/v1/master/audition`, `PUT /api/v1/master/dual-output`, `POST /api/v1/presets/voicemeeter-potato`, `PUT /api/v1/engine/config`
 - Plugins: `GET /api/v1/plugins`, `POST /api/v1/plugins/scan`, `POST /api/v1/channels/{id}/plugins`, `PATCH/DELETE /api/v1/channels/{id}/plugins/{slot_id}`, `POST /api/v1/channels/{id}/plugins/{slot_id}/editor`
 - Soundboard & Recorder: `GET /api/v1/soundboard/pads`, `POST /api/v1/soundboard/trigger/{id}`, `POST /api/v1/soundboard/stop`, `GET /api/v1/recorder`, `POST /api/v1/recorder/start`, `POST /api/v1/recorder/stop`, `GET /api/v1/recorder/files`, `DELETE /api/v1/recorder/files/{name}`, `POST /api/v1/recorder/play`
@@ -182,7 +197,7 @@ Bound locally by default (`127.0.0.1:1824`, configurable via `AUDLINK_BIND_ADDR`
 
 ## Packaging & Optional Kernel Driver
 
-- **Per-User Windows Installer (`installer/`)**: `install-audlink.ps1` / `uninstall-audlink.ps1` (no admin required, safe `LOCALAPPDATA`/`APPDATA`/`Desktop` fallbacks, Start Menu + optional Desktop shortcut, Apps & Features registration, optional `--minimized` startup entry), `build-installer.ps1` producing `installer/dist/AudLink-0.1.0-win64-portable.zip`, and `AudLinkSetup.iss` for Inno Setup 6.
+- **Per-User Windows Installer (`installer/`)**: `install-audlink.ps1` / `uninstall-audlink.ps1` (no admin required, safe `LOCALAPPDATA`/`APPDATA`/`Desktop` fallbacks, Start Menu + optional Desktop shortcut, Apps & Features registration, optional `--minimized` startup entry), `build-installer.ps1` producing `installer/dist/AudLink-<version>-win64-portable.zip`, and `AudLinkSetup.iss` for Inno Setup 6.
 - **Optional Virtual Audio Driver (`drivers/audlink-vad/`)**: Root-enumerated WDK WaveRT miniport skeleton (`ROOT\AUDLINK_VAD`, 9 AudLink-owned endpoints with fresh AudLink-owned GUIDs). Not required for standalone per-app loopback; intended only if exposing AudLink mixes as system-wide Windows Sound endpoints (requires WDK build + test-signing or WHQL attestation signing).
 
 ## Verification Strategy
