@@ -92,18 +92,15 @@
           <a
             class="btn btn-support btn-sm"
             id="nav-support-btn"
-            href="https://ko-fi.com/ry0x7"
-            target="_blank"
-            rel="noopener noreferrer"
-            aria-label="Support AudLink on Ko-fi"
-            title="Support AudLink on Ko-fi"
+            href="#sponsor"
+            aria-haspopup="dialog"
+            aria-expanded="false"
+            aria-controls="support-popup"
+            aria-label="Support AudLink on GitHub Sponsors or Ko-fi"
+            title="Support AudLink (GitHub Sponsors &amp; Ko-fi)"
           >
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M18 8h1a4 4 0 0 1 0 8h-1" />
-              <path d="M2 8h16v9a4 4 0 0 1-4 4H6a4 4 0 0 1-4-4V8z" />
-              <line x1="6" y1="2" x2="6" y2="4" />
-              <line x1="10" y1="2" x2="10" y2="4" />
-              <line x1="14" y1="2" x2="14" y2="4" />
+              <path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z" />
             </svg>
             <span class="btn-support-label">Support</span>
           </a>
@@ -139,6 +136,7 @@
           <a href="#spatial">Spatial &amp; 8D</a>
           <a href="#compare">Compare</a>
           <a href="#sponsor">Sponsor</a>
+          <a href="https://github.com/sponsors/Ry0x7" target="_blank" rel="noopener noreferrer">GitHub Sponsors</a>
           <a href="https://ko-fi.com/ry0x7" target="_blank" rel="noopener noreferrer">Support on Ko-fi</a>
           <a href="https://github.com/Ry0x7/AudLink" target="_blank" rel="noopener noreferrer">GitHub</a>
         </div>
@@ -1179,7 +1177,7 @@ $installer = Get-ChildItem $tmp -Filter "install-*.ps1" -Recurse | Select-Object
                 <span>Support on Ko-fi</span>
               </a>
             </div>
-            <p class="sponsor-footnote mono">MIT License &middot; No telemetry &middot; No hardware paywall</p>
+            <p class="sponsor-footnote mono">v0.2.3 &middot; MIT License &middot; No telemetry &middot; No hardware paywall</p>
           </aside>
         </div>
       </section>
@@ -1203,24 +1201,20 @@ $installer = Get-ChildItem $tmp -Filter "install-*.ps1" -Recurse | Select-Object
       </div>
     </footer>
 
-    <!-- Occasional Non-Nagging Ko-fi Support Popup -->
+    <!-- Occasional Non-Nagging Dual Support Popup (GitHub Sponsors + Ko-fi + Version) -->
     <aside
       class="support-popup"
       id="support-popup"
       role="region"
-      aria-label="Support AudLink on Ko-fi"
+      aria-label="Support AudLink on GitHub Sponsors or Ko-fi"
       hidden
     >
       <div class="support-popup-head">
         <span class="support-popup-eyebrow mono">
           <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M18 8h1a4 4 0 0 1 0 8h-1" />
-            <path d="M2 8h16v9a4 4 0 0 1-4 4H6a4 4 0 0 1-4-4V8z" />
-            <line x1="6" y1="2" x2="6" y2="4" />
-            <line x1="10" y1="2" x2="10" y2="4" />
-            <line x1="14" y1="2" x2="14" y2="4" />
+            <path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z" />
           </svg>
-          SUPPORT AUDLINK
+          SUPPORT AUDLINK &middot; v0.2.3
         </span>
         <button
           type="button"
@@ -1237,24 +1231,44 @@ $installer = Get-ChildItem $tmp -Filter "install-*.ps1" -Recurse | Select-Object
       </div>
       <h3 class="support-popup-title">Enjoying AudLink?</h3>
       <p class="support-popup-copy">
-        AudLink is free, MIT open source, and built solo with zero telemetry or hardware lock-in.
-        A coffee on Ko-fi helps keep updates shipping.
+        AudLink v0.2.3 is free, MIT open source, and built solo with zero telemetry or hardware lock-in.
+        Support ongoing development on GitHub Sponsors or Ko-fi.
       </p>
       <div class="support-popup-actions">
         <a
           class="btn btn-primary btn-sm"
+          id="support-popup-sponsors"
+          href="https://github.com/sponsors/Ry0x7"
+          target="_blank"
+          rel="noopener noreferrer"
+        >
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z" />
+          </svg>
+          <span>GitHub Sponsors</span>
+        </a>
+        <a
+          class="btn btn-secondary btn-sm"
           id="support-popup-kofi"
           href="https://ko-fi.com/ry0x7"
           target="_blank"
           rel="noopener noreferrer"
         >
-          Support on Ko-fi
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M18 8h1a4 4 0 0 1 0 8h-1" />
+            <path d="M2 8h16v9a4 4 0 0 1-4 4H6a4 4 0 0 1-4-4V8z" />
+            <line x1="6" y1="2" x2="6" y2="4" />
+            <line x1="10" y1="2" x2="10" y2="4" />
+            <line x1="14" y1="2" x2="14" y2="4" />
+          </svg>
+          <span>Ko-fi</span>
         </a>
-        <button type="button" class="btn btn-ghost btn-sm" id="support-popup-later">
-          Maybe later
-        </button>
       </div>
       <div class="support-popup-foot">
+        <button type="button" class="support-popup-dismiss" id="support-popup-later">
+          Maybe later
+        </button>
+        <span class="support-popup-sep" aria-hidden="true">&middot;</span>
         <button type="button" class="support-popup-never" id="support-popup-never">
           Don't show again
         </button>
