@@ -392,6 +392,23 @@ main,
   border-color: var(--hairline-strong);
 }
 
+.btn-support {
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--ink-2);
+  border-color: var(--hairline);
+}
+
+.btn-support svg {
+  color: var(--accent);
+  flex-shrink: 0;
+}
+
+.btn-support:hover {
+  color: var(--ink);
+  background: rgba(10, 132, 255, 0.12);
+  border-color: rgba(10, 132, 255, 0.4);
+}
+
 .btn-meta {
   font-size: 11px;
   opacity: 0.78;
@@ -2970,6 +2987,130 @@ main,
 }
 
 /* ==========================================================================
+   Occasional Bottom-Right Ko-fi Support Popup
+   ========================================================================== */
+
+.support-popup {
+  position: fixed;
+  right: 20px;
+  bottom: 20px;
+  z-index: 60;
+  width: min(356px, calc(100vw - 32px));
+  padding: 18px 18px 14px;
+  border-radius: var(--r-card);
+  background: rgba(17, 20, 28, 0.94);
+  backdrop-filter: blur(18px) saturate(140%);
+  -webkit-backdrop-filter: blur(18px) saturate(140%);
+  border: 1px solid var(--hairline-strong);
+  box-shadow:
+    0 20px 50px rgba(0, 0, 0, 0.55),
+    inset 0 1px 0 var(--specular);
+  opacity: 0;
+  transform: translateY(12px);
+  transition:
+    opacity 240ms var(--ease-out),
+    transform 240ms var(--ease-out);
+}
+
+.support-popup.is-open {
+  opacity: 1;
+  transform: translateY(0);
+}
+
+.support-popup[hidden] {
+  display: none;
+}
+
+.support-popup-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.support-popup-eyebrow {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  color: var(--ink-2);
+}
+
+.support-popup-eyebrow svg {
+  color: var(--accent);
+  flex-shrink: 0;
+}
+
+.support-popup-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border-radius: var(--r-ctrl);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ink-3);
+  cursor: pointer;
+  transition:
+    color var(--t-fast) var(--ease-out),
+    background-color var(--t-fast) var(--ease-out),
+    border-color var(--t-fast) var(--ease-out);
+}
+
+.support-popup-close:hover {
+  color: var(--ink);
+  background: rgba(255, 255, 255, 0.06);
+  border-color: var(--hairline);
+}
+
+.support-popup-title {
+  margin: 8px 0 6px;
+  font-size: 16px;
+  font-weight: 650;
+  letter-spacing: -0.02em;
+  color: var(--ink);
+}
+
+.support-popup-copy {
+  margin: 0 0 14px;
+  font-size: 13.5px;
+  line-height: 1.55;
+  color: var(--ink-2);
+}
+
+.support-popup-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.support-popup-foot {
+  margin-top: 10px;
+  display: flex;
+  justify-content: flex-start;
+}
+
+.support-popup-never {
+  border: 0;
+  padding: 2px 0;
+  background: transparent;
+  font-size: 12px;
+  color: var(--ink-3);
+  cursor: pointer;
+  transition: color var(--t-fast) var(--ease-out);
+}
+
+.support-popup-never:hover {
+  color: var(--ink-2);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+/* ==========================================================================
    Responsive Breakpoints (1440+, 1280, Tablet, 390px Mobile)
    ========================================================================== */
 
@@ -3116,6 +3257,47 @@ main,
   .hero-cta-row .btn {
     width: 100%;
   }
+
+  .nav-inner {
+    gap: 10px;
+  }
+
+  .brand {
+    gap: 7px;
+  }
+
+  .version-pill {
+    font-size: 10px;
+    padding: 3px 6px;
+  }
+
+  .nav-actions {
+    gap: 6px;
+  }
+
+  .nav-actions .icon-btn,
+  .btn-support {
+    padding: 0;
+    width: 32px;
+    height: 32px;
+    border-radius: var(--r-ctrl);
+  }
+
+  .nav-actions .btn-primary.btn-sm {
+    padding: 8px 11px;
+    font-size: 12.5px;
+  }
+
+  .btn-support-label {
+    display: none;
+  }
+
+  .support-popup {
+    left: 16px;
+    right: 16px;
+    bottom: 16px;
+    width: auto;
+  }
 }
 
 @media (max-width: 420px) {
@@ -3139,6 +3321,12 @@ main,
 
   .reveal {
     opacity: 1;
+    transform: none;
+    transition: none;
+  }
+
+  .support-popup,
+  .support-popup.is-open {
     transform: none;
     transition: none;
   }

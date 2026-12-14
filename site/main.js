@@ -168,6 +168,64 @@ export function formatClockSec(totalSec) {
   return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
 }
 
+export const SUPPORT_KOFI_URL = "https://ko-fi.com/ry0x7";
+export const SUPPORT_POPUP_STORAGE_KEY = "audlink.supportPopup.v1";
+export const SUPPORT_POPUP_DELAY_MS = 25_000;
+export const SUPPORT_POPUP_MIN_INTERACTION_MS = 8_000;
+export const SUPPORT_POPUP_SNOOZE_MS = 7 * 24 * 60 * 60 * 1000;
+export const SUPPORT_POPUP_THANKED_MS = 30 * 24 * 60 * 60 * 1000;
+
+/**
+ * Safely parses stored Ko-fi popup preference state from localStorage.
+ */
+export function parseSupportPopupState(raw) {
+  const fallback = { dismissedForever: false, snoozedUntil: 0 };
+  if (typeof raw !== "string" || !raw.trim()) return fallback;
+  try {
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object") return fallback;
+    const dismissedForever = parsed.dismissedForever === true;
+    const snoozedUntil =
+      typeof parsed.snoozedUntil === "number" &&
+      Number.isFinite(parsed.snoozedUntil) &&
+      parsed.snoozedUntil > 0
+        ? parsed.snoozedUntil
+        : 0;
+    return { dismissedForever, snoozedUntil };
+  } catch {
+    return fallback;
+  }
+}
+
+/**
+ * Returns true only when neither permanent opt-out nor snooze/thanked cooldown is active.
+ */
+export function shouldShowSupportPopup(state, nowMs = Date.now()) {
+  if (state?.dismissedForever === true) return false;
+  if (
+    typeof state?.snoozedUntil === "number" &&
+    Number.isFinite(state.snoozedUntil) &&
+    nowMs < state.snoozedUntil
+  ) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Computes the next Ko-fi popup preference state after user action ("later" | "close" | "kofi" | "never").
+ */
+export function applySupportPopupAction(_state, action, nowMs = Date.now()) {
+  const safeNow = Number.isFinite(nowMs) ? nowMs : Date.now();
+  if (action === "never") {
+    return { dismissedForever: true, snoozedUntil: 0 };
+  }
+  if (action === "kofi") {
+    return { dismissedForever: false, snoozedUntil: safeNow + SUPPORT_POPUP_THANKED_MS };
+  }
+  return { dismissedForever: false, snoozedUntil: safeNow + SUPPORT_POPUP_SNOOZE_MS };
+}
+
 // ============================================================================
 // Interactive Console Data & Voice Presets
 // ============================================================================
@@ -501,6 +559,7 @@ function initShowcase() {
   initNavigation();
   initScrollProgressAndReveals(appState);
   initInstallAndCopy();
+  initSupportPopup(appState);
   const consoleApi = initStudioConsole(appState);
   const stageApi = initAcousticStage(appState);
 
@@ -628,6 +687,192 @@ function initNavigation() {
   document.addEventListener("keydown", (ev) => {
     if (ev.key === "Escape") setOpen(false);
   });
+}
+
+function initSupportPopup(appState) {
+  const popup = document.getElementById("support-popup");
+  if (!popup) return;
+
+  const btnClose = document.getElementById("support-popup-close");
+  const btnLater = document.getElementById("support-popup-later");
+  const btnNever = document.getElementById("support-popup-never");
+  const btnKofi = document.getElementById("support-popup-kofi");
+  const consoleFrame = document.getElementById("console-frame");
+  const installSection = document.getElementById("install");
+  const sponsorSection = document.getElementById("sponsor");
+
+  const readState = () => {
+    try {
+      return parseSupportPopupState(window.localStorage.getItem(SUPPORT_POPUP_STORAGE_KEY));
+    } catch {
+      return { dismissedForever: false, snoozedUntil: 0 };
+    }
+  };
+
+  const writeState = (nextState) => {
+    try {
+      window.localStorage.setItem(SUPPORT_POPUP_STORAGE_KEY, JSON.stringify(nextState));
+    } catch {
+      // Ignore storage quota or private browsing errors
+    }
+  };
+
+  let previewMode = false;
+  try {
+    previewMode = new URLSearchParams(window.location.search).get("previewSupportPopup") === "1";
+  } catch {
+    previewMode = false;
+  }
+
+  let currentState = readState();
+  if (!previewMode && !shouldShowSupportPopup(currentState, Date.now())) {
+    return;
+  }
+
+  let timerId = 0;
+  let shown = false;
+  let closedThisSession = false;
+  let engaged = false;
+  let sponsorVisible = false;
+  let accumulatedVisibleMs = 0;
+  let visibleStartMs = document.hidden ? null : performance.now();
+  let sponsorObserver = null;
+
+  const clearPendingTimer = () => {
+    if (timerId) {
+      window.clearTimeout(timerId);
+      timerId = 0;
+    }
+  };
+
+  const cleanupEngagementWatchers = () => {
+    window.removeEventListener("scroll", onEngageScroll);
+    if (consoleFrame) {
+      consoleFrame.removeEventListener("pointerdown", markEngaged);
+      consoleFrame.removeEventListener("keydown", markEngaged);
+    }
+    if (installSection) {
+      installSection.removeEventListener("pointerdown", markEngaged);
+    }
+    if (sponsorObserver) {
+      sponsorObserver.disconnect();
+      sponsorObserver = null;
+    }
+  };
+
+  const openPopup = () => {
+    if (shown || closedThisSession) return;
+    shown = true;
+    clearPendingTimer();
+    cleanupEngagementWatchers();
+    popup.hidden = false;
+    if (previewMode || appState.reducedMotion) {
+      popup.classList.add("is-open");
+    } else {
+      window.requestAnimationFrame(() => {
+        popup.classList.add("is-open");
+      });
+    }
+  };
+
+  const dismissPopup = (action) => {
+    clearPendingTimer();
+    cleanupEngagementWatchers();
+    closedThisSession = true;
+    currentState = applySupportPopupAction(currentState, action, Date.now());
+    writeState(currentState);
+    popup.classList.remove("is-open");
+    popup.hidden = true;
+  };
+
+  const targetDelayMs = () =>
+    engaged ? SUPPORT_POPUP_MIN_INTERACTION_MS : SUPPORT_POPUP_DELAY_MS;
+
+  const currentVisibleElapsedMs = () =>
+    accumulatedVisibleMs + (visibleStartMs !== null ? performance.now() - visibleStartMs : 0);
+
+  const scheduleIfEligible = () => {
+    if (shown || closedThisSession || document.hidden) return;
+    clearPendingTimer();
+    const remaining = targetDelayMs() - currentVisibleElapsedMs();
+    if (remaining <= 0) {
+      if (!sponsorVisible) {
+        openPopup();
+      }
+      return;
+    }
+    timerId = window.setTimeout(() => {
+      timerId = 0;
+      scheduleIfEligible();
+    }, Math.ceil(remaining));
+  };
+
+  function markEngaged() {
+    if (engaged || shown || closedThisSession) return;
+    engaged = true;
+    scheduleIfEligible();
+  }
+
+  function onEngageScroll() {
+    const maxScroll = document.documentElement.scrollHeight - window.innerHeight;
+    if (maxScroll > 0 && window.scrollY / maxScroll >= 0.35) {
+      markEngaged();
+    }
+  }
+
+  if (btnClose) btnClose.addEventListener("click", () => dismissPopup("close"));
+  if (btnLater) btnLater.addEventListener("click", () => dismissPopup("later"));
+  if (btnNever) btnNever.addEventListener("click", () => dismissPopup("never"));
+  if (btnKofi) btnKofi.addEventListener("click", () => dismissPopup("kofi"));
+
+  document.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape" && !popup.hidden) {
+      dismissPopup("close");
+    }
+  });
+
+  if (previewMode) {
+    openPopup();
+    return;
+  }
+
+  window.addEventListener("scroll", onEngageScroll, { passive: true });
+  if (consoleFrame) {
+    consoleFrame.addEventListener("pointerdown", markEngaged, { once: true, passive: true });
+    consoleFrame.addEventListener("keydown", markEngaged, { once: true, passive: true });
+  }
+  if (installSection) {
+    installSection.addEventListener("pointerdown", markEngaged, { once: true, passive: true });
+  }
+
+  if (sponsorSection && typeof IntersectionObserver !== "undefined") {
+    sponsorObserver = new IntersectionObserver(
+      (entries) => {
+        sponsorVisible = entries.some((entry) => entry.isIntersecting);
+        if (!sponsorVisible) {
+          scheduleIfEligible();
+        }
+      },
+      { threshold: 0.1 },
+    );
+    sponsorObserver.observe(sponsorSection);
+  }
+
+  document.addEventListener("visibilitychange", () => {
+    if (shown || closedThisSession) return;
+    if (document.hidden) {
+      if (visibleStartMs !== null) {
+        accumulatedVisibleMs += performance.now() - visibleStartMs;
+        visibleStartMs = null;
+      }
+      clearPendingTimer();
+    } else {
+      visibleStartMs = performance.now();
+      scheduleIfEligible();
+    }
+  });
+
+  scheduleIfEligible();
 }
 
 function initScrollProgressAndReveals(appState) {
