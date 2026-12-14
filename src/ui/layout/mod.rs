@@ -61,6 +61,7 @@ impl Render for MixerView {
             );
 
         let popover = self.render_popover_layer(window, cx);
+        let support_banner = self.render_support_banner(cx);
         let fx_sheet = self.render_fx_sheet(cx);
         let apps_modal = self.render_apps_modal(cx);
         let onboarding = self.render_onboarding(cx);
@@ -106,8 +107,11 @@ impl Render for MixerView {
                             .child(page_content),
                     ),
             )
-            .when_some(popover, |d, el| {
+            .when_some(support_banner, |d, el| {
                 d.child(gpui::deferred(el).with_priority(1))
+            })
+            .when_some(popover, |d, el| {
+                d.child(gpui::deferred(el).with_priority(2))
             })
             .when_some(fx_sheet, |d, el| {
                 d.child(gpui::deferred(el).with_priority(3))

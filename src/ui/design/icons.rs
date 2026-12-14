@@ -69,6 +69,9 @@ pub const CHEVRON_DOWN: IconName = IconName::ChevronDown;
 pub const CHEVRON_LEFT: IconName = IconName::ChevronLeft;
 pub const CHEVRON_RIGHT: IconName = IconName::ChevronRight;
 pub const CHECK: IconName = IconName::Check;
+pub const COFFEE: IconName = IconName::Coffee;
+pub const EXTERNAL_LINK: IconName = IconName::ExternalLink;
+pub const HEART: IconName = IconName::Heart;
 pub const HELP_CIRCLE: IconName = IconName::CircleQuestionMark;
 pub const SUN: IconName = IconName::Sun;
 pub const MOON: IconName = IconName::Moon;
@@ -95,11 +98,13 @@ gpui::assets::icon_assets!(
         ChevronRight,
         CircleDot,
         CircleQuestionMark,
+        Coffee,
         Columns3,
         Copy,
         Disc3,
         Ear,
         Ellipsis,
+        ExternalLink,
         Eye,
         EyeOff,
         Folder,
@@ -108,6 +113,7 @@ gpui::assets::icon_assets!(
         Grid2x2,
         GripVertical,
         Headphones,
+        Heart,
         LayoutGrid,
         Link,
         Menu,
@@ -231,7 +237,7 @@ mod tests {
     use super::*;
     use gpui::AssetSource;
 
-    const ALL: [IconName; 59] = [
+    const ALL: [IconName; 62] = [
         WAVE,
         HEADPHONES,
         IEM_EARPHONE,
@@ -282,6 +288,9 @@ mod tests {
         CHEVRON_LEFT,
         CHEVRON_RIGHT,
         CHECK,
+        COFFEE,
+        EXTERNAL_LINK,
+        HEART,
         HELP_CIRCLE,
         SUN,
         MOON,

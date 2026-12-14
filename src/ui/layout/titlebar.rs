@@ -8,8 +8,8 @@ use gpui::{
 
 use crate::ui::components::controls::button_raw;
 use crate::ui::design::icons::{
-    brand_mark, icon, ARROW_DOWN, EYE, HELP_CIRCLE, MENU, MINI_WINDOW, MOON, PLUS, SUN, WIN_CLOSE,
-    WIN_MAX, WIN_MIN, WIN_RESTORE,
+    brand_mark, icon, ARROW_DOWN, EYE, HEART, HELP_CIRCLE, MENU, MINI_WINDOW, MOON, PLUS, SUN,
+    WIN_CLOSE, WIN_MAX, WIN_MIN, WIN_RESTORE,
 };
 use crate::ui::design::theme::alpha;
 use crate::ui::design::tokens::{
@@ -114,12 +114,26 @@ impl MixerView {
                 .child(icon(name, 18.0, p.text_secondary))
         };
 
+        // Match `tool_btn` geometry without pre-binding `on_mouse_down`, since `popover_opener` owns it.
+        let support_btn = div()
+            .id("tb-support")
+            .flex_none()
+            .size(px(CONTROL_MD_PX))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(RADIUS_CONTROL))
+            .cursor_pointer()
+            .hover(|s| s.bg(p.bg_hover))
+            .child(icon(HEART, 18.0, p.text_secondary));
+
         let actions = div()
             .flex()
             .flex_none()
             .items_center()
             .gap(px(SPACE_1))
             .pr(px(SPACE_2))
+            .child(Self::popover_opener(support_btn, PopoverKind::Support, cx))
             .child(
                 tool_btn("tb-help", HELP_CIRCLE)
                     .on_click(cx.listener(|view, _, _, cx| view.toggle_help(cx))),

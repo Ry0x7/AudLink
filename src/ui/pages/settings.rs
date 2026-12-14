@@ -22,8 +22,8 @@ use crate::ui::components::controls::{
     TextFieldId, ViewAction,
 };
 use crate::ui::design::icons::{
-    icon, CHECK, CHEVRON_DOWN, FOLDER, GEAR, LINK, PLUS, REFRESH, SHIELD_CHECK, SLIDERS, SPARKLES,
-    SPEAKERS_DUAL, TRASH,
+    icon, CHECK, CHEVRON_DOWN, COFFEE, FOLDER, GEAR, LINK, PLUS, REFRESH, SHIELD_CHECK, SLIDERS,
+    SPARKLES, SPEAKERS_DUAL, TRASH,
 };
 use crate::ui::design::theme::{alpha, ink_on, Palette};
 use crate::ui::design::tokens::{RADIUS_CARD, RADIUS_CONTROL, RADIUS_PILL};
@@ -1266,6 +1266,7 @@ impl MixerView {
                 .when(tab.shows(SettingsTab::System), |d| {
                     d.child(recordings_card)
                         .child(self.render_updates_card(&p, cx))
+                        .child(self.render_support_card(&p, cx))
                 }),
         )
     }
@@ -1480,6 +1481,46 @@ impl MixerView {
                         p,
                     ))
             })
+    }
+
+    fn render_support_card(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
+        let reminders_on = !self.settings.support_prompt.dismissed_forever;
+        settings_group("Support & About", p)
+            .child(setting_row(
+                format!("AudLink v{} · MIT Open Source", env!("CARGO_PKG_VERSION")),
+                "Free, standalone Rust + GPUI audio mixer with zero telemetry or hardware lock-in",
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        primary_button("set-github-sponsors", "GitHub Sponsors", p)
+                            .on_click(cx.listener(|view, _, _, cx| view.open_github_sponsors(cx))),
+                    )
+                    .child(
+                        button("set-kofi-support", Some(COFFEE), "Ko-fi", p)
+                            .h(px(30.0))
+                            .on_click(cx.listener(|view, _, _, cx| view.open_kofi(cx))),
+                    ),
+                p,
+            ))
+            .child(div().h(px(1.0)).w_full().bg(p.bg_subtle))
+            .child(setting_row(
+                "Occasional support reminders",
+                "Show a quiet, dismissible support card after 3+ launches (never interrupts mixing)",
+                switch(
+                    "set-support-reminders",
+                    reminders_on,
+                    p.accent,
+                    p,
+                    cx,
+                    |view, cx| {
+                        let next = view.settings.support_prompt.dismissed_forever;
+                        view.set_support_reminders_enabled(next, cx);
+                    },
+                ),
+                p,
+            ))
     }
 
     /// One background release check; the result lands in `update_status`.

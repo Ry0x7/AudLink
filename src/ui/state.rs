@@ -40,9 +40,10 @@ use crate::domain::vst_chain_import::MAX_VST_CHAIN_BYTES;
 use crate::plugins::scan_plugins;
 use crate::system::hotkeys::{format_hotkey_label, gpui_key_to_vk, GlobalHotkeyManager};
 use crate::system::settings::{
-    default_keybinds, default_settings_path, save_settings, AccentColor, HotkeyAction,
-    KeybindEntry, MixerLayout, PotatoAppsDisplay, SpectrumSource, SpectrumStyle, ThemeId,
-    UserSettings, HOTKEY_MOD_ALT, HOTKEY_MOD_CTRL, HOTKEY_MOD_SHIFT, HOTKEY_MOD_WIN,
+    current_unix_secs, default_keybinds, default_settings_path, save_settings, AccentColor,
+    HotkeyAction, KeybindEntry, MixerLayout, PotatoAppsDisplay, SpectrumSource, SpectrumStyle,
+    SupportPromptAction, ThemeId, UserSettings, GITHUB_SPONSORS_URL, HOTKEY_MOD_ALT,
+    HOTKEY_MOD_CTRL, HOTKEY_MOD_SHIFT, HOTKEY_MOD_WIN, KOFI_URL,
 };
 use crate::system::startup::set_startup_enabled;
 use crate::system::state_store::{
@@ -271,6 +272,7 @@ pub struct MixerView {
     eco_mode: Rc<Cell<bool>>,
     ui_hidden: Rc<Cell<bool>>,
     pub(crate) diagnostic_banner_dismissed: bool,
+    pub(crate) support_banner_visible: bool,
     pub(crate) separating_apps: bool,
 
     // Dedicated scroll handles for horizontal channel deck, matrix view & isolated modals/lists
@@ -422,6 +424,12 @@ impl MixerView {
         let show_onboarding = !settings.onboarding_completed;
         let onboarding = show_onboarding
             .then(|| OnboardingState::new(&devices, &state, prefs.ui_mode, &settings));
+
+        let settings_path = default_settings_path();
+        settings.support_prompt.record_launch();
+        let _ = save_settings(&settings_path, &settings);
+        let support_banner_visible =
+            onboarding.is_none() && settings.support_prompt.should_show(current_unix_secs());
 
         let rec_dir = if !recorder.recordings_dir.trim().is_empty() {
             PathBuf::from(&recorder.recordings_dir)
@@ -576,7 +584,7 @@ impl MixerView {
             selected_channel,
             prefs,
             settings,
-            settings_path: default_settings_path(),
+            settings_path,
             tray_available,
             close_to_tray_flag,
             hotkeys,
@@ -586,6 +594,7 @@ impl MixerView {
             eco_mode,
             ui_hidden,
             diagnostic_banner_dismissed: false,
+            support_banner_visible,
             separating_apps: false,
             channel_deck_scroll: ScrollHandle::new(),
             matrix_mix_scroll: ScrollHandle::new(),
@@ -2682,6 +2691,62 @@ impl MixerView {
         }
     }
 
+    fn open_support_url(&mut self, url: &str, platform: &str, cx: &mut Context<Self>) {
+        cx.open_url(url);
+        self.settings
+            .support_prompt
+            .apply_action(SupportPromptAction::Supported, current_unix_secs());
+        self.support_banner_visible = false;
+        self.popover = None;
+        self.save_user_settings();
+        self.push_toast(
+            format!("Opened {platform} in your browser. Thank you for supporting AudLink!"),
+            ToastKind::Info,
+            cx,
+        );
+    }
+
+    pub(crate) fn open_github_sponsors(&mut self, cx: &mut Context<Self>) {
+        self.open_support_url(GITHUB_SPONSORS_URL, "GitHub Sponsors", cx);
+    }
+
+    pub(crate) fn open_kofi(&mut self, cx: &mut Context<Self>) {
+        self.open_support_url(KOFI_URL, "Ko-fi", cx);
+    }
+
+    pub(crate) fn dismiss_support_banner(
+        &mut self,
+        action: SupportPromptAction,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings
+            .support_prompt
+            .apply_action(action, current_unix_secs());
+        self.support_banner_visible = false;
+        self.save_user_settings();
+        cx.notify();
+    }
+
+    pub(crate) fn set_support_reminders_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if enabled {
+            self.settings.support_prompt.dismissed_forever = false;
+            self.settings.support_prompt.snoozed_until_unix_secs = 0;
+        } else {
+            self.settings
+                .support_prompt
+                .apply_action(SupportPromptAction::Never, current_unix_secs());
+            self.support_banner_visible = false;
+        }
+        self.save_user_settings();
+        cx.notify();
+    }
+
+    pub(crate) fn open_support_settings(&mut self, cx: &mut Context<Self>) {
+        self.popover = None;
+        self.settings_tab = SettingsTab::System;
+        self.navigate(NavPage::Settings, cx);
+    }
+
     /// True when the engine captures System Audio via endpoint loopback (no echo of isolated apps).
     pub(crate) fn system_loopback_is_isolated(&self) -> bool {
         system_loopback_isolated(&self.devices, &self.state)
@@ -4276,6 +4341,10 @@ impl MixerView {
             }
             if self.onboarding.is_some() {
                 self.skip_onboarding(cx);
+                return;
+            }
+            if self.support_banner_visible {
+                self.dismiss_support_banner(SupportPromptAction::Later, cx);
                 return;
             }
         }
