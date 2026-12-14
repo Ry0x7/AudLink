@@ -24,9 +24,9 @@ use crate::ui::components::controls::{
     ViewAction,
 };
 use crate::ui::design::icons::{
-    icon, BROADCAST, CHECK, EYE, EYE_OFF, HEADPHONES, LINK, MICROPHONE, PENCIL, PLUS, REFRESH,
-    ROUTING, SEARCH, SLIDERS, SPARKLES, SPEAKER, STOP_SQUARE, TRASH, UNLINK, VOLUME, VOLUME_MUTED,
-    WAVE, WIN_CLOSE,
+    icon, BROADCAST, CHECK, COFFEE, EYE, EYE_OFF, HEADPHONES, HEART, LINK, MICROPHONE, PENCIL,
+    PLUS, REFRESH, ROUTING, SEARCH, SLIDERS, SPARKLES, SPEAKER, STOP_SQUARE, TRASH, UNLINK, VOLUME,
+    VOLUME_MUTED, WAVE, WIN_CLOSE,
 };
 use crate::ui::design::theme::{alpha, modal_shadows, opaque, specular_top_rim, Palette};
 use crate::ui::design::tokens::{RADIUS_CARD, RADIUS_CONTROL, RADIUS_PILL};
@@ -187,6 +187,7 @@ pub enum PopoverKind {
     CustomMixOutputDevice(MixId),
     MixMenu(MatrixMixTarget),
     AddMix,
+    Support,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -450,6 +451,7 @@ impl MixerView {
             }
             PopoverKind::MixMenu(target) => self.popover_mix_menu(target, at, &p, cx)?,
             PopoverKind::AddMix => self.popover_add_mix(&p, cx),
+            PopoverKind::Support => self.popover_support(&p, cx),
         };
         let viewport = window.viewport_size();
         let vp_h = f32::from(viewport.height);
@@ -2769,12 +2771,107 @@ impl MixerView {
         Some((326.0, est_h, col))
     }
 
+    fn popover_support(&self, p: &Palette, cx: &mut Context<Self>) -> (f32, f32, Div) {
+        let col = div()
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .child(
+                div()
+                    .px(px(8.0))
+                    .pt(px(4.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_size(px(TEXT_CONTROL))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.text_primary)
+                            .child("Support AudLink"),
+                    )
+                    .child(
+                        div()
+                            .px(px(7.0))
+                            .py(px(2.0))
+                            .rounded(px(RADIUS_PILL))
+                            .bg(p.bg_inset)
+                            .border_1()
+                            .border_color(p.border_subtle)
+                            .text_size(px(10.5))
+                            .font_family(MONO_FONT_FAMILY)
+                            .font_features(tabular_nums())
+                            .text_color(p.text_muted)
+                            .child(format!("v{}", env!("CARGO_PKG_VERSION"))),
+                    ),
+            )
+            .child(
+                div()
+                    .px(px(8.0))
+                    .pb(px(4.0))
+                    .text_size(px(TEXT_CAPTION))
+                    .text_color(p.text_muted)
+                    .child(
+                        "Free MIT open source. Support ongoing updates on GitHub Sponsors or Ko-fi.",
+                    ),
+            )
+            .child(
+                menu_item(
+                    "pop-sup-sponsors",
+                    Some(HEART),
+                    "GitHub Sponsors",
+                    false,
+                    p.accent,
+                    p,
+                )
+                .on_click(cx.listener(|view, _, _, cx| view.open_github_sponsors(cx))),
+            )
+            .child(
+                menu_item(
+                    "pop-sup-kofi",
+                    Some(COFFEE),
+                    "Support on Ko-fi",
+                    false,
+                    p.accent,
+                    p,
+                )
+                .on_click(cx.listener(|view, _, _, cx| view.open_kofi(cx))),
+            )
+            .child(divider(p))
+            .child(
+                menu_item(
+                    "pop-sup-settings",
+                    Some(SLIDERS),
+                    "About & Support in Settings",
+                    false,
+                    p.text_secondary,
+                    p,
+                )
+                .on_click(cx.listener(|view, _, _, cx| view.open_support_settings(cx))),
+            );
+
+        (276.0, 210.0, col)
+    }
+
     pub(crate) fn render_toasts(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         if self.toasts.is_empty() {
             return None;
         }
         let p = self.palette();
-        let bottom_offset = if self.mini_mode { 84.0 } else { 86.0 };
+        let banner_visible = !self.mini_mode
+            && self.support_banner_visible
+            && self.onboarding.is_none()
+            && self.help.is_none()
+            && self.fx_sheet.is_none()
+            && self.apps_modal_channel.is_none();
+        let bottom_offset = if self.mini_mode {
+            84.0
+        } else if banner_visible {
+            210.0
+        } else {
+            86.0
+        };
 
         let mut stack = div()
             .absolute()

@@ -8,12 +8,12 @@ use gpui::{
 };
 
 use crate::ui::design::icons::{
-    icon, CHEVRON_DOWN, EQ_BANDS, GEAR, HELP_CIRCLE, MIXER, PAD_GRID, ROUTING, SLIDERS, SPARKLES,
-    TAPE_REEL,
+    icon, CHEVRON_DOWN, EQ_BANDS, GEAR, HEART, HELP_CIRCLE, MIXER, PAD_GRID, ROUTING, SLIDERS,
+    SPARKLES, TAPE_REEL,
 };
 use crate::ui::design::theme::Palette;
 use crate::ui::design::tokens::{NAV_ROW_PX, RADIUS_CONTROL, RADIUS_PILL, SPACE_2, SPACE_3};
-use crate::ui::design::typography::{TEXT_BODY, TEXT_CAPTION};
+use crate::ui::design::typography::{MONO_FONT_FAMILY, TEXT_BODY, TEXT_CAPTION};
 use crate::ui::model::NavPage;
 use crate::ui::overlays::popovers::PopoverKind;
 use crate::ui::state::MixerView;
@@ -140,6 +140,23 @@ impl MixerView {
                 .child(icon(CHEVRON_DOWN, 12.0, p.text_muted))
         };
 
+        let support_tile = rail_tile(
+            "sb-support",
+            icon(HEART, 20.0, p.text_muted).into_any_element(),
+            "Support",
+            collapsed,
+            &p,
+        )
+        .when(!collapsed, |d| {
+            d.child(
+                div()
+                    .text_size(px(10.5))
+                    .font_family(MONO_FONT_FAMILY)
+                    .text_color(p.text_muted)
+                    .child(format!("v{}", env!("CARGO_PKG_VERSION"))),
+            )
+        });
+
         let footer = div()
             .flex()
             .flex_col()
@@ -156,6 +173,7 @@ impl MixerView {
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(|view, _, _, cx| view.open_onboarding(cx))),
             )
+            .child(Self::popover_opener(support_tile, PopoverKind::Support, cx))
             .child(
                 rail_tile(
                     "sb-help",

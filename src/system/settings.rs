@@ -238,6 +238,73 @@ pub enum SpectrumSource {
     Selected,
 }
 
+/// Canonical GitHub Sponsors URL for AudLink support controls.
+pub const GITHUB_SPONSORS_URL: &str = "https://github.com/sponsors/Ry0x7";
+/// Canonical Ko-fi URL for AudLink support controls.
+pub const KOFI_URL: &str = "https://ko-fi.com/ry0x7";
+/// Minimum launched desktop sessions before showing the occasional support reminder.
+pub const SUPPORT_PROMPT_MIN_LAUNCHES: u32 = 3;
+/// Cooldown after clicking "Maybe later" or dismissing the banner (14 days).
+pub const SUPPORT_PROMPT_LATER_SECS: u64 = 14 * 24 * 60 * 60;
+/// Extended cooldown after opening GitHub Sponsors or Ko-fi (60 days).
+pub const SUPPORT_PROMPT_THANKED_SECS: u64 = 60 * 24 * 60 * 60;
+
+/// User response to the desktop GUI's occasional support reminder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SupportPromptAction {
+    Later,
+    Supported,
+    Never,
+}
+
+/// Non-nagging support reminder schedule persisted inside `settings.json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SupportPromptState {
+    pub launch_count: u32,
+    pub snoozed_until_unix_secs: u64,
+    pub dismissed_forever: bool,
+}
+
+impl SupportPromptState {
+    /// Increments the persisted launch counter once per app startup.
+    pub fn record_launch(&mut self) {
+        self.launch_count = self.launch_count.saturating_add(1);
+    }
+
+    /// True when the user has launched at least 3 sessions and no opt-out or cooldown is active.
+    pub const fn should_show(&self, now_unix_secs: u64) -> bool {
+        !self.dismissed_forever
+            && self.launch_count >= SUPPORT_PROMPT_MIN_LAUNCHES
+            && now_unix_secs >= self.snoozed_until_unix_secs
+    }
+
+    /// Updates cooldown or opt-out flags after user interaction with support controls.
+    pub const fn apply_action(&mut self, action: SupportPromptAction, now_unix_secs: u64) {
+        match action {
+            SupportPromptAction::Later => {
+                self.snoozed_until_unix_secs =
+                    now_unix_secs.saturating_add(SUPPORT_PROMPT_LATER_SECS);
+            }
+            SupportPromptAction::Supported => {
+                self.snoozed_until_unix_secs =
+                    now_unix_secs.saturating_add(SUPPORT_PROMPT_THANKED_SECS);
+            }
+            SupportPromptAction::Never => {
+                self.dismissed_forever = true;
+                self.snoozed_until_unix_secs = 0;
+            }
+        }
+    }
+}
+
+/// Returns current UNIX epoch seconds safely without panicking on clock anomalies.
+pub fn current_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
 /// Global hotkey actions dispatched by [`crate::system::hotkeys::GlobalHotkeyManager`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -352,6 +419,8 @@ pub struct UserSettings {
     pub potato_spectrum_style: SpectrumStyle,
     #[serde(default)]
     pub potato_spectrum_source: SpectrumSource,
+    #[serde(default)]
+    pub support_prompt: SupportPromptState,
 }
 
 impl UserSettings {
@@ -451,6 +520,7 @@ impl Default for UserSettings {
             potato_studio_dock: true,
             potato_spectrum_style: SpectrumStyle::Bars,
             potato_spectrum_source: SpectrumSource::Master,
+            support_prompt: SupportPromptState::default(),
         }
     }
 }
@@ -766,5 +836,61 @@ mod tests {
 
         s.wavelink_pro_mode = None;
         assert!(!s.effective_pro_mode(false));
+    }
+
+    #[test]
+    fn support_prompt_schedule_and_persistence_work_cleanly() {
+        assert_eq!(GITHUB_SPONSORS_URL, "https://github.com/sponsors/Ry0x7");
+        assert_eq!(KOFI_URL, "https://ko-fi.com/ry0x7");
+        assert_eq!(SUPPORT_PROMPT_MIN_LAUNCHES, 3);
+        assert_eq!(SUPPORT_PROMPT_LATER_SECS, 14 * 24 * 60 * 60);
+        assert_eq!(SUPPORT_PROMPT_THANKED_SECS, 60 * 24 * 60 * 60);
+
+        let legacy: UserSettings = serde_json::from_str("{}").expect("legacy settings");
+        assert_eq!(legacy.support_prompt, SupportPromptState::default());
+
+        let now = 1_700_000_000u64;
+        let mut state = SupportPromptState::default();
+        assert!(!state.should_show(now));
+
+        state.record_launch();
+        assert_eq!(state.launch_count, 1);
+        assert!(!state.should_show(now));
+
+        state.record_launch();
+        assert_eq!(state.launch_count, 2);
+        assert!(!state.should_show(now));
+
+        state.record_launch();
+        assert_eq!(state.launch_count, 3);
+        assert!(state.should_show(now));
+
+        state.apply_action(SupportPromptAction::Later, now);
+        assert!(!state.should_show(now));
+        assert!(!state.should_show(now + SUPPORT_PROMPT_LATER_SECS - 1));
+        assert!(state.should_show(now + SUPPORT_PROMPT_LATER_SECS));
+
+        state.apply_action(SupportPromptAction::Supported, now);
+        assert!(!state.should_show(now + SUPPORT_PROMPT_LATER_SECS));
+        assert!(!state.should_show(now + SUPPORT_PROMPT_THANKED_SECS - 1));
+        assert!(state.should_show(now + SUPPORT_PROMPT_THANKED_SECS));
+
+        state.apply_action(SupportPromptAction::Never, now);
+        assert!(state.dismissed_forever);
+        assert!(!state.should_show(now + SUPPORT_PROMPT_THANKED_SECS * 100));
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("settings.json");
+        let custom = UserSettings {
+            support_prompt: SupportPromptState {
+                launch_count: 5,
+                snoozed_until_unix_secs: now + 999,
+                dismissed_forever: false,
+            },
+            ..UserSettings::default()
+        };
+        save_settings(&path, &custom).expect("save");
+        let loaded = load_settings(&path).expect("load");
+        assert_eq!(loaded.support_prompt, custom.support_prompt);
     }
 }
