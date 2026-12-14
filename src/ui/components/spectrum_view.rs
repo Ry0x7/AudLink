@@ -40,6 +40,31 @@ pub(crate) fn snapped_spectrum_layout(ox: f32, w: f32, gap: f32, bands: usize) -
     (start_x, bar_w, step)
 }
 
+/// Calm, single-quad studio baseline rendered when Low-Resource Eco Mode is active
+/// (skips 64+ per-frame FFT gradient/peak quads on older integrated GPUs).
+pub fn paint_eco_spectrum_floor(
+    b: Bounds<Pixels>,
+    p: &Palette,
+    eq_backdrop: bool,
+    window: &mut Window,
+) {
+    if eq_backdrop {
+        return;
+    }
+    let w = f32::from(b.size.width).max(1.0);
+    let h = f32::from(b.size.height).max(1.0);
+    let ox = f32::from(b.origin.x);
+    let oy = f32::from(b.origin.y);
+    let bar_h = 2.0_f32.min(h);
+    window.paint_quad(fill(
+        bounds(
+            point(px(ox), px((oy + h - bar_h).round())),
+            size(px(w), px(bar_h)),
+        ),
+        alpha(p.border_subtle, 0.75),
+    ));
+}
+
 /// Paints 32 log-spaced gradient spectrum bars with rounded top caps and crisp peak-hold ticks.
 ///
 /// When `eq_backdrop` is `true`, uses subtle translucency so the 8-band EQ curve and band

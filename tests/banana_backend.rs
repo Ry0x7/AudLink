@@ -161,3 +161,74 @@ async fn recorder_writes_valid_wav_end_to_end() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }
+
+#[tokio::test]
+async fn duplicate_loopback_guards_bus_detach_and_unisolated_app_echo_safety() {
+    let router = build_router(service_with(Arc::new(MockAudioBackend::new())));
+    let (_, channels) = call(&router, Method::GET, "/api/v1/channels", None).await;
+    let game_id = channels[1]["id"].as_str().unwrap().to_owned();
+    let music_id = channels[2]["id"].as_str().unwrap().to_owned();
+    let voice_id = channels[3]["id"].as_str().unwrap().to_owned();
+
+    // Assign a playback loopback device to Game.
+    let (status, _) = call(
+        &router,
+        Method::PUT,
+        &format!("/api/v1/channels/{game_id}/source"),
+        Some(r#"{"type":"loopback_device","device_id":"mock-speakers"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Assigning the same LoopbackDevice to Music fails with 400 validation error on `source`.
+    let (status, dup) = call(
+        &router,
+        Method::PUT,
+        &format!("/api/v1/channels/{music_id}/source"),
+        Some(r#"{"type":"loopback_device","device_id":"mock-speakers"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{dup}");
+    assert_eq!(dup["error"]["field"], "source");
+
+    // Assigning A1 to `mock-speakers` detaches Game's LoopbackDevice to `none`,
+    // and capturing A1's active output device is rejected.
+    let (status, _) = call(
+        &router,
+        Method::PATCH,
+        "/api/v1/buses/a1",
+        Some(r#"{"output_device_id":"mock-speakers"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, game) = call(
+        &router,
+        Method::GET,
+        &format!("/api/v1/channels/{game_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(game["source"]["type"], "none");
+
+    let (status, feedback) = call(
+        &router,
+        Method::PUT,
+        &format!("/api/v1/channels/{music_id}/source"),
+        Some(r#"{"type":"loopback_device","device_id":"mock-speakers"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{feedback}");
+    assert_eq!(feedback["error"]["field"], "source");
+
+    // Binding an un-isolated app turns OFF A1 (echo-safe) and keeps B1 ON.
+    let (status, bound) = call(
+        &router,
+        Method::PUT,
+        &format!("/api/v1/channels/{voice_id}/source"),
+        Some(r#"{"type":"application","process_name":"Discord.exe"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{bound}");
+    assert_eq!(bound["route_to_monitor"], false);
+    assert_eq!(bound["route_to_stream"], true);
+}

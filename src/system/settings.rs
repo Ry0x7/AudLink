@@ -302,6 +302,16 @@ pub struct UserSettings {
     pub exclusive_mode: bool,
     /// Opt-in: check GitHub Releases once at launch (never polls).
     pub auto_update: bool,
+    #[serde(default)]
+    pub voicemeeter_mode: bool,
+    #[serde(default)]
+    pub auto_separate_apps_on_launch: bool,
+    #[serde(default)]
+    pub low_resource_mode: bool,
+    #[serde(default)]
+    pub wavelink_pro_mode: Option<bool>,
+    #[serde(default)]
+    pub voicemeeter_pro_mode: Option<bool>,
 }
 
 impl UserSettings {
@@ -377,6 +387,11 @@ impl Default for UserSettings {
             buffer_frames: 256,
             exclusive_mode: false,
             auto_update: false,
+            voicemeeter_mode: false,
+            auto_separate_apps_on_launch: false,
+            low_resource_mode: false,
+            wavelink_pro_mode: None,
+            voicemeeter_pro_mode: None,
         }
     }
 }
@@ -437,8 +452,18 @@ mod tests {
 
     #[test]
     fn user_settings_new_flags_default_and_roundtrip_cleanly() {
+        let empty: UserSettings = serde_json::from_str("{}").expect("empty json");
+        assert!(!empty.voicemeeter_mode);
+        assert!(!empty.auto_separate_apps_on_launch);
+        assert!(!empty.low_resource_mode);
+        assert_eq!(empty.wavelink_pro_mode, None);
+        assert_eq!(empty.voicemeeter_pro_mode, None);
+
         let legacy: UserSettings =
             serde_json::from_str(r#"{"voicemeeter_mode": true}"#).expect("legacy json");
+        assert!(legacy.voicemeeter_mode);
+        assert!(!legacy.auto_separate_apps_on_launch);
+        assert!(!legacy.low_resource_mode);
         assert!(!legacy.audiophile_mode);
         assert_eq!(legacy.secondary_speakers_device_id, None);
         assert_eq!(legacy.dual_output_mode, DualOutputMode::Primary);
@@ -457,10 +482,17 @@ mod tests {
             secondary_speakers_device_id: Some("dev-speakers".into()),
             dual_output_mode: DualOutputMode::Both,
             horizontal_mixer: true,
+            voicemeeter_mode: true,
+            auto_separate_apps_on_launch: true,
+            low_resource_mode: true,
+            wavelink_pro_mode: Some(false),
+            voicemeeter_pro_mode: Some(true),
             ..UserSettings::default()
         };
         save_settings(&path, &custom).expect("save");
         let loaded = load_settings(&path).expect("load");
+        assert_eq!(loaded.wavelink_pro_mode, Some(false));
+        assert_eq!(loaded.voicemeeter_pro_mode, Some(true));
         assert_eq!(loaded, custom);
     }
 

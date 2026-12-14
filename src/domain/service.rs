@@ -8,16 +8,20 @@ use tokio::sync::{broadcast, watch};
 
 use uuid::Uuid;
 
+use crate::audio::app_routing::{
+    classify_virtual_sink, detect_virtual_sink_summary, VirtualSinkProvider,
+};
 use crate::domain::models::{
     infer_channel_kind_for_app, AntiFeedbackConfig, AudioAppInfo, AudioDeviceInfo, AudioDirection,
-    AudioEngineConfig, AudioEngineStatus, AudioSource, AuditionMode, AuditionTarget, BananaBus,
-    BusPatch, ChannelConfig, ChannelId, ChannelKind, ChannelMixSend, ChannelPatch, ChannelState,
-    CustomMixPatch, CustomMixState, DspChainConfig, DualOutputMode, InputChannelMode,
-    IntellipanConfig, MasterBusState, MeterSnapshot, MixColumnId, MixId, MixKind, MixerEvent,
-    MixerSnapshot, MixerState, OutputBus, PluginDescriptor, PluginParamValue, PluginSlotState,
-    Profile, ProfileSummary, RecorderStatus, RecordingSource, SimpleFxConfig, SoundPad,
-    SpatialConfig, SpatialPreset, VoicePreset, WavBitDepth, MAX_CHANNELS, MAX_CHANNEL_PLUGINS,
-    MAX_CUSTOM_MIXES, MAX_GAIN_DB, MAX_NAME_LEN, MAX_PLUGIN_PARAMS, MIN_GAIN_DB,
+    AudioEngineConfig, AudioEngineStatus, AudioSource, AuditionMode, AuditionTarget,
+    AutoSeparateSummary, BananaBus, BusPatch, ChannelConfig, ChannelId, ChannelKind,
+    ChannelMixSend, ChannelPatch, ChannelState, CustomMixPatch, CustomMixState, DspChainConfig,
+    DualOutputMode, EndpointAppSession, InputChannelMode, IntellipanConfig, MasterBusState,
+    MeterSnapshot, MixColumnId, MixId, MixKind, MixerEvent, MixerSnapshot, MixerState, OutputBus,
+    PluginDescriptor, PluginParamValue, PluginSlotState, Profile, ProfileSummary, RecorderStatus,
+    RecordingSource, RoutingDiagnostics, SimpleFxConfig, SoundPad, SpatialConfig, SpatialPreset,
+    VoicePreset, WavBitDepth, MAX_CHANNELS, MAX_CHANNEL_PLUGINS, MAX_CUSTOM_MIXES, MAX_GAIN_DB,
+    MAX_NAME_LEN, MAX_PLUGIN_PARAMS, MIN_GAIN_DB,
 };
 use crate::domain::ports::{AudioBackend, ProfileRepository};
 use crate::domain::presets::{apply_simple_comp_gate, apply_voice_preset};
@@ -95,6 +99,12 @@ impl MixerService {
         self.audio.status()
     }
 
+    /// Hints the audio backend to throttle or suspend heavy telemetry (FFT / meter snapshots)
+    /// when Low-Resource Eco Mode is active or the desktop UI is hidden/minimized.
+    pub fn set_telemetry_power_mode(&self, eco_mode: bool, ui_hidden: bool) {
+        self.audio.set_telemetry_power_mode(eco_mode, ui_hidden);
+    }
+
     pub fn list_devices(&self) -> Result<Vec<AudioDeviceInfo>> {
         self.audio.list_devices()
     }
@@ -122,6 +132,7 @@ impl MixerService {
         let mut isolated_for_rollback: Option<AudioSource> = None;
         if let Some(source) = config.source.take() {
             let valid = validate_audio_source(&source)?;
+            validate_source_conflicts(&self.state.read(), None, &valid)?;
             let was_isolated = valid.is_isolated();
             let resolved = self.try_isolate_source(valid, config.kind, None);
             if !was_isolated && resolved.is_isolated() {
@@ -137,7 +148,11 @@ impl MixerService {
                     max: MAX_CHANNELS,
                 });
             }
-            let ch = ChannelState::from_config(config, state.channels.len());
+            if let Some(ref src) = config.source {
+                validate_source_conflicts(state, None, src)?;
+            }
+            let mut ch = ChannelState::from_config(config, state.channels.len());
+            apply_app_source_echo_safe_routes(&mut ch);
             state.channels.push(ch.clone());
             Ok(ch)
         });
@@ -233,20 +248,22 @@ impl MixerService {
         let existing = self.get_channel(id)?;
         let old_source = existing.source.clone();
         let mut isolated_for_rollback: Option<AudioSource> = None;
-        let mut newly_isolated = false;
         if let Some(source) = patch.source.take() {
             let valid = validate_audio_source(&source)?;
+            validate_source_conflicts(&self.state.read(), Some(id), &valid)?;
             let was_isolated = valid.is_isolated();
             let target_kind = patch.kind.unwrap_or(existing.kind);
             let resolved = self.try_isolate_source(valid, target_kind, Some(id));
             if !was_isolated && resolved.is_isolated() {
                 isolated_for_rollback = Some(resolved.clone());
-                newly_isolated = true;
             }
             patch.source = Some(resolved);
         }
 
         let res = self.mutate_state(|state| {
+            if let Some(ref src) = patch.source {
+                validate_source_conflicts(state, Some(id), src)?;
+            }
             let ch = state
                 .channels
                 .iter_mut()
@@ -267,10 +284,7 @@ impl MixerService {
             }
             if let Some(source) = patch.source {
                 ch.set_source(source);
-                if newly_isolated {
-                    ch.set_route(BananaBus::A1, true);
-                    ch.set_route(BananaBus::B1, true);
-                }
+                apply_app_source_echo_safe_routes(ch);
             }
             if let Some(input_mode) = patch.input_mode {
                 ch.input_mode = input_mode;
@@ -1141,6 +1155,7 @@ impl MixerService {
         validate_bus_patch(&patch)?;
 
         let mut released_isolated: Vec<AudioSource> = Vec::new();
+        let mut cleared_loopbacks = 0usize;
         let ((master, state_after), revision) = self.mutate_state(|state| {
             let target = state.master.bus_mut(bus);
             if let Some(gain_db) = patch.gain_db {
@@ -1159,6 +1174,7 @@ impl MixerService {
                 };
                 if !trimmed.is_empty() {
                     released_isolated = detach_isolated_apps_from_device(state, trimmed);
+                    cleared_loopbacks = detach_loopback_channels_from_device(state, trimmed);
                 }
             }
             if let Some(audition) = patch.monitor_output_mix {
@@ -1177,7 +1193,8 @@ impl MixerService {
             if let Some(mirror) = patch.dual_output_mirror_audition {
                 state.master.dual_output_mirror_audition = mirror;
             }
-            let detached_state = (!released_isolated.is_empty()).then(|| state.clone());
+            let detached_state =
+                (!released_isolated.is_empty() || cleared_loopbacks > 0).then(|| state.clone());
             Ok((state.master.clone(), detached_state))
         })?;
 
@@ -1260,6 +1277,25 @@ impl MixerService {
                 ..Default::default()
             },
         )
+    }
+
+    /// Toggles Voicemeeter independent-bus mode cleanly with zero cross-mode audio bleed.
+    pub fn set_voicemeeter_mode(&self, enabled: bool) -> Result<MasterBusState> {
+        let (master, revision) = self.mutate_state(|state| {
+            state.master.voicemeeter_mode = enabled;
+            state.master.dual_output_mirror_audition = !enabled;
+            if !enabled {
+                state.master.audition_custom_mix_id = None;
+                state.master.audition_mode = AuditionMode::Monitor;
+                state.master.monitor_output_mix = OutputBus::Monitor;
+            }
+            Ok(state.master.clone())
+        })?;
+        self.emit(MixerEvent::MasterUpdated {
+            revision,
+            master: Box::new(master.clone()),
+        });
+        Ok(master)
     }
 
     pub fn switch_output_device(
@@ -1360,6 +1396,74 @@ impl MixerService {
         Ok(())
     }
 
+    /// Case-insensitively looks up a saved profile and returns its snapshot without activating it.
+    pub fn find_profile_snapshot(&self, name: &str) -> Result<Option<MixerSnapshot>> {
+        let target = name.trim();
+        if target.is_empty() {
+            return Ok(None);
+        }
+        let Some(matched) = self
+            .profiles
+            .list_profiles()?
+            .into_iter()
+            .find(|p| p.name.eq_ignore_ascii_case(target))
+        else {
+            return Ok(None);
+        };
+        Ok(self
+            .profiles
+            .get_profile(&matched.name)?
+            .map(|p| p.snapshot))
+    }
+
+    /// Atomically swaps workspace channels, master, custom mixes, and mix order from `snapshot`
+    /// while keeping `state.engine` intact, resetting `selected_spectrum_channel`, and releasing
+    /// only displaced isolated app endpoints not identically present in `snapshot`.
+    pub fn replace_mixer_snapshot(
+        &self,
+        snapshot: MixerSnapshot,
+        active_profile: Option<String>,
+    ) -> Result<MixerState> {
+        validate_mixer_snapshot(&snapshot)?;
+        let incoming_isolated: HashSet<(String, String)> = snapshot
+            .channels
+            .iter()
+            .filter_map(|c| isolated_source_key(&c.source))
+            .collect();
+
+        let ((mut next_state, displaced_isolated), revision) = self.mutate_state(|state| {
+            let displaced: Vec<AudioSource> = state
+                .channels
+                .iter()
+                .filter(|c| {
+                    c.source.is_isolated()
+                        && !isolated_source_key(&c.source)
+                            .is_some_and(|k| incoming_isolated.contains(&k))
+                })
+                .map(|c| c.source.clone())
+                .collect();
+            state.channels = snapshot.channels;
+            state.master = snapshot.master;
+            state.custom_mixes = snapshot.custom_mixes;
+            state.mix_order = snapshot.mix_order;
+            state.selected_spectrum_channel = None;
+            state.active_profile = active_profile;
+            normalize_state(state);
+            Ok((state.clone(), displaced))
+        })?;
+        next_state.revision = revision;
+
+        for src in &displaced_isolated {
+            self.release_isolated_source(src);
+        }
+
+        self.emit(MixerEvent::StateUpdated {
+            revision,
+            state: Box::new(next_state.clone()),
+        });
+        Ok(next_state)
+    }
+
     /// Non-destructively imports a Voicemeeter / Banana / Potato `.xml` profile:
     /// backs up the current live mix as `"Before Voicemeeter Import"` (once), saves the imported
     /// mix as a new profile, activates it on the live audio engine, and broadcasts updates.
@@ -1389,7 +1493,7 @@ impl MixerService {
             master: parsed.master.clone(),
             engine,
             custom_mixes: parsed.custom_mixes.clone(),
-            mix_order: Vec::new(),
+            mix_order: parsed.mix_order.clone(),
         };
         validate_mixer_snapshot(&candidate_snapshot)?;
 
@@ -1411,16 +1515,17 @@ impl MixerService {
         let deduped = unique_channel_name(&base_name, taken.iter().map(String::as_str));
         let final_name = validate_profile_name(&deduped)?;
 
-        let (next_state, revision) = self.mutate_state(|state| {
+        let (mut next_state, revision) = self.mutate_state(|state| {
             state.channels = parsed.channels;
             state.master = parsed.master;
             state.custom_mixes = parsed.custom_mixes;
-            state.mix_order.clear();
+            state.mix_order = parsed.mix_order;
             state.selected_spectrum_channel = None;
             state.active_profile = Some(final_name.clone());
             normalize_state(state);
             Ok(state.clone())
         })?;
+        next_state.revision = revision;
 
         for src in &old_isolated {
             self.release_isolated_source(src);
@@ -1453,8 +1558,297 @@ impl MixerService {
         })
     }
 
+    /// Switches cleanly to the full Voicemeeter Potato preset (`A1`–`A5`, `B1`–`B3`), backing up
+    /// the current live mix once as `"Before Voicemeeter Potato"` and saving `"Voicemeeter Potato"`.
+    pub fn apply_voicemeeter_potato_preset(&self) -> Result<MixerState> {
+        const BACKUP_PROFILE: &str = "Before Voicemeeter Potato";
+        const POTATO_PROFILE: &str = "Voicemeeter Potato";
+
+        let devices = self.audio.list_devices()?;
+        let preset = MixerState::voicemeeter_potato_preset(&devices);
+
+        let (engine, live_snapshot, old_isolated) = {
+            let guard = self.state.read();
+            let isolated: Vec<AudioSource> = guard
+                .channels
+                .iter()
+                .filter(|c| c.source.is_isolated())
+                .map(|c| c.source.clone())
+                .collect();
+            (guard.engine, guard.to_snapshot(), isolated)
+        };
+
+        let candidate_snapshot = MixerSnapshot {
+            channels: preset.channels.clone(),
+            master: preset.master.clone(),
+            engine,
+            custom_mixes: preset.custom_mixes.clone(),
+            mix_order: preset.mix_order.clone(),
+        };
+        validate_mixer_snapshot(&candidate_snapshot)?;
+
+        let has_backup = self
+            .profiles
+            .list_profiles()?
+            .iter()
+            .any(|p| p.name.eq_ignore_ascii_case(BACKUP_PROFILE));
+        if !has_backup {
+            self.profiles.save_profile(Profile {
+                name: BACKUP_PROFILE.to_owned(),
+                updated_at_ms: unix_timestamp_ms(),
+                snapshot: live_snapshot,
+            })?;
+        }
+
+        let (mut next_state, revision) = self.mutate_state(|state| {
+            state.channels = preset.channels;
+            state.master = preset.master;
+            state.custom_mixes = preset.custom_mixes;
+            state.mix_order = preset.mix_order;
+            state.selected_spectrum_channel = None;
+            state.active_profile = Some(POTATO_PROFILE.to_owned());
+            normalize_state(state);
+            Ok(state.clone())
+        })?;
+        next_state.revision = revision;
+
+        for src in &old_isolated {
+            self.release_isolated_source(src);
+        }
+
+        self.profiles.save_profile(Profile {
+            name: POTATO_PROFILE.to_owned(),
+            updated_at_ms: unix_timestamp_ms(),
+            snapshot: next_state.to_snapshot(),
+        })?;
+
+        self.emit(MixerEvent::ProfileActivated {
+            revision,
+            name: POTATO_PROFILE.to_owned(),
+        });
+        self.emit(MixerEvent::StateUpdated {
+            revision,
+            state: Box::new(next_state.clone()),
+        });
+
+        Ok(next_state)
+    }
+
     pub fn list_audio_apps(&self) -> Result<Vec<AudioAppInfo>> {
         self.audio.list_audio_apps()
+    }
+
+    pub fn list_endpoint_app_sessions(&self) -> Result<Vec<EndpointAppSession>> {
+        self.audio.list_endpoint_app_sessions()
+    }
+
+    pub fn set_app_session_volume(
+        &self,
+        endpoint_id: &str,
+        process_name: &str,
+        pid: Option<u32>,
+        volume: f32,
+    ) -> Result<()> {
+        let endpoint_id = validate_ident("endpoint_id", endpoint_id)?;
+        let process_name = validate_ident("process_name", process_name)?;
+        validate_range("volume", volume, 0.0, 1.0)?;
+        self.audio
+            .set_app_session_volume(&endpoint_id, &process_name, pid, volume)
+    }
+
+    pub fn set_app_session_mute(
+        &self,
+        endpoint_id: &str,
+        process_name: &str,
+        pid: Option<u32>,
+        muted: bool,
+    ) -> Result<()> {
+        let endpoint_id = validate_ident("endpoint_id", endpoint_id)?;
+        let process_name = validate_ident("process_name", process_name)?;
+        self.audio
+            .set_app_session_mute(&endpoint_id, &process_name, pid, muted)
+    }
+
+    /// Diagnoses virtual sink availability, single-interface overlap risks, and duplicate/feedback
+    /// loopback conflicts on the live mixer state.
+    pub fn routing_diagnostics(&self) -> Result<RoutingDiagnostics> {
+        let devices = self.audio.list_devices()?;
+        let guard = self.state.read();
+        Ok(analyze_routing_diagnostics(&guard, &devices))
+    }
+
+    /// Atomically clears duplicate/output-conflict loopback sources and guards un-isolated
+    /// `DefaultSystemLoopback` overlap with per-app channels.
+    pub fn fix_routing_conflicts(&self) -> Result<usize> {
+        let devices = self.audio.list_devices()?;
+        {
+            let guard = self.state.read();
+            let diag = analyze_routing_diagnostics(&guard, &devices);
+            if diag.duplicate_loopback_channels.is_empty()
+                && diag.output_loopback_conflicts.is_empty()
+                && !diag.system_overlap_warning
+            {
+                return Ok(0);
+            }
+        }
+
+        self.mutate_and_broadcast(|state| {
+            let diag = analyze_routing_diagnostics(state, &devices);
+            let clear_ids: HashSet<ChannelId> = diag
+                .duplicate_loopback_channels
+                .iter()
+                .chain(diag.output_loopback_conflicts.iter())
+                .copied()
+                .collect();
+            let mut fixes = 0usize;
+            for ch in &mut state.channels {
+                if clear_ids.contains(&ch.id) && ch.source != AudioSource::None {
+                    ch.set_source(AudioSource::None);
+                    fixes += 1;
+                }
+            }
+            if diag.system_overlap_warning {
+                for ch in &mut state.channels {
+                    if ch.source == AudioSource::DefaultSystemLoopback
+                        && (ch.route_to_monitor || ch.route_to_stream)
+                    {
+                        ch.set_route(BananaBus::A1, false);
+                        ch.set_route(BananaBus::B1, false);
+                        fixes += 1;
+                    }
+                }
+            }
+            Ok(fixes)
+        })
+    }
+
+    /// Splits running audio apps onto separate mixer channels (reusing matching empty strips first,
+    /// isolating onto virtual sinks when available, staying echo-safe off A1 when un-isolated, and
+    /// guarding `System` against doubling apps on `Stream Mix`).
+    pub fn auto_separate_apps(&self) -> Result<AutoSeparateSummary> {
+        let raw_apps = self.audio.list_audio_apps()?;
+        let mut seen_stems = HashSet::new();
+        let mut apps = Vec::new();
+        for app in raw_apps {
+            if app.pid == 0 || app.process_name.trim().is_empty() {
+                continue;
+            }
+            if seen_stems.insert(process_stem_key(&app.process_name)) {
+                apps.push(app);
+            }
+        }
+
+        let has_active = apps.iter().any(|a| a.has_active_audio_session);
+        let candidates: Vec<AudioAppInfo> = if has_active {
+            apps.into_iter()
+                .filter(|a| a.has_active_audio_session)
+                .collect()
+        } else {
+            apps.into_iter()
+                .filter(|a| {
+                    is_known_audio_app(&a.process_name)
+                        && infer_channel_kind_for_app(&a.process_name) != ChannelKind::Custom
+                })
+                .take(4)
+                .collect()
+        };
+
+        let mut summary = AutoSeparateSummary::default();
+        for app in candidates {
+            let app_stem = process_stem_key(&app.process_name);
+            let snapshot = self.state.read().clone();
+            let already_bound = snapshot.channels.iter().any(|c| {
+                matches!(
+                    &c.source,
+                    AudioSource::Application { process_name, .. }
+                        if process_stem_key(process_name) == app_stem
+                )
+            });
+            if already_bound {
+                summary.skipped_already_bound += 1;
+                continue;
+            }
+
+            let inferred_kind = infer_channel_kind_for_app(&app.process_name);
+            let matching_empty = snapshot
+                .channels
+                .iter()
+                .find(|c| !c.hidden && c.source == AudioSource::None && c.kind == inferred_kind)
+                .or_else(|| {
+                    snapshot.channels.iter().find(|c| {
+                        !c.hidden
+                            && c.source == AudioSource::None
+                            && (c.kind == ChannelKind::Aux
+                                || c.name.to_ascii_lowercase().contains("vaio"))
+                    })
+                });
+
+            if let Some(ch) = matching_empty {
+                let bound = self.set_channel_source(
+                    ch.id,
+                    AudioSource::Application {
+                        process_name: app.process_name.clone(),
+                        pid: Some(app.pid),
+                        isolated_device_id: None,
+                        isolated_device_name: None,
+                    },
+                )?;
+                summary.bound_existing_channels += 1;
+                if bound.source.is_isolated() {
+                    summary.isolated_count += 1;
+                } else {
+                    summary.unisolated_count += 1;
+                }
+                summary
+                    .assigned_apps
+                    .push(clean_app_channel_name(&app.display_name, &app.process_name));
+            } else if snapshot.channels.len() < MAX_CHANNELS {
+                let created = self.create_app_channel(app)?;
+                summary.created_channels += 1;
+                if created.source.is_isolated() {
+                    summary.isolated_count += 1;
+                } else {
+                    summary.unisolated_count += 1;
+                }
+                summary.assigned_apps.push(created.name);
+            }
+        }
+
+        let diag = self.routing_diagnostics()?;
+        summary.single_interface_mode = diag.single_interface_mode;
+
+        if !diag.system_isolated {
+            let (guarded_state, revision) = self.mutate_state(|state| {
+                let has_app = state
+                    .channels
+                    .iter()
+                    .any(|c| matches!(c.source, AudioSource::Application { .. }));
+                if !has_app {
+                    return Ok(None);
+                }
+                let mut changed = false;
+                for ch in &mut state.channels {
+                    if ch.source == AudioSource::DefaultSystemLoopback
+                        && (ch.route_to_monitor || ch.route_to_stream)
+                    {
+                        ch.set_route(BananaBus::A1, false);
+                        ch.set_route(BananaBus::B1, false);
+                        changed = true;
+                    }
+                }
+                Ok(changed.then(|| state.clone()))
+            })?;
+            if let Some(mut next_state) = guarded_state {
+                next_state.revision = revision;
+                self.emit(MixerEvent::StateUpdated {
+                    revision,
+                    state: Box::new(next_state),
+                });
+                summary.system_overlap_guarded = true;
+            }
+        }
+
+        Ok(summary)
     }
 
     /// Rebinds a channel's capture source; automatically isolates app sources onto a free
@@ -1462,25 +1856,33 @@ impl MixerService {
     pub fn set_channel_source(&self, id: ChannelId, source: AudioSource) -> Result<ChannelState> {
         let source = validate_audio_source(&source)?;
         let existing = self.get_channel(id)?;
+        validate_source_conflicts(&self.state.read(), Some(id), &source)?;
         let old_source = existing.source.clone();
         let was_isolated = source.is_isolated();
         let resolved = self.try_isolate_source(source, existing.kind, Some(id));
         let newly_isolated = !was_isolated && resolved.is_isolated();
         let rollback = newly_isolated.then(|| resolved.clone());
 
-        let res = self.mutate_channel(id, |ch| {
+        let res = self.mutate_state(|state| {
+            validate_source_conflicts(state, Some(id), &resolved)?;
+            let ch = state
+                .channels
+                .iter_mut()
+                .find(|c| c.id == id)
+                .ok_or_else(|| AudLinkError::not_found("channel", id.to_string()))?;
             ch.set_source(resolved);
-            if newly_isolated {
-                ch.set_route(BananaBus::A1, true);
-                ch.set_route(BananaBus::B1, true);
-            }
-            Ok(())
+            apply_app_source_echo_safe_routes(ch);
+            Ok(ch.clone())
         });
         match res {
-            Ok(updated) => {
+            Ok((updated, revision)) => {
                 if old_source.is_isolated() && old_source != updated.source {
                     self.release_isolated_source(&old_source);
                 }
+                self.emit(MixerEvent::ChannelUpdated {
+                    revision,
+                    channel: Box::new(updated.clone()),
+                });
                 Ok(updated)
             }
             Err(err) => {
@@ -1598,7 +2000,12 @@ impl MixerService {
             .filter(|id| !id.trim().is_empty())
             .map(|id| validate_ident("output_device_id", &id))
             .transpose()?;
-        self.mutate_and_broadcast(|state| {
+        let mut released_isolated: Vec<AudioSource> = Vec::new();
+        let updated = self.mutate_and_broadcast(|state| {
+            if let Some(ref dev_id) = output_device_id {
+                released_isolated = detach_isolated_apps_from_device(state, dev_id);
+                let _ = detach_loopback_channels_from_device(state, dev_id);
+            }
             let count = state.custom_mixes.len();
             if count >= MAX_CUSTOM_MIXES {
                 return Err(AudLinkError::LimitExceeded {
@@ -1617,7 +2024,11 @@ impl MixerService {
             };
             state.custom_mixes.push(mix.clone());
             Ok(mix)
-        })
+        })?;
+        for src in &released_isolated {
+            self.release_isolated_source(src);
+        }
+        Ok(updated)
     }
 
     pub fn update_mix(&self, id: MixId, patch: CustomMixPatch) -> Result<CustomMixState> {
@@ -1653,6 +2064,7 @@ impl MixerService {
             let mix_out = mix.clone();
             if let Some(Some(dev_id)) = assigned_device {
                 released_isolated = detach_isolated_apps_from_device(state, &dev_id);
+                let _ = detach_loopback_channels_from_device(state, &dev_id);
             }
             Ok(mix_out)
         })?;
@@ -2044,6 +2456,289 @@ impl MixerService {
     }
 }
 
+/// Pure diagnostic analyzer inspecting virtual sink availability, single-interface echo risk,
+/// and duplicate or feedback-causing loopback assignments.
+pub fn analyze_routing_diagnostics(
+    state: &MixerState,
+    devices: &[AudioDeviceInfo],
+) -> RoutingDiagnostics {
+    let sinks = detect_virtual_sink_summary(devices);
+    let virtual_sink_count = sinks.available_sinks.len();
+    let single_interface_mode = virtual_sink_count == 0;
+    let voicemeeter_detected = devices
+        .iter()
+        .any(|d| classify_virtual_sink(d) == Some(VirtualSinkProvider::Voicemeeter));
+
+    let default_output_id = devices
+        .iter()
+        .find(|d| d.direction == AudioDirection::Output && d.is_default)
+        .map(|d| d.id.as_str());
+
+    let mut effective_output_ids: HashSet<&str> = HashSet::new();
+    let effective_a1 = state
+        .master
+        .monitor
+        .output_device_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(default_output_id);
+    if let Some(id) = effective_a1 {
+        effective_output_ids.insert(id);
+    }
+    for bus in [BananaBus::A2, BananaBus::A3, BananaBus::B1, BananaBus::B2] {
+        if let Some(id) = state
+            .master
+            .bus(bus)
+            .output_device_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            effective_output_ids.insert(id);
+        }
+    }
+    for mix in &state.custom_mixes {
+        if let Some(id) = mix
+            .output_device_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            effective_output_ids.insert(id);
+        }
+    }
+
+    let system_isolated = default_output_id.is_some_and(|id| !effective_output_ids.contains(id));
+
+    let mut unisolated_app_channels = Vec::new();
+    let mut duplicate_loopback_channels = Vec::new();
+    let mut output_loopback_conflicts = Vec::new();
+    let mut seen_default_system = false;
+    let mut seen_loopbacks: HashSet<&str> = HashSet::new();
+
+    for ch in &state.channels {
+        match &ch.source {
+            AudioSource::Application { .. } if !ch.source.is_isolated() => {
+                unisolated_app_channels.push(ch.id);
+            }
+            AudioSource::DefaultSystemLoopback => {
+                if seen_default_system {
+                    duplicate_loopback_channels.push(ch.id);
+                } else {
+                    seen_default_system = true;
+                }
+            }
+            AudioSource::LoopbackDevice { device_id } => {
+                let id = device_id.trim();
+                if !seen_loopbacks.insert(id) {
+                    duplicate_loopback_channels.push(ch.id);
+                }
+                if effective_output_ids.contains(id) {
+                    output_loopback_conflicts.push(ch.id);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let system_overlap_warning = !system_isolated
+        && state
+            .channels
+            .iter()
+            .filter(|c| c.source == AudioSource::DefaultSystemLoopback)
+            .any(|sys_ch| {
+                state
+                    .channels
+                    .iter()
+                    .filter(|c| matches!(c.source, AudioSource::Application { .. }))
+                    .any(|app_ch| {
+                        BananaBus::ALL
+                            .into_iter()
+                            .any(|b| sys_ch.bus_routes.get(b) && app_ch.bus_routes.get(b))
+                            || state.custom_mixes.iter().any(|m| {
+                                let col = MixColumnId::Custom { id: m.id };
+                                sys_ch.is_routed_to_mix(col) && app_ch.is_routed_to_mix(col)
+                            })
+                    })
+            });
+
+    RoutingDiagnostics {
+        virtual_sink_count,
+        single_interface_mode,
+        system_isolated,
+        voicemeeter_detected,
+        recommended_system_sink_id: sinks
+            .recommended_system_output
+            .as_ref()
+            .map(|(d, _)| d.id.clone()),
+        recommended_system_sink_name: sinks
+            .recommended_system_output
+            .as_ref()
+            .map(|(d, _)| d.name.clone()),
+        recommended_discord_sink_name: sinks
+            .recommended_discord_output
+            .as_ref()
+            .map(|(d, _)| d.name.clone()),
+        unisolated_app_channels,
+        system_overlap_warning,
+        duplicate_loopback_channels,
+        output_loopback_conflicts,
+    }
+}
+
+fn validate_source_conflicts(
+    state: &MixerState,
+    exclude_channel: Option<ChannelId>,
+    source: &AudioSource,
+) -> Result<()> {
+    match source {
+        AudioSource::LoopbackDevice { device_id } => {
+            let target = device_id.trim();
+            let output_match = BananaBus::ALL.into_iter().any(|b| {
+                state
+                    .master
+                    .bus(b)
+                    .output_device_id
+                    .as_deref()
+                    .is_some_and(|id| id.trim() == target)
+            }) || state.custom_mixes.iter().any(|m| {
+                m.output_device_id
+                    .as_deref()
+                    .is_some_and(|id| id.trim() == target)
+            });
+            if output_match {
+                return Err(AudLinkError::validation(
+                    "source",
+                    "capturing an active output interface causes feedback/repeated audio; pick a running App or a separate virtual input instead",
+                ));
+            }
+            if let Some(other) = state.channels.iter().find(|c| {
+                Some(c.id) != exclude_channel
+                    && matches!(&c.source, AudioSource::LoopbackDevice { device_id: id } if id.trim() == target)
+            }) {
+                return Err(AudLinkError::validation(
+                    "source",
+                    format!(
+                        "\"{}\" already captures this playback device; using one playback interface on multiple channels repeats the same audio; pick a running App or use Auto-Separate Apps instead.",
+                        other.name
+                    ),
+                ));
+            }
+        }
+        AudioSource::DefaultSystemLoopback => {
+            if let Some(other) = state.channels.iter().find(|c| {
+                Some(c.id) != exclude_channel && c.source == AudioSource::DefaultSystemLoopback
+            }) {
+                return Err(AudLinkError::validation(
+                    "source",
+                    format!(
+                        "\"{}\" already captures System Audio; use Per-App capture or Auto-Separate Apps to split apps onto separate channels.",
+                        other.name
+                    ),
+                ));
+            }
+        }
+        AudioSource::Application { process_name, .. } => {
+            let stem = process_stem_key(process_name);
+            if let Some(other) = state.channels.iter().find(|c| {
+                Some(c.id) != exclude_channel
+                    && matches!(
+                        &c.source,
+                        AudioSource::Application { process_name: p, .. }
+                            if process_stem_key(p) == stem
+                    )
+            }) {
+                return Err(AudLinkError::validation(
+                    "source",
+                    format!("this app is already assigned to \"{}\".", other.name),
+                ));
+            }
+        }
+        AudioSource::None | AudioSource::DefaultInput | AudioSource::InputDevice { .. } => {}
+    }
+    Ok(())
+}
+
+/// Keeps app sources echo-safe: isolated apps route to both A1 + B1; un-isolated process
+/// loopback disables A1 (to avoid doubling desktop speakers) and ensures B1 or another non-A1 mix.
+fn apply_app_source_echo_safe_routes(ch: &mut ChannelState) {
+    if !matches!(ch.source, AudioSource::Application { .. }) {
+        return;
+    }
+    if ch.source.is_isolated() {
+        ch.set_route(BananaBus::A1, true);
+        ch.set_route(BananaBus::B1, true);
+    } else {
+        ch.set_route(BananaBus::A1, false);
+        let has_non_a1_route = ch.route_to_stream
+            || ch.bus_routes.a2
+            || ch.bus_routes.a3
+            || ch.bus_routes.b2
+            || ch.custom_sends.iter().any(|s| s.routed);
+        if !has_non_a1_route {
+            ch.set_route(BananaBus::B1, true);
+        }
+    }
+}
+
+/// Clears any `LoopbackDevice` channel matching `device_id` back to `AudioSource::None` so
+/// assigning a playback device to an output bus or custom mix never leaves a feedback loop.
+fn detach_loopback_channels_from_device(state: &mut MixerState, device_id: &str) -> usize {
+    let target = device_id.trim();
+    let mut cleared = 0usize;
+    for ch in &mut state.channels {
+        if matches!(&ch.source, AudioSource::LoopbackDevice { device_id: id } if id.trim() == target)
+        {
+            ch.set_source(AudioSource::None);
+            cleared += 1;
+        }
+    }
+    cleared
+}
+
+fn is_known_audio_app(process_name: &str) -> bool {
+    let stem = process_stem_key(process_name);
+    matches!(
+        stem.as_str(),
+        "discord"
+            | "teams"
+            | "ms-teams"
+            | "zoom"
+            | "slack"
+            | "ts3client_win64"
+            | "spotify"
+            | "spotifast"
+            | "itunes"
+            | "applemusic"
+            | "foobar2000"
+            | "musicbee"
+            | "vlc"
+            | "chrome"
+            | "msedge"
+            | "firefox"
+            | "brave"
+            | "opera"
+            | "vivaldi"
+            | "arc"
+            | "valorant"
+            | "valorant-win64-shipping"
+            | "cs2"
+            | "csgo"
+            | "dota2"
+            | "r5apex"
+            | "overwatch"
+            | "obs64"
+            | "steam"
+            | "fortniteclient-win64-shipping"
+            | "robloxplayerbeta"
+            | "leagueclientux"
+            | "eldenring"
+            | "minecraft"
+            | "javaw"
+    ) || stem.contains("shipping")
+}
+
 /// Detaches any isolated `AudioSource::Application` channels that pointed at `device_id`
 /// so assigning an output bus or custom mix (such as `MicFX`) to a virtual sink never
 /// causes an app channel to share that sink with AudLink's own mic/mix output.
@@ -2068,9 +2763,24 @@ fn detach_isolated_apps_from_device(state: &mut MixerState, device_id: &str) -> 
                 *isolated_device_id = None;
                 *isolated_device_name = None;
             }
+            apply_app_source_echo_safe_routes(ch);
         }
     }
     released
+}
+
+fn isolated_source_key(source: &AudioSource) -> Option<(String, String)> {
+    match source {
+        AudioSource::Application {
+            process_name,
+            isolated_device_id: Some(dev_id),
+            ..
+        } => {
+            let id = dev_id.trim();
+            (!id.is_empty()).then(|| (process_stem_key(process_name), id.to_owned()))
+        }
+        _ => None,
+    }
 }
 
 fn process_stem_key(name: &str) -> String {
@@ -2258,8 +2968,12 @@ mod tests {
         fail_apply: AtomicBool,
         applied_revisions: RwLock<Vec<u64>>,
         meter_tx: watch::Sender<MeterSnapshot>,
+        devices: RwLock<Vec<AudioDeviceInfo>>,
+        audio_apps: RwLock<Vec<AudioAppInfo>>,
+        app_sessions: RwLock<Vec<EndpointAppSession>>,
         virtual_sinks: RwLock<Vec<(String, String)>>,
         reset_pids: RwLock<Vec<u32>>,
+        telemetry_power: RwLock<(bool, bool)>,
     }
 
     impl StubAudioBackend {
@@ -2269,8 +2983,20 @@ mod tests {
                 fail_apply: AtomicBool::new(false),
                 applied_revisions: RwLock::new(Vec::new()),
                 meter_tx,
+                devices: RwLock::new(vec![AudioDeviceInfo {
+                    id: "dev-1".into(),
+                    name: "Headphones".into(),
+                    direction: AudioDirection::Output,
+                    is_default: true,
+                    is_elgato_virtual: false,
+                    sample_rate: 48_000,
+                    channels: 2,
+                }]),
+                audio_apps: RwLock::new(Vec::new()),
+                app_sessions: RwLock::new(Vec::new()),
                 virtual_sinks: RwLock::new(Vec::new()),
                 reset_pids: RwLock::new(Vec::new()),
+                telemetry_power: RwLock::new((false, false)),
             }
         }
     }
@@ -2281,15 +3007,55 @@ mod tests {
         }
 
         fn list_devices(&self) -> Result<Vec<AudioDeviceInfo>> {
-            Ok(vec![AudioDeviceInfo {
-                id: "dev-1".into(),
-                name: "Headphones".into(),
-                direction: AudioDirection::Output,
-                is_default: true,
-                is_elgato_virtual: false,
-                sample_rate: 48_000,
-                channels: 2,
-            }])
+            Ok(self.devices.read().clone())
+        }
+
+        fn list_audio_apps(&self) -> Result<Vec<AudioAppInfo>> {
+            Ok(self.audio_apps.read().clone())
+        }
+
+        fn list_endpoint_app_sessions(&self) -> Result<Vec<EndpointAppSession>> {
+            Ok(self.app_sessions.read().clone())
+        }
+
+        fn set_app_session_volume(
+            &self,
+            endpoint_id: &str,
+            process_name: &str,
+            pid: Option<u32>,
+            volume: f32,
+        ) -> Result<()> {
+            let target_stem = crate::audio::app_discovery::process_stem(process_name);
+            for s in self.app_sessions.write().iter_mut() {
+                if s.endpoint_id == endpoint_id
+                    && (pid.is_some_and(|p| p == s.pid)
+                        || crate::audio::app_discovery::process_stem(&s.process_name)
+                            == target_stem)
+                {
+                    s.volume = volume.clamp(0.0, 1.0);
+                }
+            }
+            Ok(())
+        }
+
+        fn set_app_session_mute(
+            &self,
+            endpoint_id: &str,
+            process_name: &str,
+            pid: Option<u32>,
+            muted: bool,
+        ) -> Result<()> {
+            let target_stem = crate::audio::app_discovery::process_stem(process_name);
+            for s in self.app_sessions.write().iter_mut() {
+                if s.endpoint_id == endpoint_id
+                    && (pid.is_some_and(|p| p == s.pid)
+                        || crate::audio::app_discovery::process_stem(&s.process_name)
+                            == target_stem)
+                {
+                    s.muted = muted;
+                }
+            }
+            Ok(())
         }
 
         fn start(&self, _config: &AudioEngineConfig, initial_state: &MixerState) -> Result<()> {
@@ -2354,6 +3120,10 @@ mod tests {
         fn reset_app_output_endpoint(&self, pid: u32) -> Result<()> {
             self.reset_pids.write().push(pid);
             Ok(())
+        }
+
+        fn set_telemetry_power_mode(&self, eco_mode: bool, ui_hidden: bool) {
+            *self.telemetry_power.write() = (eco_mode, ui_hidden);
         }
     }
 
@@ -3203,7 +3973,10 @@ mod tests {
             Some("dev-1")
         );
         assert_eq!(live.master.monitor.gain_db, -1.0);
-        assert!(live.master.dual_output_mirror_audition);
+        assert!(live.master.voicemeeter_mode);
+        assert!(!live.master.dual_output_mirror_audition);
+        assert_eq!(live.master.monitor_label.as_deref(), Some("A1"));
+        assert_eq!(live.master.stream_label.as_deref(), Some("B1"));
 
         // Both ProfileActivated and StateUpdated were broadcast.
         assert!(matches!(
@@ -3529,5 +4302,940 @@ mod tests {
         assert_eq!(ch.mix_gain_db(micfx_col), 0.0);
         assert!(!ch.is_muted_in_mix(micfx_col));
         assert!(!ch.has_custom_mix_offsets(&visible));
+    }
+
+    #[test]
+    fn duplicate_loopback_and_output_feedback_guards_reject_and_detach() {
+        let (svc, _) = make_service(MixerState::default_studio());
+        let channels = svc.list_channels();
+        let game = channels
+            .iter()
+            .find(|c| c.kind == ChannelKind::Game)
+            .unwrap()
+            .id;
+        let music = channels
+            .iter()
+            .find(|c| c.kind == ChannelKind::Music)
+            .unwrap()
+            .id;
+        let voice = channels
+            .iter()
+            .find(|c| c.kind == ChannelKind::VoiceChat)
+            .unwrap()
+            .id;
+
+        // Assigning LoopbackDevice("spk-2") to Game succeeds.
+        svc.set_channel_source(
+            game,
+            AudioSource::LoopbackDevice {
+                device_id: "spk-2".into(),
+            },
+        )
+        .unwrap();
+
+        // Assigning the same LoopbackDevice to Music fails via set_channel_source, update_channel, and create_channel.
+        let dup_err = svc
+            .set_channel_source(
+                music,
+                AudioSource::LoopbackDevice {
+                    device_id: "spk-2".into(),
+                },
+            )
+            .unwrap_err();
+        assert_eq!(dup_err.http_status_code(), 400);
+        assert_eq!(dup_err.field(), Some("source"));
+        assert!(dup_err.to_string().contains("Auto-Separate Apps"));
+
+        assert_eq!(
+            svc.update_channel(
+                music,
+                ChannelPatch {
+                    source: Some(AudioSource::LoopbackDevice {
+                        device_id: " spk-2 ".into(),
+                    }),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err()
+            .field(),
+            Some("source")
+        );
+        assert_eq!(
+            svc.create_channel(ChannelConfig {
+                name: "Dup".into(),
+                kind: ChannelKind::Aux,
+                input_device_id: None,
+                color_accent: None,
+                source: Some(AudioSource::LoopbackDevice {
+                    device_id: "spk-2".into(),
+                }),
+            })
+            .unwrap_err()
+            .field(),
+            Some("source")
+        );
+
+        // Assigning a LoopbackDevice matching an active bus or custom mix output fails.
+        svc.update_banana_bus(
+            BananaBus::A1,
+            BusPatch {
+                output_device_id: Some("dev-1".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let out_err = svc
+            .set_channel_source(
+                music,
+                AudioSource::LoopbackDevice {
+                    device_id: "dev-1".into(),
+                },
+            )
+            .unwrap_err();
+        assert_eq!(out_err.field(), Some("source"));
+        assert!(out_err.to_string().contains("feedback"));
+
+        let mix = svc
+            .create_mix("Speakers", MixKind::Hardware, Some("spk-3".into()))
+            .unwrap();
+        assert_eq!(
+            svc.set_channel_source(
+                music,
+                AudioSource::LoopbackDevice {
+                    device_id: "spk-3".into(),
+                },
+            )
+            .unwrap_err()
+            .field(),
+            Some("source")
+        );
+
+        // Second DefaultSystemLoopback is rejected.
+        let sys_err = svc
+            .set_channel_source(music, AudioSource::DefaultSystemLoopback)
+            .unwrap_err();
+        assert_eq!(sys_err.field(), Some("source"));
+        assert!(sys_err.to_string().contains("System Audio"));
+
+        // Duplicate Application process stem is rejected across channels.
+        svc.set_channel_source(
+            music,
+            AudioSource::Application {
+                process_name: "Spotify.exe".into(),
+                pid: None,
+                isolated_device_id: None,
+                isolated_device_name: None,
+            },
+        )
+        .unwrap();
+        let app_err = svc
+            .set_channel_source(
+                voice,
+                AudioSource::Application {
+                    process_name: "spotify".into(),
+                    pid: None,
+                    isolated_device_id: None,
+                    isolated_device_name: None,
+                },
+            )
+            .unwrap_err();
+        assert_eq!(app_err.field(), Some("source"));
+
+        // Assigning an output bus or custom mix to "spk-2" detaches Game's LoopbackDevice to None.
+        svc.update_banana_bus(
+            BananaBus::B1,
+            BusPatch {
+                output_device_id: Some("spk-2".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(svc.get_channel(game).unwrap().source, AudioSource::None);
+
+        // Assigning a custom mix to a device already captured as LoopbackDevice detaches it too.
+        svc.set_channel_source(
+            game,
+            AudioSource::LoopbackDevice {
+                device_id: "spk-4".into(),
+            },
+        )
+        .unwrap();
+        svc.update_mix(
+            mix.id,
+            CustomMixPatch {
+                output_device_id: Some("spk-4".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(svc.get_channel(game).unwrap().source, AudioSource::None);
+    }
+
+    #[test]
+    fn unisolated_app_binding_turns_off_a1_and_isolated_enables_both() {
+        let (svc, audio) = make_service(MixerState::default_studio());
+        let channels = svc.list_channels();
+        let game = channels
+            .iter()
+            .find(|c| c.kind == ChannelKind::Game)
+            .unwrap();
+        let music = channels
+            .iter()
+            .find(|c| c.kind == ChannelKind::Music)
+            .unwrap();
+        assert!(game.route_to_monitor && game.route_to_stream);
+
+        // Zero virtual sinks -> un-isolated process loopback forces A1=false (no speaker echo) + B1=true.
+        let unisolated = svc
+            .set_channel_source(
+                game.id,
+                AudioSource::Application {
+                    process_name: "Valorant.exe".into(),
+                    pid: Some(4400),
+                    isolated_device_id: None,
+                    isolated_device_name: None,
+                },
+            )
+            .unwrap();
+        assert!(!unisolated.source.is_isolated());
+        assert!(!unisolated.route_to_monitor);
+        assert!(unisolated.route_to_stream);
+
+        // Same echo-safety via update_channel and create_channel.
+        let patched = svc
+            .update_channel(
+                music.id,
+                ChannelPatch {
+                    source: Some(AudioSource::Application {
+                        process_name: "Spotify.exe".into(),
+                        pid: Some(4200),
+                        isolated_device_id: None,
+                        isolated_device_name: None,
+                    }),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(!patched.route_to_monitor && patched.route_to_stream);
+
+        let created = svc
+            .create_channel(ChannelConfig {
+                name: "Browser App".into(),
+                kind: ChannelKind::Browser,
+                input_device_id: None,
+                color_accent: None,
+                source: Some(AudioSource::Application {
+                    process_name: "chrome.exe".into(),
+                    pid: Some(4300),
+                    isolated_device_id: None,
+                    isolated_device_name: None,
+                }),
+            })
+            .unwrap();
+        assert!(!created.route_to_monitor && created.route_to_stream);
+
+        // With a virtual sink available, binding an app isolates it and routes BOTH A1 + B1.
+        audio
+            .virtual_sinks
+            .write()
+            .push(("wl-voice".into(), "Wave Link Voice Chat".into()));
+        let voice = channels
+            .iter()
+            .find(|c| c.kind == ChannelKind::VoiceChat)
+            .unwrap();
+        svc.toggle_channel_route(voice.id, OutputBus::Monitor)
+            .unwrap();
+        let isolated = svc
+            .set_channel_source(
+                voice.id,
+                AudioSource::Application {
+                    process_name: "Discord.exe".into(),
+                    pid: Some(4100),
+                    isolated_device_id: None,
+                    isolated_device_name: None,
+                },
+            )
+            .unwrap();
+        assert!(isolated.source.is_isolated());
+        assert!(isolated.route_to_monitor && isolated.route_to_stream);
+    }
+
+    #[test]
+    fn auto_separate_apps_and_routing_diagnostics_cover_single_and_isolated_modes() {
+        let app = |pid, process_name: &str, display_name: &str, active| AudioAppInfo {
+            pid,
+            process_name: process_name.to_owned(),
+            display_name: display_name.to_owned(),
+            has_active_audio_session: active,
+        };
+
+        // 1. Single-interface mode (0 virtual sinks): binds matching empty strips + creates extra,
+        // disables A1 on un-isolated apps, and guards System overlap on B1.
+        let (svc, audio) = make_service(MixerState::default_studio());
+        *audio.audio_apps.write() = vec![
+            app(100, "Discord.exe", "Discord", true),
+            app(101, "Spotify.exe", "Spotify", true),
+            app(102, "chrome.exe", "Chrome", true),
+            app(103, "VALORANT-Win64-Shipping.exe", "Valorant", true),
+            app(104, "vlc.exe", "VLC", true),
+        ];
+
+        let summary = svc.auto_separate_apps().unwrap();
+        assert_eq!(summary.bound_existing_channels, 4);
+        assert_eq!(summary.created_channels, 1);
+        assert_eq!(summary.isolated_count, 0);
+        assert_eq!(summary.unisolated_count, 5);
+        assert_eq!(summary.skipped_already_bound, 0);
+        assert!(summary.system_overlap_guarded);
+        assert!(summary.single_interface_mode);
+        assert_eq!(
+            summary.assigned_apps,
+            vec!["Discord", "Spotify", "Chrome", "Valorant", "VLC"]
+        );
+
+        let state = svc.state_snapshot();
+        let sys = state
+            .channels
+            .iter()
+            .find(|c| c.source == AudioSource::DefaultSystemLoopback)
+            .unwrap();
+        assert!(!sys.route_to_monitor && !sys.route_to_stream);
+        for app_ch in state
+            .channels
+            .iter()
+            .filter(|c| matches!(c.source, AudioSource::Application { .. }))
+        {
+            assert!(!app_ch.route_to_monitor);
+            assert!(app_ch.route_to_stream);
+        }
+
+        let diag = svc.routing_diagnostics().unwrap();
+        assert!(diag.single_interface_mode);
+        assert!(!diag.system_isolated);
+        assert!(!diag.system_overlap_warning);
+        assert_eq!(diag.unisolated_app_channels.len(), 5);
+        assert!(diag.duplicate_loopback_channels.is_empty());
+        assert!(diag.output_loopback_conflicts.is_empty());
+
+        // Re-running skips already-bound apps cleanly.
+        let rerun = svc.auto_separate_apps().unwrap();
+        assert_eq!(rerun.skipped_already_bound, 5);
+        assert!(rerun.assigned_apps.is_empty());
+
+        // 2. Zero-active-session fallback picks up to 4 known media/voice/browser/game apps and skips notepad.
+        let (svc2, audio2) = make_service(MixerState::default_studio());
+        *audio2.audio_apps.write() = vec![
+            app(200, "notepad.exe", "Notepad", false),
+            app(201, "Discord.exe", "Discord", false),
+            app(202, "Spotify.exe", "Spotify", false),
+            app(203, "chrome.exe", "Chrome", false),
+            app(204, "VALORANT-Win64-Shipping.exe", "Valorant", false),
+            app(205, "vlc.exe", "VLC", false),
+        ];
+        let fallback_sum = svc2.auto_separate_apps().unwrap();
+        assert_eq!(fallback_sum.assigned_apps.len(), 4);
+        assert!(!fallback_sum.assigned_apps.contains(&"Notepad".to_owned()));
+
+        // 3. Isolated mode (virtual sinks + isolated Windows default): isolates apps onto A1+B1 and leaves System routed.
+        let (svc3, audio3) = make_service(MixerState::default_studio());
+        *audio3.devices.write() = vec![
+            AudioDeviceInfo {
+                id: "hp-1".into(),
+                name: "Headphones".into(),
+                direction: AudioDirection::Output,
+                is_default: false,
+                is_elgato_virtual: false,
+                sample_rate: 48_000,
+                channels: 2,
+            },
+            AudioDeviceInfo {
+                id: "vad-sys".into(),
+                name: "AudLink System".into(),
+                direction: AudioDirection::Output,
+                is_default: true,
+                is_elgato_virtual: false,
+                sample_rate: 48_000,
+                channels: 2,
+            },
+            AudioDeviceInfo {
+                id: "vad-voice".into(),
+                name: "AudLink Voice Chat".into(),
+                direction: AudioDirection::Output,
+                is_default: false,
+                is_elgato_virtual: false,
+                sample_rate: 48_000,
+                channels: 2,
+            },
+            AudioDeviceInfo {
+                id: "vad-music".into(),
+                name: "AudLink Music".into(),
+                direction: AudioDirection::Output,
+                is_default: false,
+                is_elgato_virtual: false,
+                sample_rate: 48_000,
+                channels: 2,
+            },
+        ];
+        svc3.update_banana_bus(
+            BananaBus::A1,
+            BusPatch {
+                output_device_id: Some("hp-1".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        *audio3.virtual_sinks.write() = vec![
+            ("vad-voice".into(), "AudLink Voice Chat".into()),
+            ("vad-music".into(), "AudLink Music".into()),
+        ];
+        *audio3.audio_apps.write() = vec![
+            app(301, "Discord.exe", "Discord", true),
+            app(302, "Spotify.exe", "Spotify", true),
+        ];
+
+        let iso_sum = svc3.auto_separate_apps().unwrap();
+        assert_eq!(iso_sum.isolated_count, 2);
+        assert!(!iso_sum.system_overlap_guarded);
+        assert!(!iso_sum.single_interface_mode);
+        let iso_state = svc3.state_snapshot();
+        let iso_sys = iso_state
+            .channels
+            .iter()
+            .find(|c| c.source == AudioSource::DefaultSystemLoopback)
+            .unwrap();
+        assert!(iso_sys.route_to_stream, "isolated System keeps B1 routed");
+        let iso_diag = svc3.routing_diagnostics().unwrap();
+        assert!(iso_diag.system_isolated);
+        assert!(!iso_diag.single_interface_mode);
+        assert!(!iso_diag.system_overlap_warning);
+    }
+
+    #[test]
+    fn apply_voicemeeter_potato_preset_builds_canonical_layout_backs_up_and_avoids_conflicts() {
+        let (svc, audio) = make_service(MixerState::default_studio());
+        *audio.devices.write() = vec![
+            AudioDeviceInfo {
+                id: "hp-1".into(),
+                name: "Headphones (USB)".into(),
+                direction: AudioDirection::Output,
+                is_default: true,
+                is_elgato_virtual: false,
+                sample_rate: 48_000,
+                channels: 2,
+            },
+            AudioDeviceInfo {
+                id: "vm-vaio".into(),
+                name: "VoiceMeeter Input (VB-Audio VoiceMeeter VAIO)".into(),
+                direction: AudioDirection::Output,
+                is_default: false,
+                is_elgato_virtual: false,
+                sample_rate: 48_000,
+                channels: 2,
+            },
+            AudioDeviceInfo {
+                id: "vm-aux".into(),
+                name: "VoiceMeeter Aux Input (VB-Audio VoiceMeeter AUX VAIO)".into(),
+                direction: AudioDirection::Output,
+                is_default: false,
+                is_elgato_virtual: false,
+                sample_rate: 48_000,
+                channels: 2,
+            },
+            AudioDeviceInfo {
+                id: "vm-vaio3".into(),
+                name: "VoiceMeeter VAIO3 Input (VB-Audio VoiceMeeter VAIO3)".into(),
+                direction: AudioDirection::Output,
+                is_default: false,
+                is_elgato_virtual: false,
+                sample_rate: 48_000,
+                channels: 2,
+            },
+            AudioDeviceInfo {
+                id: "vb-cable".into(),
+                name: "CABLE Input (VB-Audio Virtual Cable)".into(),
+                direction: AudioDirection::Output,
+                is_default: false,
+                is_elgato_virtual: false,
+                sample_rate: 48_000,
+                channels: 2,
+            },
+        ];
+
+        let state = svc.apply_voicemeeter_potato_preset().unwrap();
+        assert_eq!(state.active_profile.as_deref(), Some("Voicemeeter Potato"));
+        let strip_names: Vec<&str> = state.channels.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(
+            strip_names,
+            vec![
+                "Mic 1",
+                "HW Input 2",
+                "HW Input 3",
+                "VAIO · System",
+                "VAIO Aux · Voice",
+                "VAIO 3 · Music",
+            ]
+        );
+        assert!(state.master.voicemeeter_mode);
+        assert!(!state.master.dual_output_mirror_audition);
+        assert_eq!(state.master.monitor_label.as_deref(), Some("A1"));
+        assert_eq!(state.master.stream_label.as_deref(), Some("B1"));
+        assert_eq!(
+            state.master.monitor.output_device_id.as_deref(),
+            Some("hp-1")
+        );
+        assert_eq!(
+            state.master.stream.output_device_id.as_deref(),
+            Some("vb-cable")
+        );
+
+        let mix_names: Vec<&str> = state.custom_mixes.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(mix_names, vec!["A2", "A3", "A4", "A5", "B2", "B3"]);
+        assert_eq!(
+            state.ordered_visible_mix_columns(),
+            vec![
+                MixColumnId::Monitor,
+                MixColumnId::Custom {
+                    id: state.custom_mixes[0].id
+                },
+                MixColumnId::Custom {
+                    id: state.custom_mixes[1].id
+                },
+                MixColumnId::Custom {
+                    id: state.custom_mixes[2].id
+                },
+                MixColumnId::Custom {
+                    id: state.custom_mixes[3].id
+                },
+                MixColumnId::Stream,
+                MixColumnId::Custom {
+                    id: state.custom_mixes[4].id
+                },
+                MixColumnId::Custom {
+                    id: state.custom_mixes[5].id
+                },
+            ]
+        );
+        assert_eq!(
+            state.channels[3].source,
+            AudioSource::LoopbackDevice {
+                device_id: "vm-vaio".into()
+            }
+        );
+        assert_eq!(
+            state.channels[4].source,
+            AudioSource::LoopbackDevice {
+                device_id: "vm-aux".into()
+            }
+        );
+        assert_eq!(
+            state.channels[5].source,
+            AudioSource::LoopbackDevice {
+                device_id: "vm-vaio3".into()
+            }
+        );
+
+        let diag = svc.routing_diagnostics().unwrap();
+        assert!(diag.voicemeeter_detected);
+        assert!(diag.duplicate_loopback_channels.is_empty());
+        assert!(diag.output_loopback_conflicts.is_empty());
+
+        let profiles: Vec<String> = svc
+            .list_profiles()
+            .unwrap()
+            .into_iter()
+            .map(|p| p.name)
+            .collect();
+        assert!(profiles.contains(&"Before Voicemeeter Potato".to_owned()));
+        assert!(profiles.contains(&"Voicemeeter Potato".to_owned()));
+
+        // Without Voicemeeter devices installed, VAIO System falls back cleanly to echo-safe DefaultSystemLoopback.
+        *audio.devices.write() = vec![AudioDeviceInfo {
+            id: "hp-1".into(),
+            name: "Headphones (USB)".into(),
+            direction: AudioDirection::Output,
+            is_default: true,
+            is_elgato_virtual: false,
+            sample_rate: 48_000,
+            channels: 2,
+        }];
+        let fallback = svc.apply_voicemeeter_potato_preset().unwrap();
+        assert_eq!(
+            fallback.channels[3].source,
+            AudioSource::DefaultSystemLoopback
+        );
+        assert!(!fallback.channels[3].route_to_monitor);
+        assert!(fallback.channels[3].route_to_stream);
+        assert_eq!(fallback.channels[4].source, AudioSource::None);
+        assert_eq!(fallback.channels[5].source, AudioSource::None);
+    }
+
+    #[test]
+    fn replace_mixer_snapshot_swaps_wavelink_and_potato_with_zero_bleed() {
+        let mut init = MixerState::default_studio();
+        let custom_engine = AudioEngineConfig {
+            sample_rate: 96_000,
+            buffer_frames: 128,
+            exclusive_mode: true,
+        };
+        init.engine = custom_engine;
+        init.master.audition_mode = AuditionMode::Both;
+        let mic_id = init.channels[5].id;
+
+        let (svc, audio) = make_service(init);
+        svc.set_selected_spectrum_channel(Some(mic_id)).unwrap();
+        svc.save_profile("Before Voicemeeter Potato").unwrap();
+        let wl_snap = svc.state_snapshot().to_snapshot();
+
+        // Case-insensitive lookup works without modifying live state.
+        let found = svc
+            .find_profile_snapshot("before voicemeeter potato")
+            .unwrap()
+            .expect("profile snapshot found case-insensitively");
+        assert_eq!(found.channels.len(), 6);
+        assert_eq!(svc.find_profile_snapshot("missing").unwrap(), None);
+        assert_eq!(svc.find_profile_snapshot("   ").unwrap(), None);
+
+        // Prepare a Voicemeeter Potato snapshot with a different engine config (must not overwrite live engine).
+        let mut potato_state = MixerState::voicemeeter_potato_preset(&[]);
+        potato_state.engine = AudioEngineConfig {
+            sample_rate: 44_100,
+            buffer_frames: 512,
+            exclusive_mode: false,
+        };
+        let potato_snap = potato_state.to_snapshot();
+
+        let mut rx = svc.subscribe_events();
+        let vm_live = svc
+            .replace_mixer_snapshot(potato_snap, Some("Voicemeeter Potato".into()))
+            .unwrap();
+        assert_eq!(vm_live.engine, custom_engine);
+        assert_eq!(vm_live.selected_spectrum_channel, None);
+        assert_eq!(
+            vm_live.active_profile.as_deref(),
+            Some("Voicemeeter Potato")
+        );
+        assert!(vm_live.master.voicemeeter_mode);
+        assert!(!vm_live.master.dual_output_mirror_audition);
+        assert_eq!(
+            vm_live
+                .channels
+                .iter()
+                .map(|c| c.name.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "Mic 1",
+                "HW Input 2",
+                "HW Input 3",
+                "VAIO · System",
+                "VAIO Aux · Voice",
+                "VAIO 3 · Music",
+            ]
+        );
+        assert_eq!(vm_live.custom_mixes.len(), 6);
+        assert_eq!(vm_live.visible_mix_count(), 8);
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            MixerEvent::StateUpdated { revision, ref state }
+                if revision == vm_live.revision && state.revision == revision
+        ));
+
+        // Swap back to Wave Link and confirm zero Potato bleed.
+        let wl_live = svc
+            .replace_mixer_snapshot(wl_snap, Some("Wave Link".into()))
+            .unwrap();
+        assert_eq!(wl_live.engine, custom_engine);
+        assert!(!wl_live.master.voicemeeter_mode);
+        assert!(wl_live.master.dual_output_mirror_audition);
+        assert_eq!(wl_live.master.audition_mode, AuditionMode::Both);
+        assert!(wl_live.custom_mixes.is_empty());
+        assert!(wl_live.mix_order.is_empty());
+        assert_eq!(wl_live.visible_mix_count(), 2);
+        assert_eq!(
+            wl_live
+                .channels
+                .iter()
+                .map(|c| c.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["System", "Game", "Music", "Voice Chat", "Browser", "Mic"]
+        );
+
+        // Only displaced isolated apps are released; identically preserved ones stay untouched.
+        *audio.virtual_sinks.write() = vec![
+            ("wl-music".into(), "Wave Link Music".into()),
+            ("wl-voice".into(), "Wave Link Voice Chat".into()),
+        ];
+        svc.create_app_channel(AudioAppInfo {
+            pid: 4200,
+            process_name: "Spotify.exe".into(),
+            display_name: "Spotify".into(),
+            has_active_audio_session: true,
+        })
+        .unwrap();
+        svc.create_app_channel(AudioAppInfo {
+            pid: 4100,
+            process_name: "Discord.exe".into(),
+            display_name: "Discord".into(),
+            has_active_audio_session: true,
+        })
+        .unwrap();
+
+        let mut next = MixerState::voicemeeter_potato_preset(&[]);
+        next.channels[5].source = AudioSource::Application {
+            process_name: "spotify".into(),
+            pid: Some(4200),
+            isolated_device_id: Some("wl-music".into()),
+            isolated_device_name: Some("Wave Link Music".into()),
+        };
+        svc.replace_mixer_snapshot(next.to_snapshot(), None)
+            .unwrap();
+        assert_eq!(*audio.reset_pids.read(), vec![4100]);
+    }
+
+    #[test]
+    fn set_voicemeeter_mode_separates_buses_and_resets_audition_cleanly() {
+        let (svc, audio) = make_service(MixerState::default_studio());
+        svc.set_telemetry_power_mode(true, true);
+        assert_eq!(*audio.telemetry_power.read(), (true, true));
+
+        let mut rx = svc.subscribe_events();
+        let vm = svc.set_voicemeeter_mode(true).unwrap();
+        assert!(vm.voicemeeter_mode);
+        assert!(!vm.dual_output_mirror_audition);
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            MixerEvent::MasterUpdated { .. }
+        ));
+
+        let mix = svc.create_mix("A2", MixKind::Hardware, None).unwrap();
+        svc.set_audition_mode(AuditionMode::Stream).unwrap();
+        svc.set_audition_custom_mix(mix.id).unwrap();
+
+        let wl = svc.set_voicemeeter_mode(false).unwrap();
+        assert!(!wl.voicemeeter_mode);
+        assert!(wl.dual_output_mirror_audition);
+        assert_eq!(wl.audition_custom_mix_id, None);
+        assert_eq!(wl.audition_mode, AuditionMode::Monitor);
+        assert_eq!(wl.monitor_output_mix, OutputBus::Monitor);
+        assert_eq!(
+            wl.effective_audition_target(&svc.list_mixes()),
+            AuditionTarget::Monitor
+        );
+    }
+
+    #[test]
+    fn fix_routing_conflicts_clears_duplicates_output_loops_and_system_overlap() {
+        let mut legacy = MixerState::empty();
+        legacy.master.monitor.output_device_id = Some("out-a1".into());
+
+        let mut sys_primary = ChannelState::from_config(
+            ChannelConfig {
+                name: "System".into(),
+                kind: ChannelKind::System,
+                input_device_id: None,
+                color_accent: None,
+                source: Some(AudioSource::DefaultSystemLoopback),
+            },
+            0,
+        );
+        sys_primary.set_route(BananaBus::A1, true);
+        sys_primary.set_route(BananaBus::B1, true);
+
+        let sys_dup = ChannelState::from_config(
+            ChannelConfig {
+                name: "System Dup".into(),
+                kind: ChannelKind::Aux,
+                input_device_id: None,
+                color_accent: None,
+                source: Some(AudioSource::DefaultSystemLoopback),
+            },
+            1,
+        );
+
+        let loop_keep = ChannelState::from_config(
+            ChannelConfig {
+                name: "VAIO".into(),
+                kind: ChannelKind::Music,
+                input_device_id: None,
+                color_accent: None,
+                source: Some(AudioSource::LoopbackDevice {
+                    device_id: "vaio-1".into(),
+                }),
+            },
+            2,
+        );
+        let loop_dup = ChannelState::from_config(
+            ChannelConfig {
+                name: "VAIO Dup".into(),
+                kind: ChannelKind::Aux,
+                input_device_id: None,
+                color_accent: None,
+                source: Some(AudioSource::LoopbackDevice {
+                    device_id: "vaio-1".into(),
+                }),
+            },
+            3,
+        );
+        let loop_out_conflict = ChannelState::from_config(
+            ChannelConfig {
+                name: "Feedback".into(),
+                kind: ChannelKind::Aux,
+                input_device_id: None,
+                color_accent: None,
+                source: Some(AudioSource::LoopbackDevice {
+                    device_id: "out-a1".into(),
+                }),
+            },
+            4,
+        );
+        let app_ch = ChannelState::from_config(
+            ChannelConfig {
+                name: "Discord".into(),
+                kind: ChannelKind::VoiceChat,
+                input_device_id: None,
+                color_accent: None,
+                source: Some(AudioSource::Application {
+                    process_name: "Discord.exe".into(),
+                    pid: Some(42),
+                    isolated_device_id: None,
+                    isolated_device_name: None,
+                }),
+            },
+            5,
+        );
+
+        legacy.channels = vec![
+            sys_primary.clone(),
+            sys_dup.clone(),
+            loop_keep.clone(),
+            loop_dup.clone(),
+            loop_out_conflict.clone(),
+            app_ch,
+        ];
+
+        let (svc, audio) = make_service(legacy);
+        *audio.devices.write() = vec![AudioDeviceInfo {
+            id: "out-a1".into(),
+            name: "Headphones".into(),
+            direction: AudioDirection::Output,
+            is_default: true,
+            is_elgato_virtual: false,
+            sample_rate: 48_000,
+            channels: 2,
+        }];
+
+        let before = svc.routing_diagnostics().unwrap();
+        assert_eq!(before.duplicate_loopback_channels.len(), 2);
+        assert_eq!(before.output_loopback_conflicts, vec![loop_out_conflict.id]);
+        assert!(before.system_overlap_warning);
+
+        let mut rx = svc.subscribe_events();
+        let fixes = svc.fix_routing_conflicts().unwrap();
+        assert_eq!(fixes, 4);
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            MixerEvent::StateUpdated { .. }
+        ));
+
+        assert_eq!(
+            svc.get_channel(loop_keep.id).unwrap().source,
+            AudioSource::LoopbackDevice {
+                device_id: "vaio-1".into()
+            }
+        );
+        assert_eq!(
+            svc.get_channel(sys_dup.id).unwrap().source,
+            AudioSource::None
+        );
+        assert_eq!(
+            svc.get_channel(loop_dup.id).unwrap().source,
+            AudioSource::None
+        );
+        assert_eq!(
+            svc.get_channel(loop_out_conflict.id).unwrap().source,
+            AudioSource::None
+        );
+
+        let sys_after = svc.get_channel(sys_primary.id).unwrap();
+        assert!(!sys_after.route_to_monitor);
+        assert!(!sys_after.route_to_stream);
+
+        let after = svc.routing_diagnostics().unwrap();
+        assert!(after.duplicate_loopback_channels.is_empty());
+        assert!(after.output_loopback_conflicts.is_empty());
+        assert!(!after.system_overlap_warning);
+        assert_eq!(svc.fix_routing_conflicts().unwrap(), 0);
+    }
+
+    #[test]
+    fn endpoint_app_sessions_validation_and_mutation() {
+        let (svc, audio) = make_service(MixerState::empty());
+        *audio.app_sessions.write() = vec![EndpointAppSession {
+            endpoint_id: "ep-1".into(),
+            pid: 4200,
+            process_name: "Spotify.exe".into(),
+            display_name: "Spotify".into(),
+            volume: 0.75,
+            muted: false,
+            active: true,
+        }];
+
+        let sessions = svc.list_endpoint_app_sessions().unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].process_name, "Spotify.exe");
+
+        // Valid trimmed volume + boundary values + mute updates persist.
+        svc.set_app_session_volume(" ep-1 ", " spotify ", None, 0.25)
+            .unwrap();
+        svc.set_app_session_mute(" ep-1 ", "Spotify.exe", Some(4200), true)
+            .unwrap();
+        let after = svc.list_endpoint_app_sessions().unwrap();
+        assert!((after[0].volume - 0.25).abs() < 1e-6);
+        assert!(after[0].muted);
+
+        svc.set_app_session_volume("ep-1", "Spotify.exe", None, 0.0)
+            .unwrap();
+        svc.set_app_session_volume("ep-1", "Spotify.exe", None, 1.0)
+            .unwrap();
+        svc.set_app_session_mute("ep-1", "Spotify.exe", None, false)
+            .unwrap();
+        let reset = svc.list_endpoint_app_sessions().unwrap();
+        assert!((reset[0].volume - 1.0).abs() < 1e-6);
+        assert!(!reset[0].muted);
+
+        // Edge validation rejects non-finite / out-of-range volume and blank identifiers.
+        for bad_vol in [f32::NAN, f32::INFINITY, -0.01, 1.01] {
+            let err = svc
+                .set_app_session_volume("ep-1", "Spotify.exe", None, bad_vol)
+                .unwrap_err();
+            assert_eq!(err.field(), Some("volume"));
+        }
+        for bad_ep in ["", "   "] {
+            assert_eq!(
+                svc.set_app_session_volume(bad_ep, "Spotify.exe", None, 0.5)
+                    .unwrap_err()
+                    .field(),
+                Some("endpoint_id")
+            );
+            assert_eq!(
+                svc.set_app_session_mute(bad_ep, "Spotify.exe", None, true)
+                    .unwrap_err()
+                    .field(),
+                Some("endpoint_id")
+            );
+        }
+        for bad_proc in ["", " \t "] {
+            assert_eq!(
+                svc.set_app_session_volume("ep-1", bad_proc, None, 0.5)
+                    .unwrap_err()
+                    .field(),
+                Some("process_name")
+            );
+            assert_eq!(
+                svc.set_app_session_mute("ep-1", bad_proc, None, true)
+                    .unwrap_err()
+                    .field(),
+                Some("process_name")
+            );
+        }
     }
 }

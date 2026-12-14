@@ -196,28 +196,48 @@ impl StereoMeter {
         self.finish_block();
     }
 
-    /// O(1) fast-path for a known-silent block of `frames` samples (advances ballistic decay only when non-silent).
+    /// True once both RMS/peak ballistics and peak-hold caps have settled at the `-96.0` dBFS floor
+    /// (allowing `< -120 dBFS` IIR quantization dust on the latest block).
     #[inline]
-    pub fn process_silence(&mut self, frames: usize) {
-        if frames == 0 {
-            return;
-        }
-        if self.committed
+    pub fn is_settled_floor(&self) -> bool {
+        self.committed
             && self.body_rms_l == 0.0
             && self.body_rms_r == 0.0
             && self.body_peak_l == 0.0
             && self.body_peak_r == 0.0
             && self.peak_hold_l_db <= MIN_GAIN_DB
             && self.peak_hold_r_db <= MIN_GAIN_DB
-            && self.block_peak_l == 0.0
-            && self.block_peak_r == 0.0
-        {
+            && self.block_peak_l < 1e-6
+            && self.block_peak_r < 1e-6
+    }
+
+    /// O(1) fast-path for a known-silent block of `frames` samples (decays ballistics without `sqrt`).
+    #[inline]
+    pub fn process_silence(&mut self, frames: usize) {
+        if frames == 0 || self.is_settled_floor() {
             return;
         }
         self.begin_block();
-        self.count = frames;
-        self.committed = false;
-        self.finish_block();
+        let dt = (frames as f32 / self.sample_rate.max(1.0)).max(1e-6);
+        self.body_rms_l = smooth_ballistic(self.body_rms_l, 0.0, dt);
+        self.body_rms_r = smooth_ballistic(self.body_rms_r, 0.0, dt);
+        self.body_peak_l = smooth_ballistic(self.body_peak_l, 0.0, dt);
+        self.body_peak_r = smooth_ballistic(self.body_peak_r, 0.0, dt);
+        update_peak_hold(
+            &mut self.peak_hold_l_db,
+            &mut self.peak_hold_timer_l,
+            MIN_GAIN_DB,
+            linear_to_db(self.body_peak_l),
+            dt,
+        );
+        update_peak_hold(
+            &mut self.peak_hold_r_db,
+            &mut self.peak_hold_timer_r,
+            MIN_GAIN_DB,
+            linear_to_db(self.body_peak_r),
+            dt,
+        );
+        self.committed = true;
     }
 
     pub fn set_gate_open(&mut self, open: bool) {
@@ -356,5 +376,28 @@ mod tests {
             (8.5..=11.5).contains(&peak_drop),
             "peak-hold cap should fall ~10 dB at 500 ms post-hold (20 dB/s), dropped {peak_drop} dB"
         );
+    }
+
+    #[test]
+    fn process_silence_decays_to_exact_floor_and_settles() {
+        let mut m = StereoMeter::with_sample_rate(48_000);
+        assert!(m.is_settled_floor());
+
+        let loud = [0.5f32; 256];
+        for _ in 0..8 {
+            m.process_block(&loud, &loud);
+        }
+        assert!(!m.is_settled_floor());
+
+        // Decay smoothly via O(1) process_silence across ~7 seconds.
+        for _ in 0..1_300 {
+            m.process_silence(256);
+        }
+        assert!(m.is_settled_floor());
+        let rd = m.reading();
+        assert_eq!(rd.peak_left_db, MIN_GAIN_DB);
+        assert_eq!(rd.peak_right_db, MIN_GAIN_DB);
+        assert_eq!(rd.rms_left_db, MIN_GAIN_DB);
+        assert_eq!(rd.rms_right_db, MIN_GAIN_DB);
     }
 }

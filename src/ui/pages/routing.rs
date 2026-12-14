@@ -21,8 +21,8 @@ use crate::ui::components::controls::{
     text_input, DragMixColumn, SliderInput, TextFieldId, ViewAction,
 };
 use crate::ui::design::icons::{
-    icon, CHECK, CHEVRON_DOWN, FOLDER, GRIP_VERTICAL, PENCIL, PLUS, REFRESH, ROUTING, SHIELD_CHECK,
-    SPARKLES, SPEAKER, TRASH, VOLUME, VOLUME_MUTED,
+    icon, ALERT_TRIANGLE, CHECK, CHEVRON_DOWN, FOLDER, GRIP_VERTICAL, PENCIL, PLUS, REFRESH,
+    ROUTING, SHIELD_CHECK, SLIDERS, SPARKLES, SPEAKER, TRASH, VOLUME, VOLUME_MUTED,
 };
 use crate::ui::design::theme::{alpha, parse_hex_color, Palette};
 use crate::ui::design::tokens::{RADIUS_CARD, RADIUS_CONTROL, RADIUS_PILL};
@@ -35,6 +35,10 @@ use crate::ui::model::{
 use crate::ui::overlays::popovers::PopoverKind;
 use crate::ui::pages::{page_column, page_scaffold};
 use crate::ui::state::{MixKindFilter, MixerView};
+
+pub(crate) fn builtin_mix_is_virtual(bus: BananaBus, device_is_virtual: bool) -> bool {
+    !bus.is_hardware() || device_is_virtual
+}
 
 impl MixerView {
     pub(crate) fn render_routing_page(&self, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -84,16 +88,50 @@ impl MixerView {
                     ),
             )
             .child(
-                button("rt-refresh-dev", Some(REFRESH), "Refresh Devices", &p)
-                    .on_click(cx.listener(|view, _, _, cx| view.refresh_devices(cx))),
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        button(
+                            "rt-auto-sep",
+                            Some(SPARKLES),
+                            if self.separating_apps {
+                                "Separating…"
+                            } else {
+                                "Auto-Separate Apps"
+                            },
+                            &p,
+                        )
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            view.auto_separate_running_apps(cx);
+                        })),
+                    )
+                    .child(
+                        button("rt-refresh-dev", Some(REFRESH), "Refresh Devices", &p)
+                            .on_click(cx.listener(|view, _, _, cx| view.refresh_devices(cx))),
+                    ),
             );
 
         let top_detected_vm = self.detected_voicemeeter_xmls.first().cloned();
         let vm_import_actions = div()
             .flex_none()
             .flex()
+            .flex_wrap()
             .items_center()
             .gap(px(8.0))
+            .child(
+                button(
+                    "rt-load-potato",
+                    Some(SLIDERS),
+                    "Load Potato (A1-A5 / B1-B3)",
+                    &p,
+                )
+                .on_click(cx.listener(|view, _, _, cx| {
+                    view.apply_voicemeeter_potato_preset(cx);
+                })),
+            )
             .when_some(top_detected_vm, |d, path| {
                 let name = path
                     .file_name()
@@ -163,14 +201,150 @@ impl MixerView {
             )
             .child(vm_import_actions);
 
+        let diag_banner = self.render_routing_diagnostics_banner(&p, cx);
+
         page_scaffold(
             "routing-page",
             page_column()
                 .child(header)
+                .children(diag_banner)
                 .child(import_card)
                 .child(self.render_mixes_section(&outputs, pro, &p, cx))
                 .child(self.render_routing_matrix(&p, cx))
                 .child(self.render_vad_status_card(&p, cx)),
+        )
+    }
+
+    fn render_routing_diagnostics_banner(
+        &self,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        let diag = self.routing_diagnostics();
+        let single_iface_with_apps =
+            diag.single_interface_mode && !diag.unisolated_app_channels.is_empty();
+        let dup_count = diag.duplicate_loopback_channels.len();
+        let out_count = diag.output_loopback_conflicts.len();
+        let has_conflicts = dup_count > 0 || out_count > 0;
+        if !single_iface_with_apps && !diag.system_overlap_warning && !has_conflicts {
+            return None;
+        }
+
+        let tone = if has_conflicts || diag.system_overlap_warning {
+            p.warn
+        } else {
+            p.accent
+        };
+        let (title, detail): (&'static str, String) = if has_conflicts {
+            (
+                "Routing Overlap Detected",
+                format!(
+                    "{dup_count} duplicate loopback channel(s) and {out_count} output feedback conflict(s) found."
+                ),
+            )
+        } else if diag.system_overlap_warning {
+            (
+                "System Audio Overlaps App Channels",
+                "Un-isolated System Audio shares an active output bus with per-app channels, which can double audio.".to_owned(),
+            )
+        } else {
+            (
+                "Single-Interface Echo-Safe Mode",
+                format!(
+                    "{} app channel(s) run via Process Loopback off A1 (0 virtual sinks detected).",
+                    diag.unisolated_app_channels.len()
+                ),
+            )
+        };
+
+        let mut actions = div().flex().flex_wrap().items_center().gap(px(8.0));
+        if !diag.system_isolated {
+            if let (Some(sink_id), Some(sink_name)) = (
+                diag.recommended_system_sink_id,
+                diag.recommended_system_sink_name,
+            ) {
+                let label = format!("Isolate System -> {sink_name}");
+                actions = actions.child(
+                    primary_button("rt-diag-isolate", label, p)
+                        .h(px(28.0))
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            view.isolate_system_audio(sink_id.clone(), sink_name.clone(), cx);
+                        })),
+                );
+            }
+        }
+        if has_conflicts || diag.system_overlap_warning {
+            actions = actions.child(
+                button("rt-diag-fix", Some(SHIELD_CHECK), "Fix Overlap", p)
+                    .on_click(cx.listener(|view, _, _, cx| view.fix_routing_overlap(cx))),
+            );
+        }
+        actions = actions.child(
+            button(
+                "rt-diag-autosep",
+                Some(SPARKLES),
+                if self.separating_apps {
+                    "Separating…"
+                } else {
+                    "Auto-Separate Apps"
+                },
+                p,
+            )
+            .on_click(cx.listener(|view, _, _, cx| view.auto_separate_running_apps(cx))),
+        );
+
+        Some(
+            div()
+                .p(px(16.0))
+                .rounded(px(RADIUS_CARD))
+                .bg(p.bg_surface)
+                .border_1()
+                .border_color(alpha(tone, 0.42))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex()
+                        .items_center()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .size(px(30.0))
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(RADIUS_CONTROL))
+                                .bg(alpha(tone, 0.14))
+                                .child(icon(ALERT_TRIANGLE, 15.0, tone)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_size(px(TEXT_CONTROL))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(p.text_primary)
+                                        .child(title),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(TEXT_CAPTION))
+                                        .text_color(p.text_secondary)
+                                        .child(detail),
+                                ),
+                        ),
+                )
+                .child(actions),
         )
     }
 
@@ -424,8 +598,10 @@ impl MixerView {
             let drag_col = show_reorder.then_some(col);
             match col {
                 MixColumnId::Monitor => {
-                    let is_virt =
-                        device_is_virtual(self.state.master.monitor.output_device_id.as_deref());
+                    let is_virt = builtin_mix_is_virtual(
+                        BananaBus::A1,
+                        device_is_virtual(self.state.master.monitor.output_device_id.as_deref()),
+                    );
                     if !matches_filter(is_virt) {
                         continue;
                     }
@@ -440,8 +616,10 @@ impl MixerView {
                     ));
                 }
                 MixColumnId::Stream => {
-                    let is_virt =
-                        device_is_virtual(self.state.master.stream.output_device_id.as_deref());
+                    let is_virt = builtin_mix_is_virtual(
+                        BananaBus::B1,
+                        device_is_virtual(self.state.master.stream.output_device_id.as_deref()),
+                    );
                     if !matches_filter(is_virt) {
                         continue;
                     }
@@ -605,8 +783,11 @@ impl MixerView {
     ) -> impl IntoElement {
         let mix_id = mix.id;
         let accent = parse_hex_color(&mix.color_accent, p.accent);
-        let dev_name =
-            device_display_name(mix.output_device_id.as_deref(), outputs, "System default");
+        let dev_name = crate::ui::layout::master_dock::custom_mix_device_label(
+            mix.output_device_id.as_deref(),
+            outputs,
+        );
+        let dev_assigned = dev_name != "Select device";
         let readout = if pro {
             format_db(mix.gain_db)
         } else {
@@ -741,7 +922,11 @@ impl MixerView {
                             .min_w(px(0.0))
                             .truncate()
                             .text_size(px(TEXT_CAPTION))
-                            .text_color(p.text_primary)
+                            .text_color(if dev_assigned {
+                                p.text_primary
+                            } else {
+                                p.text_muted
+                            })
                             .child(dev_name),
                     )
                     .child(icon(CHEVRON_DOWN, 11.0, p.text_secondary)),
@@ -1418,5 +1603,12 @@ mod tests {
                 (VirtualSinkProvider::VbCable, 1),
             ]
         );
+    }
+
+    #[test]
+    fn builtin_mix_is_virtual_treats_b1_as_virtual_and_a1_by_device() {
+        assert!(builtin_mix_is_virtual(BananaBus::B1, false));
+        assert!(!builtin_mix_is_virtual(BananaBus::A1, false));
+        assert!(builtin_mix_is_virtual(BananaBus::A1, true));
     }
 }

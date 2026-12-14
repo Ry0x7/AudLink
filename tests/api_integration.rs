@@ -1181,3 +1181,184 @@ async fn pro_channel_controls_and_dynamic_recorder_source_routes() {
     assert_eq!(rec_stop.status, StatusCode::OK, "{}", rec_stop.text);
     assert_eq!(rec_stop.json["is_recording"], false);
 }
+
+#[tokio::test]
+async fn auto_separate_routing_diagnostics_and_voicemeeter_potato_preset_routes() {
+    let service = default_service();
+    let router = build_router(service.clone());
+
+    // Initial routing diagnostics on MockAudioBackend (0 usable per-app sinks -> single-interface mode).
+    let diag0 = call(
+        router.clone(),
+        Method::GET,
+        "/api/v1/diagnostics/routing",
+        None,
+    )
+    .await;
+    assert_eq!(diag0.status, StatusCode::OK, "{}", diag0.text);
+    assert_eq!(diag0.json["single_interface_mode"], true);
+    assert_eq!(diag0.json["system_isolated"], false);
+    assert_eq!(diag0.json["system_overlap_warning"], false);
+
+    // One-click auto-separate assigns active mock apps (Discord & Spotify) onto matching strips,
+    // keeps A1 off for echo-safety, and guards System overlap on B1.
+    let sep = call(
+        router.clone(),
+        Method::POST,
+        "/api/v1/channels/auto-separate",
+        None,
+    )
+    .await;
+    assert_eq!(sep.status, StatusCode::OK, "{}", sep.text);
+    assert_eq!(sep.json["bound_existing_channels"], 2);
+    assert_eq!(sep.json["unisolated_count"], 2);
+    assert_eq!(sep.json["system_overlap_guarded"], true);
+    assert_eq!(sep.json["single_interface_mode"], true);
+
+    let diag1 = call(
+        router.clone(),
+        Method::GET,
+        "/api/v1/diagnostics/routing",
+        None,
+    )
+    .await;
+    assert_eq!(diag1.status, StatusCode::OK, "{}", diag1.text);
+    assert_eq!(diag1.json["system_overlap_warning"], false);
+    assert_eq!(
+        diag1.json["unisolated_app_channels"]
+            .as_array()
+            .map(Vec::len),
+        Some(2)
+    );
+
+    // Re-running auto-separate skips both already-bound apps cleanly.
+    let sep2 = call(
+        router.clone(),
+        Method::POST,
+        "/api/v1/channels/auto-separate",
+        None,
+    )
+    .await;
+    assert_eq!(sep2.status, StatusCode::OK, "{}", sep2.text);
+    assert_eq!(sep2.json["skipped_already_bound"], 2);
+    assert_eq!(sep2.json["assigned_apps"].as_array().map(Vec::len), Some(0));
+
+    // One-click Voicemeeter Potato preset builds 6 strips, A1..A5 + B1..B3 in canonical order,
+    // enables voicemeeter_mode, disables Dual Output mirroring, and backs up the prior mix.
+    let potato = call(
+        router.clone(),
+        Method::POST,
+        "/api/v1/presets/voicemeeter-potato",
+        None,
+    )
+    .await;
+    assert_eq!(potato.status, StatusCode::OK, "{}", potato.text);
+    assert_eq!(potato.json["channels"].as_array().map(Vec::len), Some(6));
+    assert_eq!(
+        potato.json["custom_mixes"].as_array().map(Vec::len),
+        Some(6)
+    );
+    assert_eq!(potato.json["mix_order"].as_array().map(Vec::len), Some(8));
+    assert_eq!(potato.json["master"]["voicemeeter_mode"], true);
+    assert_eq!(potato.json["master"]["dual_output_mirror_audition"], false);
+    assert_eq!(potato.json["master"]["monitor_label"], "A1");
+    assert_eq!(potato.json["master"]["stream_label"], "B1");
+
+    let profiles = call(router, Method::GET, "/api/v1/profiles", None).await;
+    assert_eq!(profiles.status, StatusCode::OK);
+    let names: Vec<&str> = profiles
+        .json
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|p| p["name"].as_str())
+        .collect();
+    assert!(names.contains(&"Before Voicemeeter Potato"));
+    assert!(names.contains(&"Voicemeeter Potato"));
+}
+
+#[tokio::test]
+async fn endpoint_app_session_routes_list_validate_and_mutate() {
+    let service = default_service();
+    let router = build_router(service);
+
+    let listed = call(router.clone(), Method::GET, "/api/v1/sessions", None).await;
+    assert_eq!(listed.status, StatusCode::OK, "{}", listed.text);
+    let arr = listed.json.as_array().expect("sessions array");
+    assert_eq!(arr.len(), 4);
+    let discord = arr
+        .iter()
+        .find(|s| s["process_name"] == "Discord.exe")
+        .expect("seeded Discord session");
+    assert_eq!(discord["endpoint_id"], "mock-headphones");
+    assert!(approx(discord["volume"].as_f64().unwrap(), 0.85));
+    assert_eq!(discord["muted"], false);
+    assert_eq!(discord["active"], true);
+
+    // Valid volume update -> 204 and persists.
+    let vol_ok = call(
+        router.clone(),
+        Method::PATCH,
+        "/api/v1/sessions/volume",
+        Some(r#"{"endpoint_id":"mock-headphones","process_name":"Discord.exe","volume":0.4}"#),
+    )
+    .await;
+    assert_eq!(vol_ok.status, StatusCode::NO_CONTENT, "{}", vol_ok.text);
+
+    // Valid mute update -> 204 and persists.
+    let mute_ok = call(
+        router.clone(),
+        Method::PATCH,
+        "/api/v1/sessions/mute",
+        Some(r#"{"endpoint_id":"mock-headphones","process_name":"Spotify.exe","pid":4200,"muted":true}"#),
+    )
+    .await;
+    assert_eq!(mute_ok.status, StatusCode::NO_CONTENT, "{}", mute_ok.text);
+
+    let after = call(router.clone(), Method::GET, "/api/v1/sessions", None).await;
+    assert_eq!(after.status, StatusCode::OK);
+    let after_arr = after.json.as_array().unwrap();
+    let discord_after = after_arr
+        .iter()
+        .find(|s| s["process_name"] == "Discord.exe")
+        .unwrap();
+    assert!(approx(discord_after["volume"].as_f64().unwrap(), 0.4));
+    let spotify_after = after_arr
+        .iter()
+        .find(|s| s["process_name"] == "Spotify.exe")
+        .unwrap();
+    assert_eq!(spotify_after["muted"], true);
+
+    // Out-of-range volume and blank identifiers -> 400 validation envelope.
+    for body in [
+        r#"{"endpoint_id":"mock-headphones","process_name":"Discord.exe","volume":1.5}"#,
+        r#"{"endpoint_id":"mock-headphones","process_name":"Discord.exe","volume":-0.1}"#,
+        r#"{"endpoint_id":" ","process_name":"Discord.exe","volume":0.5}"#,
+        r#"{"endpoint_id":"mock-headphones","process_name":"","volume":0.5}"#,
+    ] {
+        let bad = call(
+            router.clone(),
+            Method::PATCH,
+            "/api/v1/sessions/volume",
+            Some(body),
+        )
+        .await;
+        assert_eq!(bad.status, StatusCode::BAD_REQUEST, "{body}: {}", bad.text);
+        assert_eq!(bad.json["error"]["code"], "validation_error");
+    }
+
+    let bad_mute = call(
+        router,
+        Method::PATCH,
+        "/api/v1/sessions/mute",
+        Some(r#"{"endpoint_id":"mock-headphones","process_name":"   ","muted":true}"#),
+    )
+    .await;
+    assert_eq!(
+        bad_mute.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        bad_mute.text
+    );
+    assert_eq!(bad_mute.json["error"]["code"], "validation_error");
+}

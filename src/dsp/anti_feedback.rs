@@ -13,8 +13,9 @@
 //!    continuously rotates acoustic loop phase so Mic -> Speakers -> Mic cannot phase-lock
 //!    and howl during live karaoke monitoring.
 //!
-//! All buffers are pre-allocated once on construction (`Box`-stored to keep stack frames
-//! small); `process_block` performs zero heap allocations and sanitizes non-finite input.
+//! Heavy PBFDAF echo canceller and notch FFT bank are lazily `Box`-allocated at control rate
+//! when enabled and dropped when disabled; `process_block` performs zero heap allocations and
+//! sanitizes non-finite input.
 
 use std::f32::consts::{PI, TAU};
 
@@ -860,8 +861,8 @@ pub struct AntiFeedbackProcessor {
     config: AntiFeedbackConfig,
     hpf_l: Biquad,
     hpf_r: Biquad,
-    aec: Box<EchoCancellerState>,
-    notches: Box<NotchBankState>,
+    aec: Option<Box<EchoCancellerState>>,
+    notches: Option<Box<NotchBankState>>,
     shift_l: MonoFreqShifter,
     shift_r: MonoFreqShifter,
     osc_phase: f32,
@@ -882,8 +883,8 @@ impl AntiFeedbackProcessor {
             config: AntiFeedbackConfig::default(),
             hpf_l: Biquad::with_coefficients(hpf),
             hpf_r: Biquad::with_coefficients(hpf),
-            aec: Box::new(EchoCancellerState::new()),
-            notches: Box::new(NotchBankState::new()),
+            aec: None,
+            notches: None,
             shift_l: MonoFreqShifter::default(),
             shift_r: MonoFreqShifter::default(),
             osc_phase: 0.0,
@@ -894,7 +895,6 @@ impl AntiFeedbackProcessor {
         let sr = sample_rate.max(1) as f32;
         let sr_changed = (sr - self.sample_rate).abs() > 0.5;
         let was_enabled = self.config.enabled;
-        let was_aec = self.config.echo_cancel;
 
         self.sample_rate = sr;
         self.config = AntiFeedbackConfig {
@@ -919,12 +919,27 @@ impl AntiFeedbackProcessor {
             let hpf = BiquadCoefficients::high_pass(85.0, 0.707, sr);
             self.hpf_l.set_coefficients(hpf);
             self.hpf_r.set_coefficients(hpf);
-            self.notches.retune_all(sr);
+            if let Some(notches) = self.notches.as_mut() {
+                notches.retune_all(sr);
+            }
         }
-        if !self.config.enabled && was_enabled {
-            self.reset();
-        } else if !self.config.echo_cancel && was_aec {
-            self.aec.reset();
+        if self.config.enabled {
+            if self.notches.is_none() {
+                self.notches = Some(Box::new(NotchBankState::new()));
+            }
+            if self.config.echo_cancel {
+                if self.aec.is_none() {
+                    self.aec = Some(Box::new(EchoCancellerState::new()));
+                }
+            } else {
+                self.aec = None;
+            }
+        } else {
+            self.notches = None;
+            self.aec = None;
+            if was_enabled {
+                self.reset();
+            }
         }
     }
 
@@ -934,7 +949,7 @@ impl AntiFeedbackProcessor {
 
     pub fn active_notches(&self) -> usize {
         if self.config.enabled {
-            self.notches.active_count()
+            self.notches.as_ref().map_or(0, |n| n.active_count())
         } else {
             0
         }
@@ -943,8 +958,12 @@ impl AntiFeedbackProcessor {
     pub fn reset(&mut self) {
         self.hpf_l.reset();
         self.hpf_r.reset();
-        self.aec.reset();
-        self.notches.reset();
+        if let Some(aec) = self.aec.as_mut() {
+            aec.reset();
+        }
+        if let Some(notches) = self.notches.as_mut() {
+            notches.reset();
+        }
         self.shift_l.reset();
         self.shift_r.reset();
         self.osc_phase = 0.0;
@@ -967,7 +986,7 @@ impl AntiFeedbackProcessor {
         let shift_hz = self.config.freq_shift_hz;
         let do_shift = shift_hz > 0.05;
         let phase_inc = TAU * shift_hz / sr;
-        let do_aec = self.config.echo_cancel && speaker_ref.is_some();
+        let do_aec = self.config.echo_cancel && speaker_ref.is_some() && self.aec.is_some();
 
         for i in 0..n {
             let mut l = sanitize_sample(left[i]);
@@ -979,18 +998,22 @@ impl AntiFeedbackProcessor {
 
             // 2. Zero-latency non-mic speaker echo cancellation (PBFDAF).
             if do_aec {
-                let ref_s = speaker_ref
-                    .and_then(|buf| buf.get(i).copied())
-                    .map_or(0.0, sanitize_sample);
-                let (el, er) = self.aec.process_sample(l, r, ref_s, strength);
-                l = el;
-                r = er;
+                if let Some(aec) = self.aec.as_mut() {
+                    let ref_s = speaker_ref
+                        .and_then(|buf| buf.get(i).copied())
+                        .map_or(0.0, sanitize_sample);
+                    let (el, er) = aec.process_sample(l, r, ref_s, strength);
+                    l = el;
+                    r = er;
+                }
             }
 
             // 3. Adaptive 8-notch howling suppressor.
-            let (nl, nr) = self.notches.process_sample(l, r, sr, strength);
-            l = nl;
-            r = nr;
+            if let Some(notches) = self.notches.as_mut() {
+                let (nl, nr) = notches.process_sample(l, r, sr, strength);
+                l = nl;
+                r = nr;
+            }
 
             // 4. Subtle SSB frequency shift to break acoustic loop phase lock.
             if do_shift {
@@ -1292,6 +1315,54 @@ mod tests {
             protected_peak.is_finite() && protected_peak < 0.05,
             "anti-feedback must stabilize resonant speaker howling (baseline={unprotected_peak}, protected={protected_peak})"
         );
+    }
+
+    #[test]
+    fn lazy_buffers_allocate_on_enable_and_free_on_disable() {
+        let mut af = AntiFeedbackProcessor::new(48_000);
+        assert!(af.aec.is_none() && af.notches.is_none());
+
+        af.set_config(
+            &AntiFeedbackConfig {
+                enabled: true,
+                echo_cancel: false,
+                ..Default::default()
+            },
+            48_000,
+        );
+        assert!(af.notches.is_some() && af.aec.is_none());
+
+        af.set_config(
+            &AntiFeedbackConfig {
+                enabled: true,
+                echo_cancel: true,
+                ..Default::default()
+            },
+            48_000,
+        );
+        assert!(af.notches.is_some() && af.aec.is_some());
+
+        af.set_config(
+            &AntiFeedbackConfig {
+                enabled: true,
+                echo_cancel: false,
+                ..Default::default()
+            },
+            48_000,
+        );
+        assert!(af.notches.is_some() && af.aec.is_none());
+
+        af.set_config(
+            &AntiFeedbackConfig {
+                enabled: false,
+                echo_cancel: true,
+                ..Default::default()
+            },
+            48_000,
+        );
+        assert!(af.notches.is_none() && af.aec.is_none());
+        af.reset();
+        assert!(af.notches.is_none() && af.aec.is_none());
     }
 
     #[test]

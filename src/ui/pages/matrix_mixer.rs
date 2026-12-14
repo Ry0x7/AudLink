@@ -83,6 +83,15 @@ pub(crate) fn horizontal_scrollbar_thumb(
     (progress * travel, thumb_w)
 }
 
+/// Clamps the pinned mix-header horizontal offset cleanly to `[-effective_max_x.max(0.0), 0.0]`,
+/// returning `0.0` for non-finite values or when `effective_max_x <= 0.5`.
+pub(crate) fn pinned_header_offset_x(offset_x: f32, effective_max_x: f32) -> f32 {
+    if !offset_x.is_finite() || !effective_max_x.is_finite() || effective_max_x <= 0.5 {
+        return 0.0;
+    }
+    offset_x.clamp(-effective_max_x.max(0.0), 0.0)
+}
+
 /// Visual state of one channel x mix routing cell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MatrixCell {
@@ -348,6 +357,80 @@ impl MixerView {
                 expected_max_x,
             );
         }
+        let header_offset_x = pinned_header_offset_x(
+            f32::from(self.matrix_mix_scroll.offset().x),
+            effective_max_x,
+        );
+
+        let pinned_header_bar = (!visible.is_empty()).then(|| {
+            let mut header_row = div()
+                .flex_none()
+                .flex()
+                .flex_row()
+                .items_start()
+                .gap(px(GAP))
+                .ml(px(header_offset_x));
+            for &col in &columns {
+                header_row = header_row.child(
+                    self.render_mix_header(col, &outputs, &p, cx)
+                        .w(px(mix_col_w)),
+                );
+            }
+            let add_mix_tile = tile("mx-add-mix", &p)
+                .w(px(PLUS_W))
+                .h(px(HEADER_H))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .hover(|s| s.bg(p.bg_hover))
+                .child(icon(PLUS, 20.0, p.text_secondary));
+            header_row =
+                header_row.child(Self::popover_opener(add_mix_tile, PopoverKind::AddMix, cx));
+
+            let mix_scroll_for_header = self.matrix_mix_scroll.clone();
+            let header_viewport = div()
+                .id("mx-header-viewport")
+                .flex_1()
+                .min_w(px(0.0))
+                .flex()
+                .flex_row()
+                .overflow_hidden()
+                .on_scroll(cx.listener(move |_, ev: &ScrollEvent, window, cx| {
+                    let max_x = f32::from(mix_scroll_for_header.max_offset().x).max(0.0);
+                    if max_x <= 0.5 {
+                        return;
+                    }
+                    let delta = ev.delta.pixel_delta(window.line_height());
+                    let dx = f32::from(delta.x);
+                    let dy = f32::from(delta.y);
+                    let shift = if dx.abs() > 0.01 {
+                        dx
+                    } else if !ev.modifiers.shift && dy.abs() > 0.01 {
+                        dy
+                    } else {
+                        0.0
+                    };
+                    if shift.abs() > 0.01 {
+                        shift_scroll_x(&mix_scroll_for_header, shift);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                }))
+                .child(header_row);
+
+            div()
+                .flex_none()
+                .w_full()
+                .px(px(28.0))
+                .pt(px(14.0))
+                .pb(px(GAP))
+                .flex()
+                .items_start()
+                .gap(px(GAP))
+                .child(div().flex_none().w(px(COL0_W)).h(px(HEADER_H)))
+                .child(header_viewport)
+        });
 
         let grid = if visible.is_empty() {
             self.render_empty_deck(cx).into_any_element()
@@ -357,8 +440,7 @@ impl MixerView {
                 .w(px(COL0_W))
                 .flex()
                 .flex_col()
-                .gap(px(GAP))
-                .child(div().h(px(HEADER_H)));
+                .gap(px(GAP));
             for ch in &visible {
                 col0 = col0.child(self.render_matrix_channel(ch, &visible_mix_ids, &p, cx));
             }
@@ -383,7 +465,7 @@ impl MixerView {
 
             let mut mixes_strip = div()
                 .id("mx-mix-strip")
-                .w_full()
+                .flex_1()
                 .min_w(px(0.0))
                 .flex()
                 .flex_row()
@@ -394,66 +476,24 @@ impl MixerView {
                 .track_scroll(&self.matrix_mix_scroll);
 
             for &col in &columns {
-                let mut header = self.render_mix_header(col, &outputs, &p, cx);
-                if page_has_v_overflow {
-                    let mix_scroll = self.matrix_mix_scroll.clone();
-                    header =
-                        header.on_scroll(cx.listener(move |_, ev: &ScrollEvent, window, cx| {
-                            if ev.modifiers.shift {
-                                return;
-                            }
-                            let delta = ev.delta.pixel_delta(window.line_height());
-                            if f32::from(delta.x).abs() <= 0.01 && f32::from(delta.y).abs() > 0.01 {
-                                shift_scroll_x(&mix_scroll, f32::from(delta.y));
-                                cx.stop_propagation();
-                                cx.notify();
-                            }
-                        }));
-                }
                 let mut column = div()
                     .flex_none()
                     .w(px(mix_col_w))
                     .flex()
                     .flex_col()
-                    .gap(px(GAP))
-                    .child(header);
+                    .gap(px(GAP));
                 for ch in &visible {
                     column = column.child(self.render_matrix_cell(ch, col, &p, cx));
                 }
                 mixes_strip = mixes_strip.child(column);
             }
 
-            let mut add_mix_tile = tile("mx-add-mix", &p)
-                .w(px(PLUS_W))
-                .h(px(HEADER_H))
-                .flex()
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .hover(|s| s.bg(p.bg_hover))
-                .child(icon(PLUS, 20.0, p.text_secondary));
-            if page_has_v_overflow {
-                let mix_scroll = self.matrix_mix_scroll.clone();
-                add_mix_tile =
-                    add_mix_tile.on_scroll(cx.listener(move |_, ev: &ScrollEvent, window, cx| {
-                        if ev.modifiers.shift {
-                            return;
-                        }
-                        let delta = ev.delta.pixel_delta(window.line_height());
-                        if f32::from(delta.x).abs() <= 0.01 && f32::from(delta.y).abs() > 0.01 {
-                            shift_scroll_x(&mix_scroll, f32::from(delta.y));
-                            cx.stop_propagation();
-                            cx.notify();
-                        }
-                    }));
-            }
             let mut plus_col = div()
                 .flex_none()
                 .w(px(PLUS_W))
                 .flex()
                 .flex_col()
-                .gap(px(GAP))
-                .child(Self::popover_opener(add_mix_tile, PopoverKind::AddMix, cx));
+                .gap(px(GAP));
             for _ in &visible {
                 plus_col = plus_col.child(div().flex_none().w(px(PLUS_W)).h(px(ROW_H)));
             }
@@ -478,35 +518,50 @@ impl MixerView {
                     }
                 }));
 
-            let scrollbar_bar = mixes_overflow.then(|| {
-                self.render_matrix_mix_scrollbar(
-                    avail_mixes_w,
-                    total_mixes_w,
-                    effective_max_x,
-                    mix_col_w + GAP,
-                    &p,
-                    cx,
-                )
-            });
-
-            let right_col = div()
-                .flex_1()
-                .min_w(px(0.0))
-                .flex()
-                .flex_col()
-                .gap(px(GAP))
-                .child(mixes_strip)
-                .children(scrollbar_bar);
-
             div()
                 .w_full()
                 .flex()
                 .items_start()
                 .gap(px(GAP))
                 .child(col0)
-                .child(right_col)
+                .child(mixes_strip)
                 .into_any_element()
         };
+
+        let footer_scrollbar = (!visible.is_empty() && mixes_overflow).then(|| {
+            div()
+                .flex_none()
+                .w_full()
+                .px(px(28.0))
+                .pt(px(GAP))
+                .pb(px(16.0))
+                .flex()
+                .items_center()
+                .gap(px(GAP))
+                .child(div().flex_none().w(px(COL0_W)).h(px(28.0)))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .child(self.render_matrix_mix_scrollbar(
+                            avail_mixes_w,
+                            total_mixes_w,
+                            effective_max_x,
+                            mix_col_w + GAP,
+                            &p,
+                            cx,
+                        )),
+                )
+        });
+
+        let diag_banner = self.render_mixer_diagnostic_banner(&p, cx).map(|b| {
+            div()
+                .flex_none()
+                .w_full()
+                .px(px(28.0))
+                .pt(px(10.0))
+                .child(b)
+        });
 
         div()
             .flex_1()
@@ -515,6 +570,8 @@ impl MixerView {
             .flex()
             .flex_col()
             .child(self.render_matrix_top_bar(&p, cx))
+            .children(diag_banner)
+            .children(pinned_header_bar)
             .child(
                 div()
                     .id("mx-scroll")
@@ -530,10 +587,15 @@ impl MixerView {
                         clamp_scroll_y(&view.matrix_page_scroll);
                     }))
                     .px(px(28.0))
-                    .pt(px(16.0))
-                    .pb(px(24.0))
+                    .when(visible.is_empty(), |d| d.pt(px(16.0)))
+                    .pb(px(if !visible.is_empty() && mixes_overflow {
+                        12.0
+                    } else {
+                        24.0
+                    }))
                     .child(grid),
             )
+            .children(footer_scrollbar)
     }
 
     fn render_matrix_mix_scrollbar(
@@ -1645,5 +1707,31 @@ mod tests {
             horizontal_scrollbar_thumb(600.0, 600.0, 1200.0, 50.0),
             (0.0, 300.0)
         );
+    }
+
+    #[test]
+    fn pinned_header_offset_x_clamps_scroll_and_handles_edge_cases() {
+        // At rest (0.0) and positive overscroll -> 0.0.
+        assert_eq!(pinned_header_offset_x(0.0, 400.0), 0.0);
+        assert_eq!(pinned_header_offset_x(25.0, 400.0), 0.0);
+
+        // Mid-scroll tracks offset verbatim within [-effective_max_x, 0.0].
+        assert_eq!(pinned_header_offset_x(-160.0, 400.0), -160.0);
+        assert_eq!(pinned_header_offset_x(-400.0, 400.0), -400.0);
+
+        // Negative overscroll clamps cleanly to -effective_max_x.
+        assert_eq!(pinned_header_offset_x(-650.0, 400.0), -400.0);
+
+        // Non-overflowing states (effective_max_x <= 0.5) always return 0.0.
+        assert_eq!(pinned_header_offset_x(-120.0, 0.0), 0.0);
+        assert_eq!(pinned_header_offset_x(-120.0, 0.5), 0.0);
+        assert_eq!(pinned_header_offset_x(-120.0, -10.0), 0.0);
+
+        // Non-finite inputs never propagate NaN/Inf.
+        assert_eq!(pinned_header_offset_x(f32::NAN, 400.0), 0.0);
+        assert_eq!(pinned_header_offset_x(f32::INFINITY, 400.0), 0.0);
+        assert_eq!(pinned_header_offset_x(f32::NEG_INFINITY, 400.0), 0.0);
+        assert_eq!(pinned_header_offset_x(-100.0, f32::NAN), 0.0);
+        assert_eq!(pinned_header_offset_x(-100.0, f32::INFINITY), 0.0);
     }
 }

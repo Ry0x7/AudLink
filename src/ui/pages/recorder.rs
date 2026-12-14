@@ -202,6 +202,71 @@ impl MixerView {
             )
         };
 
+        let mut source_pills = div()
+            .w_full()
+            .p(px(4.0))
+            .rounded(px(RADIUS_CONTROL))
+            .bg(p.bg_inset)
+            .border_1()
+            .border_color(p.border_subtle)
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(4.0));
+
+        for (idx, (label, active, action)) in source_options.into_iter().enumerate() {
+            source_pills = source_pills.child(
+                div()
+                    .id(("recp-source", idx))
+                    .flex_none()
+                    .h(px(26.0))
+                    .px(px(10.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(RADIUS_CONTROL - 2.0))
+                    .border_1()
+                    .text_size(px(TEXT_CONTROL))
+                    .font_weight(if active {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(if active {
+                        p.text_primary
+                    } else {
+                        p.text_secondary
+                    })
+                    .when(active, |d| {
+                        d.bg(alpha(p.accent, 0.22))
+                            .border_color(alpha(p.accent, 0.55))
+                    })
+                    .when(!active, |d| {
+                        d.border_color(gpui::transparent_black())
+                            .hover(|s| s.bg(p.bg_hover).text_color(p.text_primary))
+                    })
+                    .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |view, _, _, cx| action(view, cx)))
+                    .child(label),
+            );
+        }
+
+        let source_row = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .when(rec, |d| d.opacity(0.55))
+            .child(
+                div()
+                    .text_size(px(TEXT_CAPTION))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.text_muted)
+                    .child("Source Mix"),
+            )
+            .child(source_pills);
+
         let deck_card = div()
             .p(px(18.0))
             .rounded(px(RADIUS_CARD))
@@ -223,12 +288,16 @@ impl MixerView {
                     .gap(px(16.0))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w(px(0.0))
                             .flex()
                             .items_center()
                             .gap(px(14.0))
-                            .child(rec_button)
+                            .child(rec_button.flex_none())
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
                                     .flex()
                                     .flex_col()
                                     .gap(px(2.0))
@@ -261,6 +330,7 @@ impl MixerView {
                                     )
                                     .child(
                                         div()
+                                            .truncate()
                                             .text_size(px(TEXT_CAPTION))
                                             .text_color(p.text_muted)
                                             .child(active_meta),
@@ -269,65 +339,31 @@ impl MixerView {
                     )
                     .child(
                         div()
+                            .flex_none()
                             .flex()
-                            .flex_col()
-                            .items_end()
+                            .items_center()
                             .gap(px(8.0))
                             .when(rec, |d| d.opacity(0.55))
                             .child(
                                 div()
-                                    .flex()
-                                    .flex_col()
-                                    .items_end()
-                                    .gap(px(4.0))
-                                    .child(
-                                        div()
-                                            .text_size(px(TEXT_CAPTION))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(p.text_muted)
-                                            .child("Source Mix"),
-                                    )
-                                    .child(segmented("recp-source", source_options, &p, cx)),
+                                    .text_size(px(TEXT_CAPTION))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.text_muted)
+                                    .child("WAV Bit Depth"),
                             )
-                            .when(pro, |d| {
-                                d.child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(8.0))
-                                        .child(
-                                            div()
-                                                .text_size(px(TEXT_CAPTION))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(p.text_muted)
-                                                .child("Format"),
-                                        )
-                                        .child(segmented(
-                                            "recp-bit-depth",
-                                            vec![
-                                                (
-                                                    "16-bit PCM".into(),
-                                                    bit_depth == WavBitDepth::Pcm16,
-                                                    depth_16,
-                                                ),
-                                                (
-                                                    "24-bit PCM".into(),
-                                                    bit_depth == WavBitDepth::Pcm24,
-                                                    depth_24,
-                                                ),
-                                                (
-                                                    "32-bit Float".into(),
-                                                    bit_depth == WavBitDepth::Float32,
-                                                    depth_32f,
-                                                ),
-                                            ],
-                                            &p,
-                                            cx,
-                                        )),
-                                )
-                            }),
+                            .child(segmented(
+                                "recp-bit-depth",
+                                vec![
+                                    ("16-bit".into(), bit_depth == WavBitDepth::Pcm16, depth_16),
+                                    ("24-bit".into(), bit_depth == WavBitDepth::Pcm24, depth_24),
+                                    ("32f".into(), bit_depth == WavBitDepth::Float32, depth_32f),
+                                ],
+                                &p,
+                                cx,
+                            )),
                     ),
             )
+            .child(source_row)
             .child(
                 div()
                     .flex()

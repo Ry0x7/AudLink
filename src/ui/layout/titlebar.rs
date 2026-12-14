@@ -1,14 +1,12 @@
-//! 50px matte hardware header: brand mark + wordmark, centered Simple | Pro segmented
-//! control, right action cluster, and native window controls.
-
-use std::rc::Rc;
+//! 50px matte hardware header: brand mark + wordmark, centered engine telemetry
+//! pill, right action cluster, and native window controls.
 
 use gpui::assets::IconName;
 use gpui::{
     div, prelude::*, px, Context, Div, FontWeight, Hsla, MouseButton, Window, WindowControlArea,
 };
 
-use crate::ui::components::controls::{button_raw, segmented, ViewAction};
+use crate::ui::components::controls::button_raw;
 use crate::ui::design::icons::{
     brand_mark, icon, ARROW_DOWN, EYE, HELP_CIRCLE, MENU, MINI_WINDOW, MOON, PLUS, SUN, WIN_CLOSE,
     WIN_MAX, WIN_MIN, WIN_RESTORE,
@@ -19,7 +17,7 @@ use crate::ui::design::tokens::{
     TITLEBAR_HEIGHT_PX,
 };
 use crate::ui::design::typography::{tabular_nums, MONO_FONT_FAMILY, TEXT_CAPTION, TEXT_SECTION};
-use crate::ui::model::{NavPage, UiMode};
+use crate::ui::model::NavPage;
 use crate::ui::overlays::popovers::PopoverKind;
 use crate::ui::pages::settings::SettingsTab;
 use crate::ui::state::{MixerView, UpdateStatus};
@@ -27,7 +25,6 @@ use crate::ui::state::{MixerView, UpdateStatus};
 impl MixerView {
     pub(crate) fn render_titlebar(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let p = self.palette();
-        let pro = self.is_pro();
         let running = self.engine_status.running;
         let hidden = self.hidden_count();
 
@@ -52,74 +49,54 @@ impl MixerView {
                 p.text_muted
             }));
 
-        let simple_action: ViewAction = Rc::new(|v, cx| v.set_ui_mode(UiMode::Simple, cx));
-        let pro_action: ViewAction = Rc::new(|v, cx| v.set_ui_mode(UiMode::Pro, cx));
-        let mode = segmented(
-            "mode",
-            vec![
-                ("Simple".into(), !pro, simple_action),
-                ("Pro".into(), pro, pro_action),
-            ],
-            &p,
-            cx,
-        );
-
-        let pro_telemetry = pro.then(|| {
-            let sr_khz = f64::from(self.engine_status.sample_rate) / 1000.0;
-            let lat_ms = f64::from(self.engine_status.buffer_frames) * 1000.0
-                / f64::from(self.engine_status.sample_rate.max(1));
-            let fmt_tag = if self.engine_status.exclusive_active {
-                "EXCL"
-            } else {
-                "SHRD"
-            };
-            let xruns = self.engine_status.xrun_count;
-            let status_color = if xruns > 0 {
-                p.warn
-            } else if self.engine_status.exclusive_active {
-                p.success
-            } else {
-                p.text_secondary
-            };
-            div()
-                .id("tb-pro-telemetry")
-                .flex_none()
-                .h(px(26.0))
-                .px(px(9.0))
-                .ml(px(8.0))
-                .flex()
-                .items_center()
-                .gap(px(6.0))
-                .rounded(px(RADIUS_PILL))
-                .bg(p.bg_elevated)
-                .border_1()
-                .border_color(if xruns > 0 {
-                    alpha(p.warn, 0.45)
-                } else {
-                    p.border_subtle
-                })
-                .text_size(px(10.5))
-                .font_family(MONO_FONT_FAMILY)
-                .font_features(tabular_nums())
-                .text_color(status_color)
-                .cursor_pointer()
-                .hover(|s| s.bg(p.bg_hover).border_color(p.border_default))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(|view, _, _, cx| {
-                    view.settings_tab = SettingsTab::Audio;
-                    view.navigate(NavPage::Settings, cx);
-                }))
-                .child(format!(
-                    "{sr_khz:.1}k · {lat_ms:.1}ms · {fmt_tag} · {xruns} XR"
-                ))
-        });
-
-        let center_cluster = div()
+        let sr_khz = f64::from(self.engine_status.sample_rate) / 1000.0;
+        let lat_ms = f64::from(self.engine_status.buffer_frames) * 1000.0
+            / f64::from(self.engine_status.sample_rate.max(1));
+        let fmt_tag = if self.engine_status.exclusive_active {
+            "EXCL"
+        } else {
+            "SHRD"
+        };
+        let xruns = self.engine_status.xrun_count;
+        let status_color = if xruns > 0 {
+            p.warn
+        } else if self.engine_status.exclusive_active {
+            p.success
+        } else {
+            p.text_secondary
+        };
+        let telemetry = div()
+            .id("tb-pro-telemetry")
             .flex_none()
+            .h(px(26.0))
+            .px(px(9.0))
             .flex()
             .items_center()
-            .child(mode)
-            .children(pro_telemetry);
+            .gap(px(6.0))
+            .rounded(px(RADIUS_PILL))
+            .bg(p.bg_elevated)
+            .border_1()
+            .border_color(if xruns > 0 {
+                alpha(p.warn, 0.45)
+            } else {
+                p.border_subtle
+            })
+            .text_size(px(10.5))
+            .font_family(MONO_FONT_FAMILY)
+            .font_features(tabular_nums())
+            .text_color(status_color)
+            .cursor_pointer()
+            .hover(|s| s.bg(p.bg_hover).border_color(p.border_default))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|view, _, _, cx| {
+                view.settings_tab = SettingsTab::Audio;
+                view.navigate(NavPage::Settings, cx);
+            }))
+            .child(format!(
+                "{sr_khz:.1}k · {lat_ms:.1}ms · {fmt_tag} · {xruns} XR"
+            ));
+
+        let center_cluster = div().flex_none().flex().items_center().child(telemetry);
         let theme_icon = if self.is_dark() { SUN } else { MOON };
         // 34px square toolbar hit target with an 18px stroke icon and a matte hover plate.
         let tool_btn = |id: &'static str, name: IconName| {
@@ -248,7 +225,7 @@ impl MixerView {
                 .h_full()
                 .window_control_area(WindowControlArea::Drag)
         };
-        // Equal-basis side columns keep Simple | Pro optically centered in the window.
+        // Equal-basis side columns keep the center telemetry pill optically centered in the window.
         let side = || {
             div()
                 .flex_1()

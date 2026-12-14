@@ -7,30 +7,95 @@ use gpui::{
     ScrollEvent, Window,
 };
 
-use crate::domain::models::ChannelState;
+use crate::domain::models::{AudioSource, ChannelKind, ChannelState};
 use crate::system::settings::MixerLayout;
 use crate::ui::components::controls::{button, button_raw, icon_button};
 use crate::ui::design::icons::{
-    icon, AUDIOPHILE_WAVE, CHEVRON_LEFT, CHEVRON_RIGHT, EYE, LAYOUT_HORIZONTAL, LAYOUT_MATRIX,
-    LAYOUT_VERTICAL, MIXER, PLUS,
+    icon, ALERT_TRIANGLE, AUDIOPHILE_WAVE, CHEVRON_LEFT, CHEVRON_RIGHT, EYE, LAYOUT_MATRIX, MIXER,
+    PLUS, ROUTING, WIN_CLOSE,
 };
-use crate::ui::design::theme::alpha;
+use crate::ui::design::theme::{alpha, Palette};
 use crate::ui::design::tokens::{
     CARD_WIDTH_PRO_PX, CARD_WIDTH_SIMPLE_PX, RADIUS_CONTROL, RADIUS_PILL,
 };
-use crate::ui::design::typography::{TEXT_CAPTION, TEXT_CONTROL, TEXT_PAGE_TITLE};
+use crate::ui::design::typography::{
+    MONO_FONT_FAMILY, TEXT_CAPTION, TEXT_CONTROL, TEXT_PAGE_TITLE,
+};
 use crate::ui::overlays::popovers::PopoverKind;
+use crate::ui::pages::effects::is_hardware_input_channel;
 use crate::ui::state::{shift_scroll_x, MixerView};
 
 const DECK_GAP_PX: f32 = 8.0;
 const DECK_PAD_X_PX: f32 = 32.0;
+const POTATO_DECK_GAP_PX: f32 = 6.0;
+const POTATO_DECK_PAD_X_PX: f32 = 24.0;
+const POTATO_CARD_MIN_PX: f32 = 108.0;
+const POTATO_CARD_MAX_PX: f32 = 156.0;
 const RACK_GAP_PX: f32 = 10.0;
 const VERTICAL_STRIP_MAX_PX: f32 = 216.0;
+pub(crate) const VM_SECTION_DIVIDER_PX: f32 = 17.0;
 const RACK_STRIP_W_PX: f32 = 102.0;
 const RACK_STRIP_GAP_PX: f32 = 6.0;
 const RACK_PAD_X_PX: f32 = 16.0;
 const RACK_MIN_W_PX: f32 = 248.0;
 const RACK_MAX_W_PX: f32 = 420.0;
+
+pub(crate) fn is_potato_hardware_strip(ch: &ChannelState) -> bool {
+    is_hardware_input_channel(ch)
+        || (ch.kind == ChannelKind::Aux && matches!(ch.source, AudioSource::None))
+}
+
+pub(crate) fn partition_voicemeeter_strips<'a>(
+    visible: &[&'a ChannelState],
+) -> (Vec<&'a ChannelState>, Vec<&'a ChannelState>) {
+    let mut hw = Vec::new();
+    let mut virt = Vec::new();
+    for &ch in visible {
+        if is_potato_hardware_strip(ch) {
+            hw.push(ch);
+        } else {
+            virt.push(ch);
+        }
+    }
+    (hw, virt)
+}
+
+/// Computes right-side Potato Master Section width so all 8 slim master bus faders
+/// (`A1-A5 | B1-B3`) and the top `A1-A5` Hardware Out grid fit with zero horizontal scrolling.
+pub(crate) fn potato_master_rack_width(viewport_width_px: f32, sidebar_width_px: f32) -> f32 {
+    if !viewport_width_px.is_finite() || !sidebar_width_px.is_finite() {
+        return 432.0;
+    }
+    let avail = (viewport_width_px - sidebar_width_px - POTATO_DECK_PAD_X_PX).max(420.0);
+    (avail * 0.36).clamp(420.0, 480.0).floor()
+}
+
+/// Computes slim Potato strip width (`108..156px`) so all 6 Potato strips (`3 HW + 3 Virtual`)
+/// fit cleanly side-by-side at `1280px` width with zero overflow and scroll only when 7+ strips exist.
+pub(crate) fn potato_card_width(
+    viewport_width_px: f32,
+    sidebar_width_px: f32,
+    reserved_right_px: f32,
+    visible_count: usize,
+    divider_extra_px: f32,
+) -> f32 {
+    if !viewport_width_px.is_finite()
+        || !sidebar_width_px.is_finite()
+        || !reserved_right_px.is_finite()
+        || !divider_extra_px.is_finite()
+    {
+        return POTATO_CARD_MIN_PX;
+    }
+    let count = visible_count.max(1);
+    let avail_w = (viewport_width_px
+        - sidebar_width_px
+        - POTATO_DECK_PAD_X_PX
+        - reserved_right_px
+        - divider_extra_px.max(0.0))
+    .max(0.0);
+    let gaps = count.saturating_sub(1) as f32 * POTATO_DECK_GAP_PX;
+    (((avail_w - gaps) / count as f32).floor()).clamp(POTATO_CARD_MIN_PX, POTATO_CARD_MAX_PX)
+}
 
 /// Computes the right-side Master Bus Rack width in Vertical Console mode so 2–3 mixes fit
 /// without horizontal scrolling while 4+ mixes scroll cleanly inside a bounded rack.
@@ -61,16 +126,22 @@ pub(crate) fn vertical_card_width(
     reserved_right_px: f32,
     visible_count: usize,
     base_w: f32,
+    divider_extra_px: f32,
 ) -> f32 {
     if !viewport_width_px.is_finite()
         || !sidebar_width_px.is_finite()
         || !reserved_right_px.is_finite()
+        || !divider_extra_px.is_finite()
     {
         return base_w;
     }
     let count = visible_count.max(1);
-    let avail_w =
-        (viewport_width_px - sidebar_width_px - DECK_PAD_X_PX - reserved_right_px).max(0.0);
+    let avail_w = (viewport_width_px
+        - sidebar_width_px
+        - DECK_PAD_X_PX
+        - reserved_right_px
+        - divider_extra_px.max(0.0))
+    .max(0.0);
     let gaps = count.saturating_sub(1) as f32 * DECK_GAP_PX;
     (((avail_w - gaps) / count as f32).floor())
         .max(base_w)
@@ -122,16 +193,15 @@ impl MixerView {
             )
     }
 
-    /// Two-option studio look switcher (`Wave Link | Console`) plus a contextual
-    /// `Vertical | Horizontal` orientation toggle whenever `Console` is active.
+    /// Clean two-tab workspace switcher (`Wave Link | Potato`).
     pub(crate) fn render_layout_switcher(
         &self,
         layout: MixerLayout,
         cx: &mut Context<Self>,
     ) -> Div {
         let p = self.palette();
-        let is_matrix = layout == MixerLayout::Matrix;
-        let is_console = !is_matrix;
+        let is_potato = layout != MixerLayout::Matrix || self.state.master.voicemeeter_mode;
+        let is_wavelink = !is_potato;
 
         let make_tab =
             |id: String, glyph: gpui::assets::IconName, label: &'static str, active: bool| {
@@ -166,7 +236,7 @@ impl MixerView {
                     .child(label)
             };
 
-        let look_pill = div()
+        div()
             .flex()
             .items_center()
             .p(px(3.0))
@@ -180,61 +250,122 @@ impl MixerView {
                     "mix-look-wavelink".into(),
                     LAYOUT_MATRIX,
                     "Wave Link",
-                    is_matrix,
+                    is_wavelink,
                 )
                 .on_click(cx.listener(|view, _, _, cx| {
-                    view.set_mixer_layout(MixerLayout::Matrix, cx);
+                    view.switch_to_wavelink_workspace(cx);
                 })),
             )
             .child(
-                make_tab("mix-look-console".into(), MIXER, "Console", is_console).on_click(
+                make_tab("mix-look-potato".into(), MIXER, "Potato", is_potato).on_click(
                     cx.listener(|view, _, _, cx| {
-                        let target = view.settings.last_console_layout();
-                        view.set_mixer_layout(target, cx);
+                        view.switch_to_voicemeeter_workspace(cx);
                     }),
                 ),
-            );
+            )
+    }
 
-        let orient_pill = is_console.then(|| {
+    /// Calm matte diagnostic banner shared by Console and Wave Link Matrix when a real
+    /// loopback conflict, system-overlap risk, or single-interface guardrail is active.
+    pub(crate) fn render_mixer_diagnostic_banner(
+        &self,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        if self.diagnostic_banner_dismissed {
+            return None;
+        }
+        let diag = self.routing_diagnostics();
+        let (is_warn, message, action_btn) = if !diag.output_loopback_conflicts.is_empty()
+            || !diag.duplicate_loopback_channels.is_empty()
+        {
+            let msg = if !diag.output_loopback_conflicts.is_empty() {
+                "Routing conflict: a channel captures an active output bus, causing repeated audio."
+            } else {
+                "Duplicate loopback: multiple channels capture the same playback device."
+            };
+            let btn = button("diag-fix-overlap", Some(ROUTING), "Fix Overlap", p)
+                .h(px(24.0))
+                .px(px(9.0))
+                .text_size(px(TEXT_CAPTION))
+                .on_click(cx.listener(|view, _, _, cx| view.fix_routing_overlap(cx)))
+                .into_any_element();
+            (true, msg, Some(btn))
+        } else if diag.system_overlap_warning {
+            let btn = match (
+                diag.recommended_system_sink_id,
+                diag.recommended_system_sink_name,
+            ) {
+                (Some(sink_id), Some(sink_name)) => {
+                    let lbl = format!("Isolate System -> {sink_name}");
+                    button("diag-isolate-sys", Some(ROUTING), lbl, p)
+                        .h(px(24.0))
+                        .px(px(9.0))
+                        .text_size(px(TEXT_CAPTION))
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            view.isolate_system_audio(sink_id.clone(), sink_name.clone(), cx);
+                        }))
+                        .into_any_element()
+                }
+                _ => button("diag-fix-overlap", Some(ROUTING), "Fix Overlap", p)
+                    .h(px(24.0))
+                    .px(px(9.0))
+                    .text_size(px(TEXT_CAPTION))
+                    .on_click(cx.listener(|view, _, _, cx| view.fix_routing_overlap(cx)))
+                    .into_any_element(),
+            };
+            (
+                true,
+                "System Audio overlaps with app channels on the same bus (double audio).",
+                Some(btn),
+            )
+        } else if diag.single_interface_mode && !diag.unisolated_app_channels.is_empty() {
+            (
+                false,
+                "Single-interface mode: un-isolated apps stay off A1 (zero speaker doubling) while mixing to Stream/B1. Install VB-Cable or AudLink VAD for independent headphone faders.",
+                None,
+            )
+        } else {
+            return None;
+        };
+
+        let icon_glyph = if is_warn { ALERT_TRIANGLE } else { ROUTING };
+        let icon_tint = if is_warn { p.warn } else { p.text_secondary };
+        let border_col = if is_warn {
+            alpha(p.warn, 0.35)
+        } else {
+            p.border_subtle
+        };
+
+        Some(
             div()
-                .flex()
-                .items_center()
-                .p(px(3.0))
-                .gap(px(2.0))
+                .w_full()
+                .min_h(px(34.0))
+                .px(px(12.0))
+                .py(px(6.0))
                 .rounded(px(RADIUS_CONTROL + 2.0))
                 .bg(p.bg_surface)
                 .border_1()
-                .border_color(p.border_subtle)
+                .border_color(border_col)
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(icon(icon_glyph, 14.0, icon_tint))
                 .child(
-                    make_tab(
-                        "mix-orient-vertical".into(),
-                        LAYOUT_VERTICAL,
-                        "Vertical",
-                        layout == MixerLayout::Vertical,
-                    )
-                    .on_click(cx.listener(|view, _, _, cx| {
-                        view.set_mixer_layout(MixerLayout::Vertical, cx);
-                    })),
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .text_size(px(TEXT_CAPTION))
+                        .text_color(p.text_secondary)
+                        .child(message),
                 )
+                .children(action_btn)
                 .child(
-                    make_tab(
-                        "mix-orient-horizontal".into(),
-                        LAYOUT_HORIZONTAL,
-                        "Horizontal",
-                        layout == MixerLayout::Horizontal,
-                    )
-                    .on_click(cx.listener(|view, _, _, cx| {
-                        view.set_mixer_layout(MixerLayout::Horizontal, cx);
-                    })),
-                )
-        });
-
-        div()
-            .flex()
-            .items_center()
-            .gap(px(6.0))
-            .child(look_pill)
-            .children(orient_pill)
+                    icon_button("diag-banner-dismiss", WIN_CLOSE, p.text_muted, p)
+                        .size(px(22.0))
+                        .on_click(cx.listener(|view, _, _, cx| view.dismiss_diagnostic_banner(cx))),
+                ),
+        )
     }
 
     pub(crate) fn render_mixer_page(&self, window: &Window, cx: &mut Context<Self>) -> Div {
@@ -247,26 +378,63 @@ impl MixerView {
         let visible: Vec<&ChannelState> =
             self.state.channels.iter().filter(|c| !c.hidden).collect();
         let visible_mixes = self.state.ordered_visible_mix_columns();
+        let vm_console = self.state.master.voicemeeter_mode;
+        let potato_one_screen = !horizontal && vm_console;
+        let (hw_strips, virt_strips) = partition_voicemeeter_strips(&visible);
+        let show_vm_sections =
+            potato_one_screen && !hw_strips.is_empty() && !virt_strips.is_empty();
+        let divider_extra_px = if show_vm_sections {
+            VM_SECTION_DIVIDER_PX
+        } else {
+            0.0
+        };
+
+        let deck_pad_x = if potato_one_screen {
+            POTATO_DECK_PAD_X_PX
+        } else {
+            DECK_PAD_X_PX
+        };
+        let deck_gap = if potato_one_screen {
+            POTATO_DECK_GAP_PX
+        } else {
+            DECK_GAP_PX
+        };
 
         let viewport_w = f32::from(window.viewport_size().width);
         let sidebar_w = self.sidebar_width(window);
-        let rack_w = vertical_master_rack_width(viewport_w, sidebar_w, visible_mixes.len());
+        let rack_w = if potato_one_screen {
+            potato_master_rack_width(viewport_w, sidebar_w)
+        } else {
+            vertical_master_rack_width(viewport_w, sidebar_w, visible_mixes.len())
+        };
         let reserved_right = rack_w + RACK_GAP_PX;
         let base_card_w = if self.is_pro() {
             CARD_WIDTH_PRO_PX
         } else {
             CARD_WIDTH_SIMPLE_PX
         };
-        let card_w = vertical_card_width(
-            viewport_w,
-            sidebar_w,
-            reserved_right,
-            visible.len(),
-            base_card_w,
-        );
-        let avail_strips_w = (viewport_w - sidebar_w - DECK_PAD_X_PX - reserved_right).max(0.0);
-        let total_cards_w =
-            visible.len() as f32 * card_w + visible.len().saturating_sub(1) as f32 * DECK_GAP_PX;
+        let card_w = if potato_one_screen {
+            potato_card_width(
+                viewport_w,
+                sidebar_w,
+                reserved_right,
+                visible.len(),
+                divider_extra_px,
+            )
+        } else {
+            vertical_card_width(
+                viewport_w,
+                sidebar_w,
+                reserved_right,
+                visible.len(),
+                base_card_w,
+                divider_extra_px,
+            )
+        };
+        let avail_strips_w = (viewport_w - sidebar_w - deck_pad_x - reserved_right).max(0.0);
+        let total_cards_w = visible.len() as f32 * card_w
+            + visible.len().saturating_sub(1) as f32 * deck_gap
+            + divider_extra_px;
 
         let layout_toggle = self.render_layout_switcher(layout, cx);
 
@@ -385,6 +553,10 @@ impl MixerView {
             )
             .child(header_controls);
 
+        let diag_banner = self
+            .render_mixer_diagnostic_banner(&p, cx)
+            .map(|b| div().flex_none().w_full().px(px(16.0)).pt(px(4.0)).child(b));
+
         if horizontal {
             let deck = if visible.is_empty() {
                 self.render_empty_deck(cx).into_any_element()
@@ -405,7 +577,7 @@ impl MixerView {
                     .min_h(px(0.0))
                     .w_full()
                     .overflow_y_scroll()
-                    .px(px(16.0))
+                    .px(px(deck_pad_x * 0.5))
                     .py(px(10.0))
                     .child(list)
                     .into_any_element()
@@ -418,6 +590,7 @@ impl MixerView {
                 .flex()
                 .flex_col()
                 .child(mixer_header)
+                .children(diag_banner)
                 .child(deck)
                 .child(self.render_dock(cx));
         }
@@ -429,13 +602,108 @@ impl MixerView {
             let mut inner = div()
                 .flex_none()
                 .h_full()
+                .min_h(px(0.0))
                 .flex()
                 .flex_row()
                 .items_stretch()
                 .justify_start()
-                .gap(px(DECK_GAP_PX));
-            for ch in &visible {
-                inner = inner.child(self.render_channel_card(ch, card_w, &visible_mixes, cx));
+                .gap(px(deck_gap));
+            if show_vm_sections {
+                let section_caption = |label: &'static str| {
+                    div()
+                        .flex_none()
+                        .h(px(14.0))
+                        .pl(px(2.0))
+                        .flex()
+                        .items_center()
+                        .text_size(px(10.0))
+                        .font_family(MONO_FONT_FAMILY)
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(p.text_muted)
+                        .child(label)
+                };
+                let mut hw_row = div()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .flex()
+                    .flex_row()
+                    .items_stretch()
+                    .gap(px(deck_gap));
+                for ch in &hw_strips {
+                    hw_row = hw_row.child(self.render_potato_channel_strip(
+                        ch,
+                        &visible_mixes,
+                        card_w,
+                        true,
+                        cx,
+                    ));
+                }
+                let mut virt_row = div()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .flex()
+                    .flex_row()
+                    .items_stretch()
+                    .gap(px(deck_gap));
+                for ch in &virt_strips {
+                    virt_row = virt_row.child(self.render_potato_channel_strip(
+                        ch,
+                        &visible_mixes,
+                        card_w,
+                        false,
+                        cx,
+                    ));
+                }
+                inner = inner
+                    .child(
+                        div()
+                            .flex_none()
+                            .h_full()
+                            .min_h(px(0.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(section_caption("HARDWARE INPUTS"))
+                            .child(hw_row),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(px(9.0))
+                            .h_full()
+                            .pt(px(18.0))
+                            .pb(px(2.0))
+                            .flex()
+                            .justify_center()
+                            .child(div().w(px(1.0)).h_full().bg(p.border_subtle)),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .h_full()
+                            .min_h(px(0.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(section_caption("VIRTUAL INPUTS"))
+                            .child(virt_row),
+                    );
+            } else {
+                for ch in &visible {
+                    if potato_one_screen {
+                        let is_hw = is_potato_hardware_strip(ch);
+                        inner = inner.child(self.render_potato_channel_strip(
+                            ch,
+                            &visible_mixes,
+                            card_w,
+                            is_hw,
+                            cx,
+                        ));
+                    } else {
+                        inner =
+                            inner.child(self.render_channel_card(ch, card_w, &visible_mixes, cx));
+                    }
+                }
             }
             let deck_scroll = self.channel_deck_scroll.clone();
             div()
@@ -443,6 +711,7 @@ impl MixerView {
                 .flex_1()
                 .min_w(px(0.0))
                 .h_full()
+                .min_h(px(0.0))
                 .flex()
                 .flex_row()
                 .items_stretch()
@@ -469,12 +738,13 @@ impl MixerView {
             .flex()
             .flex_col()
             .child(mixer_header)
+            .children(diag_banner)
             .child(
                 div()
                     .flex_1()
                     .min_h(px(0.0))
                     .w_full()
-                    .px(px(16.0))
+                    .px(px(deck_pad_x * 0.5))
                     .pt(px(8.0))
                     .pb(px(14.0))
                     .flex()
@@ -490,6 +760,7 @@ impl MixerView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::models::{ChannelConfig, MixerState};
     use crate::ui::design::tokens::{SIDEBAR_COLLAPSED_PX, SIDEBAR_WIDTH_PX};
 
     #[test]
@@ -504,6 +775,7 @@ mod tests {
             rack_3 + RACK_GAP_PX,
             5,
             CARD_WIDTH_SIMPLE_PX,
+            0.0,
         );
         assert!(strip_5 >= CARD_WIDTH_SIMPLE_PX);
         assert!(strip_5 <= VERTICAL_STRIP_MAX_PX);
@@ -515,15 +787,186 @@ mod tests {
                 SIDEBAR_WIDTH_PX,
                 334.0 + RACK_GAP_PX,
                 5,
-                CARD_WIDTH_SIMPLE_PX
+                CARD_WIDTH_SIMPLE_PX,
+                0.0,
             ),
             VERTICAL_STRIP_MAX_PX
         );
 
         // NaN guard falls back to base_w cleanly.
         assert_eq!(
-            vertical_card_width(f32::NAN, SIDEBAR_COLLAPSED_PX, 334.0, 5, CARD_WIDTH_PRO_PX),
+            vertical_card_width(
+                f32::NAN,
+                SIDEBAR_COLLAPSED_PX,
+                334.0,
+                5,
+                CARD_WIDTH_PRO_PX,
+                0.0,
+            ),
             CARD_WIDTH_PRO_PX
+        );
+        assert_eq!(
+            vertical_card_width(
+                1280.0,
+                SIDEBAR_COLLAPSED_PX,
+                334.0,
+                5,
+                CARD_WIDTH_PRO_PX,
+                f32::NAN,
+            ),
+            CARD_WIDTH_PRO_PX
+        );
+    }
+
+    #[test]
+    fn potato_divider_and_eight_bus_rack_widths_stay_bounded_and_overflow_free() {
+        // 8 Potato buses cap rack width cleanly at RACK_MAX_W_PX on both compact & wide screens.
+        assert_eq!(
+            vertical_master_rack_width(1280.0, SIDEBAR_COLLAPSED_PX, 8),
+            RACK_MAX_W_PX
+        );
+        assert_eq!(
+            vertical_master_rack_width(2560.0, SIDEBAR_WIDTH_PX, 8),
+            RACK_MAX_W_PX
+        );
+
+        // With Voicemeeter divider width included, computed cards + gaps + divider fit inside avail_w.
+        let rack_8 = vertical_master_rack_width(1920.0, SIDEBAR_WIDTH_PX, 8);
+        let reserved = rack_8 + RACK_GAP_PX;
+        let card_w = vertical_card_width(
+            1920.0,
+            SIDEBAR_WIDTH_PX,
+            reserved,
+            6,
+            CARD_WIDTH_SIMPLE_PX,
+            VM_SECTION_DIVIDER_PX,
+        );
+        let avail = 1920.0 - SIDEBAR_WIDTH_PX - DECK_PAD_X_PX - reserved;
+        let total = 6.0 * card_w + 5.0 * DECK_GAP_PX + VM_SECTION_DIVIDER_PX;
+        assert!(card_w > CARD_WIDTH_SIMPLE_PX);
+        assert!(total <= avail, "total {total} exceeded avail {avail}");
+    }
+
+    #[test]
+    fn partition_voicemeeter_strips_separates_hardware_inputs_from_virtual_and_app_strips() {
+        let make = |name: &str, kind: ChannelKind, source: AudioSource| {
+            ChannelState::from_config(
+                ChannelConfig {
+                    name: name.into(),
+                    kind,
+                    input_device_id: None,
+                    color_accent: None,
+                    source: Some(source),
+                },
+                0,
+            )
+        };
+        let mic = make("Mic 1", ChannelKind::Mic, AudioSource::DefaultInput);
+        let aux_in = make(
+            "Line In",
+            ChannelKind::Aux,
+            AudioSource::InputDevice {
+                device_id: "line-1".into(),
+            },
+        );
+        let vaio = make(
+            "VAIO",
+            ChannelKind::System,
+            AudioSource::LoopbackDevice {
+                device_id: "vaio-1".into(),
+            },
+        );
+        let app = make(
+            "Discord",
+            ChannelKind::VoiceChat,
+            AudioSource::Application {
+                process_name: "discord.exe".into(),
+                pid: None,
+                isolated_device_id: None,
+                isolated_device_name: None,
+            },
+        );
+        let blank = make("Game", ChannelKind::Game, AudioSource::None);
+        let refs = vec![&mic, &vaio, &aux_in, &app, &blank];
+        let (hw, virt) = partition_voicemeeter_strips(&refs);
+        let hw_names: Vec<&str> = hw.iter().map(|c| c.name.as_str()).collect();
+        let virt_names: Vec<&str> = virt.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(hw_names, vec!["Mic 1", "Line In"]);
+        assert_eq!(virt_names, vec!["VAIO", "Discord", "Game"]);
+    }
+
+    #[test]
+    fn potato_preset_places_unassigned_hw_input_2_in_hardware_and_app_aux_in_virtual() {
+        let mut state = MixerState::voicemeeter_potato_preset(&[]);
+        let refs: Vec<&ChannelState> = state.channels.iter().collect();
+        let (hw, virt) = partition_voicemeeter_strips(&refs);
+        let hw_names: Vec<&str> = hw.iter().map(|c| c.name.as_str()).collect();
+        let virt_names: Vec<&str> = virt.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(hw_names, vec!["Mic 1", "HW Input 2", "HW Input 3"]);
+        assert_eq!(
+            virt_names,
+            vec!["VAIO · System", "VAIO Aux · Voice", "VAIO 3 · Music"]
+        );
+
+        let hw_input_2 = state
+            .channels
+            .iter_mut()
+            .find(|c| c.name == "HW Input 2")
+            .expect("HW Input 2 exists in Potato preset");
+        hw_input_2.source = AudioSource::Application {
+            process_name: "spotify.exe".into(),
+            pid: None,
+            isolated_device_id: None,
+            isolated_device_name: None,
+        };
+        let refs: Vec<&ChannelState> = state.channels.iter().collect();
+        let (hw, virt) = partition_voicemeeter_strips(&refs);
+        let hw_names: Vec<&str> = hw.iter().map(|c| c.name.as_str()).collect();
+        let virt_names: Vec<&str> = virt.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(hw_names, vec!["Mic 1", "HW Input 3"]);
+        assert_eq!(
+            virt_names,
+            vec![
+                "HW Input 2",
+                "VAIO · System",
+                "VAIO Aux · Voice",
+                "VAIO 3 · Music",
+            ]
+        );
+    }
+
+    #[test]
+    fn potato_one_screen_layout_fits_six_strips_and_eight_buses_at_1280px() {
+        let rack_w = potato_master_rack_width(1280.0, SIDEBAR_COLLAPSED_PX);
+        assert!((420.0..=480.0).contains(&rack_w));
+        let reserved = rack_w + RACK_GAP_PX;
+        let card_w = potato_card_width(
+            1280.0,
+            SIDEBAR_COLLAPSED_PX,
+            reserved,
+            6,
+            VM_SECTION_DIVIDER_PX,
+        );
+        assert!((POTATO_CARD_MIN_PX..=POTATO_CARD_MAX_PX).contains(&card_w));
+        let avail_workspace = 1280.0 - SIDEBAR_COLLAPSED_PX - POTATO_DECK_PAD_X_PX;
+        let strips_total = 6.0 * card_w + 5.0 * POTATO_DECK_GAP_PX + VM_SECTION_DIVIDER_PX;
+        assert!(
+            rack_w + RACK_GAP_PX + strips_total <= avail_workspace,
+            "Potato 1-screen layout ({rack_w} + {RACK_GAP_PX} + {strips_total}) exceeded {avail_workspace}"
+        );
+        assert_eq!(
+            potato_master_rack_width(f32::NAN, SIDEBAR_COLLAPSED_PX),
+            432.0
+        );
+        assert_eq!(
+            potato_card_width(
+                f32::NAN,
+                SIDEBAR_COLLAPSED_PX,
+                reserved,
+                6,
+                VM_SECTION_DIVIDER_PX
+            ),
+            POTATO_CARD_MIN_PX
         );
     }
 }

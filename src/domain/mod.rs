@@ -8,15 +8,16 @@ pub mod vst_chain_import;
 
 pub use models::{
     db_to_linear, linear_to_db, AntiFeedbackConfig, AudioAppInfo, AudioDeviceInfo, AudioDirection,
-    AudioEngineConfig, AudioEngineStatus, AudioSource, AuditionMode, AuditionTarget, BananaBus,
-    BusPatch, BusRoutingMatrix, BusState, ChannelConfig, ChannelId, ChannelKind, ChannelMeter,
-    ChannelMixSend, ChannelPatch, ChannelState, CompressorConfig, CustomMixPatch, CustomMixState,
-    DeEsserConfig, DspChainConfig, DualOutputMode, EqBandKind, EqConfig, EqPreset,
-    HighPassFilterConfig, InputChannelMode, IntellipanConfig, IntellipanMode, LimiterConfig,
-    MasterBusState, MeterReading, MeterSnapshot, MixColumnId, MixId, MixKind, MixMeter, MixerEvent,
-    MixerSnapshot, MixerState, NoiseGateConfig, NoiseSuppressionConfig, OrbitPattern, OutputBus,
-    ParametricEqBand, PluginDescriptor, PluginFormat, PluginParamValue, PluginSlotState, Profile,
-    ProfileSummary, RecorderStatus, RecordingFileInfo, RecordingSource, SimpleFxConfig, SoundPad,
+    AudioEngineConfig, AudioEngineStatus, AudioSource, AuditionMode, AuditionTarget,
+    AutoSeparateSummary, BananaBus, BusPatch, BusRoutingMatrix, BusState, ChannelConfig, ChannelId,
+    ChannelKind, ChannelMeter, ChannelMixSend, ChannelPatch, ChannelState, CompressorConfig,
+    CustomMixPatch, CustomMixState, DeEsserConfig, DspChainConfig, DualOutputMode,
+    EndpointAppSession, EqBandKind, EqConfig, EqPreset, HighPassFilterConfig, InputChannelMode,
+    IntellipanConfig, IntellipanMode, LimiterConfig, MasterBusState, MeterReading, MeterSnapshot,
+    MixColumnId, MixId, MixKind, MixMeter, MixerEvent, MixerSnapshot, MixerState, NoiseGateConfig,
+    NoiseSuppressionConfig, OrbitPattern, OutputBus, ParametricEqBand, PluginDescriptor,
+    PluginFormat, PluginParamValue, PluginSlotState, Profile, ProfileSummary, RecorderStatus,
+    RecordingFileInfo, RecordingSource, RoutingDiagnostics, SimpleFxConfig, SoundPad,
     SpatialConfig, SpatialMode, SpatialPreset, SpectrumData, VoicePreset, WavBitDepth,
     DEFAULT_ANTI_FEEDBACK_SHIFT_HZ, DEFAULT_BUFFER_FRAMES, DEFAULT_SAMPLE_RATE, EQ_BAND_COUNT,
     MAX_ANTI_FEEDBACK_SHIFT_HZ, MAX_CHANNELS, MAX_CHANNEL_PLUGINS, MAX_CUSTOM_MIXES,
@@ -28,7 +29,7 @@ pub use models::{
 };
 pub use ports::{AudioBackend, ProfileRepository};
 pub use presets::{apply_simple_comp_gate, apply_voice_preset};
-pub use service::MixerService;
+pub use service::{analyze_routing_diagnostics, MixerService};
 pub use voicemeeter_import::{
     parse_voicemeeter_xml, VoicemeeterImportResult, VoicemeeterImportSummary,
 };

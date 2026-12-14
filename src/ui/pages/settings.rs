@@ -20,7 +20,7 @@ use crate::ui::components::controls::{
     TextFieldId, ViewAction,
 };
 use crate::ui::design::icons::{
-    icon, CHECK, CHEVRON_DOWN, FOLDER, GEAR, LINK, PLUS, REFRESH, SHIELD_CHECK, SPARKLES,
+    icon, CHECK, CHEVRON_DOWN, FOLDER, GEAR, LINK, PLUS, REFRESH, SHIELD_CHECK, SLIDERS, SPARKLES,
     SPEAKERS_DUAL, TRASH,
 };
 use crate::ui::design::theme::{alpha, ink_on, Palette};
@@ -28,7 +28,7 @@ use crate::ui::design::tokens::{RADIUS_CARD, RADIUS_CONTROL, RADIUS_PILL};
 use crate::ui::design::typography::{
     tabular_nums, MONO_FONT_FAMILY, TEXT_CAPTION, TEXT_CONTROL, TEXT_PAGE_TITLE, TEXT_SECTION,
 };
-use crate::ui::model::{device_display_name, UiMode};
+use crate::ui::model::device_display_name;
 use crate::ui::overlays::popovers::{PopoverKind, ToastKind};
 use crate::ui::pages::{page_column, page_scaffold};
 use crate::ui::state::{MixerView, UpdateStatus};
@@ -486,6 +486,57 @@ impl MixerView {
                     &p,
                     cx,
                     |view, cx| view.set_audiophile_mode(!view.settings.audiophile_mode, cx),
+                ),
+                &p,
+            ))
+            .child(div().h(px(1.0)).w_full().bg(p.bg_subtle))
+            .child(setting_row(
+                "Low-Resource / Eco Laptop Mode",
+                "Reduces meter cadence to 15 Hz, skips heavy FFT spectrum rendering, and lowers CPU/GPU load on older laptops",
+                switch(
+                    "set-low-resource",
+                    s.low_resource_mode,
+                    p.accent,
+                    &p,
+                    cx,
+                    |view, cx| view.set_low_resource_mode(!view.settings.low_resource_mode, cx),
+                ),
+                &p,
+            ))
+            .child(setting_row(
+                "Auto-separate running apps on launch",
+                "Automatically assigns active audio apps (Discord, Spotify, Browser, Games) to separate mixer channels when AudLink starts",
+                switch(
+                    "set-auto-sep-launch",
+                    s.auto_separate_apps_on_launch,
+                    p.accent,
+                    &p,
+                    cx,
+                    |view, cx| {
+                        view.set_auto_separate_apps_on_launch(
+                            !view.settings.auto_separate_apps_on_launch,
+                            cx,
+                        )
+                    },
+                ),
+                &p,
+            ))
+            .child(setting_row(
+                "Voicemeeter Potato Workspace",
+                "Switches to an isolated Voicemeeter Potato console (A1-A5 / B1-B3) without affecting your Wave Link setup",
+                switch(
+                    "set-voicemeeter-mode",
+                    self.state.master.voicemeeter_mode,
+                    p.accent,
+                    &p,
+                    cx,
+                    |view, cx| {
+                        if view.state.master.voicemeeter_mode {
+                            view.switch_to_wavelink_workspace(cx);
+                        } else {
+                            view.switch_to_voicemeeter_workspace(cx);
+                        }
+                    },
                 ),
                 &p,
             ))
@@ -1139,8 +1190,6 @@ impl MixerView {
             },
         );
 
-        let simple_act: ViewAction = Rc::new(|v, cx| v.set_ui_mode(UiMode::Simple, cx));
-        let pro_act: ViewAction = Rc::new(|v, cx| v.set_ui_mode(UiMode::Pro, cx));
         let layout = s.effective_mixer_layout();
         let layout_act =
             |l: MixerLayout| -> ViewAction { Rc::new(move |v, cx| v.set_mixer_layout(l, cx)) };
@@ -1155,20 +1204,6 @@ impl MixerView {
                 &p,
             ))
             .child(div().h(px(1.0)).w_full().bg(p.bg_subtle))
-            .child(setting_row(
-                "Workspace Mode",
-                "Simple shows plain-English % sliders and presets; Pro unlocks dB readouts, Solo, Mono, mono/stereo XLR input routing, and full DSP",
-                segmented(
-                    "set-ui-mode",
-                    vec![
-                        ("Simple".into(), !self.is_pro(), simple_act),
-                        ("Pro".into(), self.is_pro(), pro_act),
-                    ],
-                    &p,
-                    cx,
-                ),
-                &p,
-            ))
             .child(setting_row(
                 "Mixer Look",
                 "Wave Link shows every channel against every mix in one routing grid; Console uses tactile hardware channel strips",
@@ -1196,7 +1231,7 @@ impl MixerView {
             ))
             .when(layout != MixerLayout::Matrix, |d| {
                 d.child(setting_row(
-                    "Console Orientation",
+                    "Console Strip Orientation",
                     "Vertical puts input strips side-by-side with a right Master Rack; Horizontal stacks slim rows above a Master Bar",
                     segmented(
                         "set-console-orient",
@@ -1221,7 +1256,7 @@ impl MixerView {
             .child(div().h(px(1.0)).w_full().bg(p.bg_subtle))
             .child(setting_row(
                 "Setup Wizard",
-                "Re-configure headphones/speakers, Audiophile Mode, microphone XLR channel, and workspace mode",
+                "Re-configure headphones/speakers, Audiophile Mode, and microphone XLR channel",
                 button("set-rerun-wiz", Some(SPARKLES), "Re-run Setup Wizard", &p)
                     .on_click(cx.listener(|view, _, _, cx| view.open_onboarding(cx))),
                 &p,
@@ -1251,6 +1286,20 @@ impl MixerView {
 
     fn render_voicemeeter_import_card(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
         let mut card = settings_group("Migration & Voicemeeter Import", p)
+            .child(setting_row(
+                "Voicemeeter Potato Preset (A1-A5 / B1-B3)",
+                "Loads 7 console strips + A1-A5 hardware & B1-B3 virtual buses in Pro Console mode; backs up your current mix first",
+                button(
+                    "set-vm-potato",
+                    Some(SLIDERS),
+                    "Load Voicemeeter Potato (A1-A5 / B1-B3)",
+                    p,
+                )
+                .on_click(cx.listener(|view, _, _, cx| {
+                    view.apply_voicemeeter_potato_preset(cx);
+                })),
+                p,
+            ))
             .child(setting_row(
                 "Import Voicemeeter Banana / Potato (.xml)",
                 "Imports strips, DSP, and extra buses (A2/A3/B2/A4/A5/B3) as Custom Mixes; backs up your current mix first",

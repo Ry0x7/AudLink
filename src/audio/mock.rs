@@ -12,12 +12,14 @@ use uuid::Uuid;
 
 use crate::domain::models::{
     AudioAppInfo, AudioDeviceInfo, AudioDirection, AudioEngineConfig, AudioEngineStatus, ChannelId,
-    ChannelKind, MeterSnapshot, MixerState, OutputBus, RecorderStatus, RecordingSource, SoundPad,
-    WavBitDepth, DEFAULT_BUFFER_FRAMES, DEFAULT_SAMPLE_RATE, MAX_CHANNELS,
+    ChannelKind, EndpointAppSession, MeterSnapshot, MixerState, OutputBus, RecorderStatus,
+    RecordingSource, SoundPad, WavBitDepth, DEFAULT_BUFFER_FRAMES, DEFAULT_SAMPLE_RATE,
+    MAX_CHANNELS,
 };
 use crate::domain::ports::AudioBackend;
 use crate::error::{AudLinkError, Result};
 
+use super::app_discovery::process_stem;
 use super::extras::BackendExtras;
 use super::mixer_engine::AudioMixerEngine;
 use super::recorder::{RecorderController, RecorderTap};
@@ -84,6 +86,7 @@ pub struct MockAudioBackend {
     paced: bool,
     recorder: RecorderController,
     extras: BackendExtras,
+    app_sessions: Mutex<Vec<EndpointAppSession>>,
 }
 
 impl Default for MockAudioBackend {
@@ -127,6 +130,21 @@ impl MockAudioBackend {
         let recorder = RecorderController::new();
         let mut inner = MockInner::new();
         inner.tap = recorder.take_tap();
+        let session = |pid, process_name: &str, display_name: &str, volume| EndpointAppSession {
+            endpoint_id: "mock-headphones".to_owned(),
+            pid,
+            process_name: process_name.to_owned(),
+            display_name: display_name.to_owned(),
+            volume,
+            muted: false,
+            active: true,
+        };
+        let app_sessions = vec![
+            session(4_300, "chrome.exe", "Chrome", 0.90),
+            session(4_100, "Discord.exe", "Discord", 0.85),
+            session(4_500, "obs64.exe", "OBS Studio", 1.0),
+            session(4_200, "Spotify.exe", "Spotify", 0.65),
+        ];
         Self {
             inner: Arc::new(Mutex::new(inner)),
             meter_tx,
@@ -135,6 +153,7 @@ impl MockAudioBackend {
             paced,
             recorder,
             extras: BackendExtras::new(&AudioEngineConfig::default()),
+            app_sessions: Mutex::new(app_sessions),
         }
     }
 
@@ -326,6 +345,56 @@ impl AudioBackend for MockAudioBackend {
             app(4_300, "chrome.exe", "Chrome", false),
             app(4_400, "VALORANT-Win64-Shipping.exe", "Valorant", false),
         ])
+    }
+
+    fn list_endpoint_app_sessions(&self) -> Result<Vec<EndpointAppSession>> {
+        Ok(self
+            .app_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone())
+    }
+
+    fn set_app_session_volume(
+        &self,
+        endpoint_id: &str,
+        process_name: &str,
+        pid: Option<u32>,
+        volume: f32,
+    ) -> Result<()> {
+        let clamped = if volume.is_finite() {
+            volume.clamp(0.0, 1.0)
+        } else {
+            return Err(AudLinkError::validation(
+                "volume",
+                "must be a finite number",
+            ));
+        };
+        let target_stem = process_stem(process_name);
+        let mut sessions = self.app_sessions.lock().unwrap_or_else(|e| e.into_inner());
+        for s in sessions.iter_mut() {
+            if session_matches(s, endpoint_id, &target_stem, pid) {
+                s.volume = clamped;
+            }
+        }
+        Ok(())
+    }
+
+    fn set_app_session_mute(
+        &self,
+        endpoint_id: &str,
+        process_name: &str,
+        pid: Option<u32>,
+        muted: bool,
+    ) -> Result<()> {
+        let target_stem = process_stem(process_name);
+        let mut sessions = self.app_sessions.lock().unwrap_or_else(|e| e.into_inner());
+        for s in sessions.iter_mut() {
+            if session_matches(s, endpoint_id, &target_stem, pid) {
+                s.muted = muted;
+            }
+        }
+        Ok(())
     }
 
     fn list_devices(&self) -> Result<Vec<AudioDeviceInfo>> {
@@ -641,6 +710,19 @@ impl MockAudioBackend {
     }
 }
 
+fn session_matches(
+    session: &EndpointAppSession,
+    endpoint_id: &str,
+    target_stem: &str,
+    pid: Option<u32>,
+) -> bool {
+    let stem_matches =
+        !target_stem.is_empty() && process_stem(&session.process_name) == target_stem;
+    let pid_matches = pid.is_some_and(|p| p == session.pid)
+        && (target_stem.is_empty() || process_stem(&session.process_name) == target_stem);
+    session.endpoint_id == endpoint_id.trim() && (stem_matches || pid_matches)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -791,5 +873,34 @@ mod tests {
         assert!(backend.meter_snapshot().active);
         backend.stop().unwrap();
         assert!(!backend.meter_snapshot().active);
+    }
+
+    #[test]
+    fn endpoint_app_sessions_list_and_mutate() {
+        let backend = MockAudioBackend::new();
+        let sessions = backend.list_endpoint_app_sessions().unwrap();
+        assert_eq!(sessions.len(), 4);
+        assert!(sessions.iter().all(|s| s.endpoint_id == "mock-headphones"));
+        assert!(sessions.iter().any(|s| s.process_name == "Discord.exe"));
+        assert!(sessions.iter().any(|s| s.process_name == "Spotify.exe"));
+        assert!(sessions.iter().any(|s| s.process_name == "chrome.exe"));
+        assert!(sessions.iter().any(|s| s.process_name == "obs64.exe"));
+
+        // Mutate by stem (case-insensitive, without `.exe`) and by explicit PID.
+        backend
+            .set_app_session_volume("mock-headphones", "discord", None, 0.35)
+            .unwrap();
+        backend
+            .set_app_session_mute("mock-headphones", "Spotify.exe", Some(4_200), true)
+            .unwrap();
+
+        let after = backend.list_endpoint_app_sessions().unwrap();
+        let discord = after.iter().find(|s| s.pid == 4_100).unwrap();
+        assert!((discord.volume - 0.35).abs() < 1e-6);
+        assert!(!discord.muted);
+
+        let spotify = after.iter().find(|s| s.pid == 4_200).unwrap();
+        assert!((spotify.volume - 0.65).abs() < 1e-6);
+        assert!(spotify.muted);
     }
 }

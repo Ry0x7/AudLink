@@ -5,8 +5,8 @@ use uuid::Uuid;
 
 use crate::domain::models::{
     AudioAppInfo, AudioDeviceInfo, AudioEngineConfig, AudioEngineStatus, ChannelId, ChannelKind,
-    MeterSnapshot, MixerState, OutputBus, Profile, ProfileSummary, RecorderStatus, RecordingSource,
-    SoundPad, WavBitDepth,
+    EndpointAppSession, MeterSnapshot, MixerState, OutputBus, Profile, ProfileSummary,
+    RecorderStatus, RecordingSource, SoundPad, WavBitDepth,
 };
 use crate::error::{AudLinkError, Result};
 
@@ -24,6 +24,33 @@ pub trait AudioBackend: Send + Sync {
     /// Lists running processes that can feed per-app loopback channels (active sessions first).
     fn list_audio_apps(&self) -> Result<Vec<AudioAppInfo>> {
         Ok(Vec::new())
+    }
+
+    /// Lists live per-application audio sessions grouped by playback endpoint.
+    fn list_endpoint_app_sessions(&self) -> Result<Vec<EndpointAppSession>> {
+        Ok(Vec::new())
+    }
+
+    /// Sets session volume (`0.0..=1.0`) for an application on a playback endpoint.
+    fn set_app_session_volume(
+        &self,
+        _endpoint_id: &str,
+        _process_name: &str,
+        _pid: Option<u32>,
+        _volume: f32,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    /// Sets session mute state for an application on a playback endpoint.
+    fn set_app_session_mute(
+        &self,
+        _endpoint_id: &str,
+        _process_name: &str,
+        _pid: Option<u32>,
+        _muted: bool,
+    ) -> Result<()> {
+        Ok(())
     }
 
     /// Starts the real-time audio engine with the supplied stream config and initial mixer state.
@@ -136,6 +163,10 @@ pub trait AudioBackend: Send + Sync {
             "switching Windows default playback device is not supported by this backend".to_owned(),
         ))
     }
+
+    /// Hints the audio backend to throttle or suspend heavy telemetry (FFT / meter snapshots)
+    /// when Low-Resource Eco Mode is active or the desktop UI is hidden/minimized.
+    fn set_telemetry_power_mode(&self, _eco_mode: bool, _ui_hidden: bool) {}
 
     #[doc(hidden)]
     fn unsupported(&self, what: &str) -> AudLinkError {

@@ -1,7 +1,8 @@
 //! Real-time zero-allocation 3D binaural spatializer, audiophile crossfeed, and 8D auto-orbit.
 //!
-//! All delay lines and biquad states live in fixed inline arrays: `process_sample` and
-//! `process_block` never allocate and sanitize non-finite/subnormal inputs.
+//! Delay lines and biquad states are lazily `Box`-allocated at control rate when active and
+//! freed when `SpatialMode::Off`; `process_sample` and `process_block` never allocate and
+//! sanitize non-finite/subnormal inputs.
 
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
@@ -50,17 +51,20 @@ fn clamp_finite(v: f32, min: f32, max: f32, fallback: f32) -> f32 {
     }
 }
 
-/// Per-channel spatial / 8D processor. Zero heap allocation in `new`, `set_config`, and `process_*`.
-#[derive(Debug, Clone)]
-pub struct SpatialProcessor {
-    sample_rate: f32,
-    config: SpatialConfig,
-    max_itd_samples: f32,
-    xfeed_delay_samples: f32,
-    er_taps: [usize; 4],
-    er_damp_alpha: f32,
+#[inline]
+fn compute_orbit_az_rad(config: &SpatialConfig, orbit_phase: f32) -> f32 {
+    let base = config.azimuth_deg * (PI / 180.0);
+    let offset = match config.orbit_pattern {
+        OrbitPattern::Clockwise => orbit_phase * TAU,
+        OrbitPattern::CounterClockwise => -orbit_phase * TAU,
+        OrbitPattern::PingPong => (orbit_phase * TAU).sin() * FRAC_PI_2,
+    };
+    base + offset
+}
 
-    // Fixed circular delay lines (zero allocation).
+#[derive(Debug, Clone)]
+struct SpatialState {
+    // Fixed circular delay lines.
     itd_l: [f32; ITD_BUF_LEN],
     itd_r: [f32; ITD_BUF_LEN],
     itd_pos: usize,
@@ -84,6 +88,100 @@ pub struct SpatialProcessor {
     shadow_r_active: bool,
     xfeed_lp_l: Biquad,
     xfeed_lp_r: Biquad,
+}
+
+impl SpatialState {
+    fn new(sr: f32) -> Box<Self> {
+        let mut st = Box::new(Self {
+            itd_l: [0.0; ITD_BUF_LEN],
+            itd_r: [0.0; ITD_BUF_LEN],
+            itd_pos: 0,
+            xfeed_l: [0.0; ITD_BUF_LEN],
+            xfeed_r: [0.0; ITD_BUF_LEN],
+            xfeed_pos: 0,
+            er_l: [0.0; ER_BUF_LEN],
+            er_r: [0.0; ER_BUF_LEN],
+            er_pos: 0,
+            er_lp_l: 0.0,
+            er_lp_r: 0.0,
+            bass_lp_l: Biquad::new(),
+            bass_lp_r: Biquad::new(),
+            shadow_lp_l: Biquad::new(),
+            shadow_lp_r: Biquad::new(),
+            shadow_l_active: false,
+            shadow_r_active: false,
+            xfeed_lp_l: Biquad::new(),
+            xfeed_lp_r: Biquad::new(),
+        });
+        st.update_rate_biquads(sr);
+        st
+    }
+
+    fn update_rate_biquads(&mut self, sr: f32) {
+        let bass = Coeff::low_pass(BASS_MONO_HZ, 0.707, sr);
+        self.bass_lp_l.set_coefficients(bass);
+        self.bass_lp_r.set_coefficients(bass);
+
+        let xf = Coeff::low_pass(XFEED_LPF_HZ, 0.707, sr);
+        self.xfeed_lp_l.set_coefficients(xf);
+        self.xfeed_lp_r.set_coefficients(xf);
+    }
+
+    fn update_shadow_filters(&mut self, sin_az: f32, cos_az: f32, orbit: bool, sr: f32) {
+        let behind = (-cos_az).max(0.0);
+        let shadow_l = sin_az.max(0.0); // sound on Right -> Left ear shadowed
+        let shadow_r = (-sin_az).max(0.0); // sound on Left -> Right ear shadowed
+        let dark_l = (shadow_l * 0.85 + behind * 0.45).clamp(0.0, 1.0);
+        let dark_r = (shadow_r * 0.85 + behind * 0.45).clamp(0.0, 1.0);
+
+        let ratio = SHADOW_CLOSED_HZ / SHADOW_OPEN_HZ;
+
+        self.shadow_l_active = orbit || dark_l > 1e-4;
+        if self.shadow_l_active {
+            let fc_l = SHADOW_OPEN_HZ * ratio.powf(dark_l);
+            self.shadow_lp_l
+                .set_coefficients(Coeff::low_pass(fc_l, 0.707, sr));
+        }
+        self.shadow_r_active = orbit || dark_r > 1e-4;
+        if self.shadow_r_active {
+            let fc_r = SHADOW_OPEN_HZ * ratio.powf(dark_r);
+            self.shadow_lp_r
+                .set_coefficients(Coeff::low_pass(fc_r, 0.707, sr));
+        }
+    }
+
+    fn reset(&mut self) {
+        self.itd_l.fill(0.0);
+        self.itd_r.fill(0.0);
+        self.itd_pos = 0;
+        self.xfeed_l.fill(0.0);
+        self.xfeed_r.fill(0.0);
+        self.xfeed_pos = 0;
+        self.er_l.fill(0.0);
+        self.er_r.fill(0.0);
+        self.er_pos = 0;
+        self.er_lp_l = 0.0;
+        self.er_lp_r = 0.0;
+        self.bass_lp_l.reset();
+        self.bass_lp_r.reset();
+        self.shadow_lp_l.reset();
+        self.shadow_lp_r.reset();
+        self.xfeed_lp_l.reset();
+        self.xfeed_lp_r.reset();
+    }
+}
+
+/// Per-channel spatial / 8D processor. Zero heap allocation in `new` and `process_*`;
+/// heavy delay/biquad state is allocated lazily in `set_config` only when active.
+#[derive(Debug, Clone)]
+pub struct SpatialProcessor {
+    sample_rate: f32,
+    config: SpatialConfig,
+    max_itd_samples: f32,
+    xfeed_delay_samples: f32,
+    er_taps: [usize; 4],
+    er_damp_alpha: f32,
+    state: Option<Box<SpatialState>>,
 
     // Orbit state & cached azimuth trigonometry.
     orbit_phase: f32,
@@ -109,25 +207,7 @@ impl SpatialProcessor {
             xfeed_delay_samples: 0.0,
             er_taps: [293, 461, 677, 947],
             er_damp_alpha: 0.5,
-            itd_l: [0.0; ITD_BUF_LEN],
-            itd_r: [0.0; ITD_BUF_LEN],
-            itd_pos: 0,
-            xfeed_l: [0.0; ITD_BUF_LEN],
-            xfeed_r: [0.0; ITD_BUF_LEN],
-            xfeed_pos: 0,
-            er_l: [0.0; ER_BUF_LEN],
-            er_r: [0.0; ER_BUF_LEN],
-            er_pos: 0,
-            er_lp_l: 0.0,
-            er_lp_r: 0.0,
-            bass_lp_l: Biquad::new(),
-            bass_lp_r: Biquad::new(),
-            shadow_lp_l: Biquad::new(),
-            shadow_lp_r: Biquad::new(),
-            shadow_l_active: false,
-            shadow_r_active: false,
-            xfeed_lp_l: Biquad::new(),
-            xfeed_lp_r: Biquad::new(),
+            state: None,
             orbit_phase: 0.0,
             current_az_rad: 0.0,
             sin_az: 0.0,
@@ -135,8 +215,11 @@ impl SpatialProcessor {
             coeff_countdown: 0,
         };
         p.update_rate_constants(sr);
-        p.set_config(&SpatialConfig::default(), sample_rate);
         p
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.config.mode != SpatialMode::Off
     }
 
     pub fn config(&self) -> &SpatialConfig {
@@ -165,36 +248,8 @@ impl SpatialProcessor {
         // ~6 kHz 1-pole air-damping LPF keeps early reflections natural and warm.
         self.er_damp_alpha = (1.0 - (-TAU * 6_000.0 / sr).exp()).clamp(0.05, 0.99);
 
-        let bass = Coeff::low_pass(BASS_MONO_HZ, 0.707, sr);
-        self.bass_lp_l.set_coefficients(bass);
-        self.bass_lp_r.set_coefficients(bass);
-
-        let xf = Coeff::low_pass(XFEED_LPF_HZ, 0.707, sr);
-        self.xfeed_lp_l.set_coefficients(xf);
-        self.xfeed_lp_r.set_coefficients(xf);
-    }
-
-    fn update_shadow_filters(&mut self, sin_az: f32, cos_az: f32) {
-        let behind = (-cos_az).max(0.0);
-        let shadow_l = sin_az.max(0.0); // sound on Right -> Left ear shadowed
-        let shadow_r = (-sin_az).max(0.0); // sound on Left -> Right ear shadowed
-        let dark_l = (shadow_l * 0.85 + behind * 0.45).clamp(0.0, 1.0);
-        let dark_r = (shadow_r * 0.85 + behind * 0.45).clamp(0.0, 1.0);
-
-        let orbit = self.config.mode == SpatialMode::Orbit8D;
-        let ratio = SHADOW_CLOSED_HZ / SHADOW_OPEN_HZ;
-
-        self.shadow_l_active = orbit || dark_l > 1e-4;
-        if self.shadow_l_active {
-            let fc_l = SHADOW_OPEN_HZ * ratio.powf(dark_l);
-            self.shadow_lp_l
-                .set_coefficients(Coeff::low_pass(fc_l, 0.707, self.sample_rate));
-        }
-        self.shadow_r_active = orbit || dark_r > 1e-4;
-        if self.shadow_r_active {
-            let fc_r = SHADOW_OPEN_HZ * ratio.powf(dark_r);
-            self.shadow_lp_r
-                .set_coefficients(Coeff::low_pass(fc_r, 0.707, self.sample_rate));
+        if let Some(st) = self.state.as_mut() {
+            st.update_rate_biquads(sr);
         }
     }
 
@@ -202,7 +257,10 @@ impl SpatialProcessor {
         let sr = sample_rate.max(1) as f32;
         if (sr - self.sample_rate).abs() > 0.5 {
             self.update_rate_constants(sr);
-            self.update_shadow_filters(self.sin_az, self.cos_az);
+            let orbit = self.config.mode == SpatialMode::Orbit8D;
+            if let Some(st) = self.state.as_mut() {
+                st.update_shadow_filters(self.sin_az, self.cos_az, orbit, self.sample_rate);
+            }
         }
     }
 
@@ -242,55 +300,39 @@ impl SpatialProcessor {
         self.config = sanitized;
 
         if sanitized.mode == SpatialMode::Off {
+            self.state = None;
             if was_active {
-                self.reset();
+                self.orbit_phase = 0.0;
+                self.coeff_countdown = 0;
             }
             return;
         }
 
+        let sr_cur = self.sample_rate;
+        let st = self.state.get_or_insert_with(|| SpatialState::new(sr_cur));
         let az_rad = match sanitized.mode {
             SpatialMode::Spatial3D => sanitized.azimuth_deg.to_radians(),
-            SpatialMode::Orbit8D => self.compute_orbit_az_rad(),
+            SpatialMode::Orbit8D => compute_orbit_az_rad(&self.config, self.orbit_phase),
             SpatialMode::Off => 0.0,
         };
         self.current_az_rad = az_rad;
         self.sin_az = az_rad.sin();
         self.cos_az = az_rad.cos();
-        self.update_shadow_filters(self.sin_az, self.cos_az);
+        st.update_shadow_filters(
+            self.sin_az,
+            self.cos_az,
+            sanitized.mode == SpatialMode::Orbit8D,
+            sr_cur,
+        );
         self.coeff_countdown = 0;
     }
 
     pub fn reset(&mut self) {
-        self.itd_l.fill(0.0);
-        self.itd_r.fill(0.0);
-        self.itd_pos = 0;
-        self.xfeed_l.fill(0.0);
-        self.xfeed_r.fill(0.0);
-        self.xfeed_pos = 0;
-        self.er_l.fill(0.0);
-        self.er_r.fill(0.0);
-        self.er_pos = 0;
-        self.er_lp_l = 0.0;
-        self.er_lp_r = 0.0;
-        self.bass_lp_l.reset();
-        self.bass_lp_r.reset();
-        self.shadow_lp_l.reset();
-        self.shadow_lp_r.reset();
-        self.xfeed_lp_l.reset();
-        self.xfeed_lp_r.reset();
+        if let Some(st) = self.state.as_mut() {
+            st.reset();
+        }
         self.orbit_phase = 0.0;
         self.coeff_countdown = 0;
-    }
-
-    #[inline]
-    fn compute_orbit_az_rad(&self) -> f32 {
-        let base = self.config.azimuth_deg * (PI / 180.0);
-        let offset = match self.config.orbit_pattern {
-            OrbitPattern::Clockwise => self.orbit_phase * TAU,
-            OrbitPattern::CounterClockwise => -self.orbit_phase * TAU,
-            OrbitPattern::PingPong => (self.orbit_phase * TAU).sin() * FRAC_PI_2,
-        };
-        base + offset
     }
 
     #[inline]
@@ -298,14 +340,17 @@ impl SpatialProcessor {
         if self.config.mode == SpatialMode::Off {
             return (l, r);
         }
+        let Some(st) = self.state.as_deref_mut() else {
+            return (l, r);
+        };
 
         let l = sanitize_sample(l);
         let r = sanitize_sample(r);
 
         // 1. Optional 120 Hz complementary crossover keeps sub-bass centered & punchy.
         let (bass_m, work_l, work_r) = if self.config.bass_mono {
-            let low_l = self.bass_lp_l.process(l);
-            let low_r = self.bass_lp_r.process(r);
+            let low_l = st.bass_lp_l.process(l);
+            let low_r = st.bass_lp_r.process(r);
             (0.5 * (low_l + low_r), l - low_l, r - low_r)
         } else {
             (0.0, l, r)
@@ -323,12 +368,12 @@ impl SpatialProcessor {
             if self.orbit_phase >= 1.0 {
                 self.orbit_phase -= 1.0;
             }
-            let az_rad = self.compute_orbit_az_rad();
+            let az_rad = compute_orbit_az_rad(&self.config, self.orbit_phase);
             self.current_az_rad = az_rad;
             self.sin_az = az_rad.sin();
             self.cos_az = az_rad.cos();
             if self.coeff_countdown == 0 {
-                self.update_shadow_filters(self.sin_az, self.cos_az);
+                st.update_shadow_filters(self.sin_az, self.cos_az, true, self.sample_rate);
                 self.coeff_countdown = ORBIT_COEFF_STRIDE;
             } else {
                 self.coeff_countdown -= 1;
@@ -336,9 +381,9 @@ impl SpatialProcessor {
         }
 
         // 4. ITD: fixed circular delay line with fractional-sample linear interpolation.
-        self.itd_pos = (self.itd_pos + 1) & ITD_MASK;
-        self.itd_l[self.itd_pos] = w_l;
-        self.itd_r[self.itd_pos] = w_r;
+        st.itd_pos = (st.itd_pos + 1) & ITD_MASK;
+        st.itd_l[st.itd_pos] = w_l;
+        st.itd_r[st.itd_pos] = w_r;
 
         let pan = self.sin_az;
         let (delay_l, delay_r) = if pan >= 0.0 {
@@ -346,8 +391,8 @@ impl SpatialProcessor {
         } else {
             (0.0, -pan * self.max_itd_samples)
         };
-        let mut s_l = read_frac_128(&self.itd_l, self.itd_pos, delay_l);
-        let mut s_r = read_frac_128(&self.itd_r, self.itd_pos, delay_r);
+        let mut s_l = read_frac_128(&st.itd_l, st.itd_pos, delay_l);
+        let mut s_r = read_frac_128(&st.itd_r, st.itd_pos, delay_r);
 
         // 5. ILD + Far-ear head-shadow LPF (+ front/back subtle darkening).
         let mag = pan.abs();
@@ -360,22 +405,22 @@ impl SpatialProcessor {
             s_l *= near_gain;
             s_r *= far_gain;
         }
-        if self.shadow_l_active {
-            s_l = self.shadow_lp_l.process(s_l);
+        if st.shadow_l_active {
+            s_l = st.shadow_lp_l.process(s_l);
         }
-        if self.shadow_r_active {
-            s_r = self.shadow_lp_r.process(s_r);
+        if st.shadow_r_active {
+            s_r = st.shadow_lp_r.process(s_r);
         }
 
         // 6. Audiophile crossfeed (~0.28 ms delayed + 700 Hz LPF opposite-ear blend).
         if self.config.crossfeed > 1e-4 {
-            self.xfeed_pos = (self.xfeed_pos + 1) & ITD_MASK;
-            self.xfeed_l[self.xfeed_pos] = s_l;
-            self.xfeed_r[self.xfeed_pos] = s_r;
-            let del_l = read_frac_128(&self.xfeed_l, self.xfeed_pos, self.xfeed_delay_samples);
-            let del_r = read_frac_128(&self.xfeed_r, self.xfeed_pos, self.xfeed_delay_samples);
-            let xf_to_l = self.xfeed_lp_r.process(del_r);
-            let xf_to_r = self.xfeed_lp_l.process(del_l);
+            st.xfeed_pos = (st.xfeed_pos + 1) & ITD_MASK;
+            st.xfeed_l[st.xfeed_pos] = s_l;
+            st.xfeed_r[st.xfeed_pos] = s_r;
+            let del_l = read_frac_128(&st.xfeed_l, st.xfeed_pos, self.xfeed_delay_samples);
+            let del_r = read_frac_128(&st.xfeed_r, st.xfeed_pos, self.xfeed_delay_samples);
+            let xf_to_l = st.xfeed_lp_r.process(del_r);
+            let xf_to_r = st.xfeed_lp_l.process(del_l);
             let c = self.config.crossfeed * 0.35;
             let direct = 1.0 - c * 0.5;
             s_l = s_l * direct + xf_to_l * c;
@@ -384,29 +429,27 @@ impl SpatialProcessor {
 
         // 7. 4-tap prime-delay feed-forward early reflections + warm air damping.
         if self.config.depth > 1e-4 {
-            self.er_pos = (self.er_pos + 1) & ER_MASK;
-            self.er_l[self.er_pos] = s_l;
-            self.er_r[self.er_pos] = s_r;
-            let t0 = self.er_l[self.er_pos.wrapping_sub(self.er_taps[0]) & ER_MASK];
-            let t1 = self.er_r[self.er_pos.wrapping_sub(self.er_taps[1]) & ER_MASK];
-            let t2 = self.er_l[self.er_pos.wrapping_sub(self.er_taps[2]) & ER_MASK];
-            let t3 = self.er_r[self.er_pos.wrapping_sub(self.er_taps[3]) & ER_MASK];
+            st.er_pos = (st.er_pos + 1) & ER_MASK;
+            st.er_l[st.er_pos] = s_l;
+            st.er_r[st.er_pos] = s_r;
+            let t0 = st.er_l[st.er_pos.wrapping_sub(self.er_taps[0]) & ER_MASK];
+            let t1 = st.er_r[st.er_pos.wrapping_sub(self.er_taps[1]) & ER_MASK];
+            let t2 = st.er_l[st.er_pos.wrapping_sub(self.er_taps[2]) & ER_MASK];
+            let t3 = st.er_r[st.er_pos.wrapping_sub(self.er_taps[3]) & ER_MASK];
             let raw_l = 0.40 * t1 - 0.30 * t0 + 0.22 * t3 - 0.16 * t2;
             let raw_r = 0.40 * t0 - 0.30 * t1 + 0.22 * t2 - 0.16 * t3;
-            self.er_lp_l =
-                sanitize_sample(self.er_lp_l + self.er_damp_alpha * (raw_l - self.er_lp_l));
-            self.er_lp_r =
-                sanitize_sample(self.er_lp_r + self.er_damp_alpha * (raw_r - self.er_lp_r));
+            st.er_lp_l = sanitize_sample(st.er_lp_l + self.er_damp_alpha * (raw_l - st.er_lp_l));
+            st.er_lp_r = sanitize_sample(st.er_lp_r + self.er_damp_alpha * (raw_r - st.er_lp_r));
             let wet = self.config.depth * 0.28;
-            s_l += self.er_lp_l * wet;
-            s_r += self.er_lp_r * wet;
+            s_l += st.er_lp_l * wet;
+            s_r += st.er_lp_r * wet;
         }
 
         (sanitize_sample(s_l + bass_m), sanitize_sample(s_r + bass_m))
     }
 
     pub fn process_block(&mut self, left: &mut [f32], right: &mut [f32]) {
-        if self.config.mode == SpatialMode::Off {
+        if self.config.mode == SpatialMode::Off || self.state.is_none() {
             return;
         }
         for i in 0..left.len().min(right.len()) {
@@ -555,6 +598,26 @@ mod tests {
                 "crossfeed at {freq} Hz shifted level too far: L={ratio_l:.3}, R={ratio_r:.3}"
             );
         }
+    }
+
+    #[test]
+    fn lazy_state_allocates_when_active_and_frees_when_off() {
+        let mut p = SpatialProcessor::new(48_000);
+        assert!(p.state.is_none());
+        assert!(!p.is_active());
+
+        let cfg = SpatialPreset::ConcertHall3D.to_spatial_config();
+        p.set_config(&cfg, 48_000);
+        assert!(p.state.is_some());
+        assert!(p.is_active());
+        let (l, r) = p.process_sample(0.4, -0.2);
+        assert!(l.is_finite() && r.is_finite());
+
+        p.set_config(&SpatialConfig::default(), 48_000);
+        assert!(p.state.is_none());
+        assert!(!p.is_active());
+        p.reset();
+        assert!(p.state.is_none());
     }
 
     #[test]

@@ -49,6 +49,10 @@ pub fn build_router(service: Arc<MixerService>) -> Router {
             post(routes::create_channel_from_app),
         )
         .route(
+            "/api/v1/channels/auto-separate",
+            post(routes::auto_separate_apps),
+        )
+        .route(
             "/api/v1/channels/{id}",
             get(routes::get_channel)
                 .patch(routes::update_channel)
@@ -72,6 +76,12 @@ pub fn build_router(service: Arc<MixerService>) -> Router {
             put(routes::set_channel_mix_send),
         )
         .route("/api/v1/apps", get(routes::list_audio_apps))
+        .route("/api/v1/sessions", get(routes::list_endpoint_app_sessions))
+        .route(
+            "/api/v1/sessions/volume",
+            patch(routes::set_app_session_volume),
+        )
+        .route("/api/v1/sessions/mute", patch(routes::set_app_session_mute))
         .route(
             "/api/v1/mixes",
             get(routes::list_mixes).post(routes::create_mix),
@@ -110,6 +120,14 @@ pub fn build_router(service: Arc<MixerService>) -> Router {
         )
         .route("/api/v1/master/audition", put(routes::set_audition))
         .route("/api/v1/master/dual-output", put(routes::set_dual_output))
+        .route(
+            "/api/v1/presets/voicemeeter-potato",
+            post(routes::apply_voicemeeter_potato_preset),
+        )
+        .route(
+            "/api/v1/diagnostics/routing",
+            get(routes::routing_diagnostics),
+        )
         .route("/api/v1/engine/config", put(routes::update_engine_config))
         .route(
             "/api/v1/profiles",

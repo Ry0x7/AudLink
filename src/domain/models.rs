@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fmt;
 use std::str::FromStr;
 
@@ -1060,6 +1061,19 @@ pub struct AudioAppInfo {
     pub has_active_audio_session: bool,
 }
 
+/// Live per-application Windows audio session rendering to a playback endpoint
+/// (powers Voicemeeter Potato-style inline per-app volume/mute sub-mixers on virtual strips).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EndpointAppSession {
+    pub endpoint_id: String,
+    pub pid: u32,
+    pub process_name: String,
+    pub display_name: String,
+    pub volume: f32,
+    pub muted: bool,
+    pub active: bool,
+}
+
 /// Payload for creating a new channel strip.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ChannelConfig {
@@ -1585,6 +1599,8 @@ pub struct MasterBusState {
     pub hide_monitor_mix: bool,
     #[serde(default)]
     pub hide_stream_mix: bool,
+    #[serde(default)]
+    pub voicemeeter_mode: bool,
 }
 
 impl Default for MasterBusState {
@@ -1604,6 +1620,7 @@ impl Default for MasterBusState {
             stream_label: None,
             hide_monitor_mix: false,
             hide_stream_mix: false,
+            voicemeeter_mode: false,
         }
     }
 }
@@ -2052,6 +2069,36 @@ impl From<&Profile> for ProfileSummary {
     }
 }
 
+/// Snapshot diagnostics describing virtual sink availability, single-interface echo risk,
+/// and duplicate or feedback-causing loopback bindings.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct RoutingDiagnostics {
+    pub virtual_sink_count: usize,
+    pub single_interface_mode: bool,
+    pub system_isolated: bool,
+    pub voicemeeter_detected: bool,
+    pub recommended_system_sink_id: Option<String>,
+    pub recommended_system_sink_name: Option<String>,
+    pub recommended_discord_sink_name: Option<String>,
+    pub unisolated_app_channels: Vec<ChannelId>,
+    pub system_overlap_warning: bool,
+    pub duplicate_loopback_channels: Vec<ChannelId>,
+    pub output_loopback_conflicts: Vec<ChannelId>,
+}
+
+/// Result summary of one-click `auto_separate_apps`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct AutoSeparateSummary {
+    pub assigned_apps: Vec<String>,
+    pub created_channels: usize,
+    pub bound_existing_channels: usize,
+    pub isolated_count: usize,
+    pub unisolated_count: usize,
+    pub skipped_already_bound: usize,
+    pub system_overlap_guarded: bool,
+    pub single_interface_mode: bool,
+}
+
 /// Complete live state of the AudLink mixer.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct MixerState {
@@ -2119,6 +2166,199 @@ impl MixerState {
             revision: 0,
             custom_mixes: Vec::new(),
             mix_order: Vec::new(),
+            selected_spectrum_channel: None,
+        }
+    }
+
+    /// Builds a Voicemeeter Potato console layout (`A1`–`A5`, `B1`–`B3`, hardware + VAIO strips)
+    /// matched cleanly against `devices` with zero duplicate output/loopback assignments.
+    pub fn voicemeeter_potato_preset(devices: &[AudioDeviceInfo]) -> Self {
+        use crate::audio::app_routing::{detect_virtual_sink_summary, is_virtual_endpoint};
+        use crate::domain::voicemeeter_import::match_voicemeeter_vaio_output;
+
+        let a1_id = devices
+            .iter()
+            .find(|d| {
+                d.direction == AudioDirection::Output && d.is_default && !is_virtual_endpoint(d)
+            })
+            .or_else(|| {
+                devices
+                    .iter()
+                    .find(|d| d.direction == AudioDirection::Output && !is_virtual_endpoint(d))
+            })
+            .map(|d| d.id.clone());
+
+        let mut used_device_ids: HashSet<String> = HashSet::new();
+        if let Some(id) = &a1_id {
+            used_device_ids.insert(id.clone());
+        }
+
+        let mut claim_vaio = |slot: usize| -> Option<String> {
+            let dev = match_voicemeeter_vaio_output(slot, devices, &used_device_ids)?;
+            used_device_ids.insert(dev.id.clone());
+            Some(dev.id.clone())
+        };
+        let vaio_id = claim_vaio(1);
+        let vaio_aux_id = claim_vaio(2);
+        let vaio3_id = claim_vaio(3);
+
+        let sinks = detect_virtual_sink_summary(devices);
+        let b1_id = sinks
+            .recommended_discord_output
+            .and_then(|(dev, _)| (!used_device_ids.contains(&dev.id)).then_some(dev.id));
+        if let Some(id) = &b1_id {
+            used_device_ids.insert(id.clone());
+        }
+
+        let default_output_id = devices
+            .iter()
+            .find(|d| d.direction == AudioDirection::Output && d.is_default)
+            .map(|d| d.id.as_str());
+        let system_isolated = default_output_id.is_some_and(|def_id| {
+            let eff_a1 = a1_id.as_deref().or(Some(def_id));
+            eff_a1 != Some(def_id) && b1_id.as_deref() != Some(def_id)
+        });
+
+        let (sys_source, sys_a1) = match vaio_id {
+            Some(device_id) => (AudioSource::LoopbackDevice { device_id }, true),
+            None => (AudioSource::DefaultSystemLoopback, system_isolated),
+        };
+        let vaio_aux_source = vaio_aux_id
+            .map(|device_id| AudioSource::LoopbackDevice { device_id })
+            .unwrap_or(AudioSource::None);
+        let vaio3_source = vaio3_id
+            .map(|device_id| AudioSource::LoopbackDevice { device_id })
+            .unwrap_or(AudioSource::None);
+
+        let strips = [
+            (
+                "Mic 1",
+                ChannelKind::Mic,
+                AudioSource::DefaultInput,
+                false,
+                true,
+            ),
+            (
+                "HW Input 2",
+                ChannelKind::Aux,
+                AudioSource::None,
+                false,
+                false,
+            ),
+            (
+                "HW Input 3",
+                ChannelKind::Aux,
+                AudioSource::None,
+                false,
+                false,
+            ),
+            (
+                "VAIO · System",
+                ChannelKind::System,
+                sys_source,
+                sys_a1,
+                true,
+            ),
+            (
+                "VAIO Aux · Voice",
+                ChannelKind::VoiceChat,
+                vaio_aux_source,
+                true,
+                true,
+            ),
+            (
+                "VAIO 3 · Music",
+                ChannelKind::Music,
+                vaio3_source,
+                true,
+                true,
+            ),
+        ];
+        let channels = strips
+            .into_iter()
+            .enumerate()
+            .map(|(order, (name, kind, source, a1, b1))| {
+                let mut ch = ChannelState::from_config(
+                    ChannelConfig {
+                        name: name.to_owned(),
+                        kind,
+                        input_device_id: None,
+                        color_accent: None,
+                        source: Some(source),
+                    },
+                    order,
+                );
+                ch.set_route(BananaBus::A1, a1);
+                ch.set_route(BananaBus::B1, b1);
+                ch
+            })
+            .collect();
+
+        let custom_mixes: Vec<CustomMixState> = [
+            ("A2", MixKind::Hardware, "#38BDF8"),
+            ("A3", MixKind::Hardware, "#A855F7"),
+            ("A4", MixKind::Hardware, "#F97316"),
+            ("A5", MixKind::Hardware, "#8B5CF6"),
+            ("B2", MixKind::Virtual, "#14B8A6"),
+            ("B3", MixKind::Virtual, "#10B981"),
+        ]
+        .into_iter()
+        .map(|(name, kind, color_accent)| CustomMixState {
+            id: Uuid::new_v4(),
+            name: name.to_owned(),
+            kind,
+            output_device_id: None,
+            gain_db: 0.0,
+            muted: false,
+            color_accent: color_accent.to_owned(),
+        })
+        .collect();
+
+        let mix_order = vec![
+            MixColumnId::Monitor,
+            MixColumnId::Custom {
+                id: custom_mixes[0].id,
+            },
+            MixColumnId::Custom {
+                id: custom_mixes[1].id,
+            },
+            MixColumnId::Custom {
+                id: custom_mixes[2].id,
+            },
+            MixColumnId::Custom {
+                id: custom_mixes[3].id,
+            },
+            MixColumnId::Stream,
+            MixColumnId::Custom {
+                id: custom_mixes[4].id,
+            },
+            MixColumnId::Custom {
+                id: custom_mixes[5].id,
+            },
+        ];
+
+        Self {
+            channels,
+            master: MasterBusState {
+                monitor: BusState {
+                    output_device_id: a1_id,
+                    ..BusState::default()
+                },
+                stream: BusState {
+                    output_device_id: b1_id,
+                    ..BusState::default()
+                },
+                voicemeeter_mode: true,
+                dual_output_mirror_audition: false,
+                monitor_label: Some("A1".to_owned()),
+                stream_label: Some("B1".to_owned()),
+                ..MasterBusState::default()
+            },
+            engine: AudioEngineConfig::default(),
+            active_profile: None,
+            revision: 0,
+            custom_mixes,
+            mix_order,
             selected_spectrum_channel: None,
         }
     }

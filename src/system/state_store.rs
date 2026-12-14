@@ -11,7 +11,9 @@ use tokio::sync::broadcast::error::RecvError;
 use tracing::warn;
 use uuid::Uuid;
 
-use crate::domain::models::{AudioSource, ChannelId, MixerEvent, MixerState, SoundPad};
+use crate::domain::models::{
+    AudioSource, ChannelId, MixerEvent, MixerSnapshot, MixerState, SoundPad,
+};
 use crate::domain::ports::{AudioBackend, ProfileRepository};
 use crate::domain::service::MixerService;
 use crate::domain::validation::validate_mixer_snapshot;
@@ -172,6 +174,69 @@ pub fn default_state_path() -> PathBuf {
 /// `<app_data_dir>/profiles` (`AUDLINK_PROFILES_DIR` is honored by `AppConfig`).
 pub fn default_profiles_dir() -> PathBuf {
     app_data_dir().join("profiles")
+}
+
+/// Independent workspace slots stored beside `state.json` so Wave Link and Voicemeeter
+/// layouts can be swapped without overwriting each other's channels, mixes, or routing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MixerWorkspace {
+    WaveLink,
+    Voicemeeter,
+}
+
+impl MixerWorkspace {
+    const fn filename(self) -> &'static str {
+        match self {
+            Self::WaveLink => "workspace_wavelink.json",
+            Self::Voicemeeter => "workspace_voicemeeter.json",
+        }
+    }
+}
+
+/// Path to the persisted snapshot slot for `workspace` alongside `state_path`.
+pub fn workspace_state_path(state_path: &Path, workspace: MixerWorkspace) -> PathBuf {
+    match state_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        Some(dir) => dir.join(workspace.filename()),
+        None => PathBuf::from(workspace.filename()),
+    }
+}
+
+/// Validates and atomically writes `snapshot` to `workspace`'s sidecar slot beside `state_path`.
+pub fn save_workspace_snapshot(
+    state_path: &Path,
+    workspace: MixerWorkspace,
+    snapshot: &MixerSnapshot,
+) -> Result<()> {
+    validate_mixer_snapshot(snapshot)?;
+    let path = workspace_state_path(state_path, workspace);
+    let _guard = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    write_json_atomic(&path, snapshot)
+}
+
+/// Loads and validates `workspace`'s sidecar snapshot beside `state_path`, or `Ok(None)` if absent.
+pub fn load_workspace_snapshot(
+    state_path: &Path,
+    workspace: MixerWorkspace,
+) -> Result<Option<MixerSnapshot>> {
+    let path = workspace_state_path(state_path, workspace);
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(AudLinkError::Storage(format!(
+                "cannot read workspace snapshot {}: {e}",
+                path.display()
+            )))
+        }
+    };
+    let snapshot: MixerSnapshot = serde_json::from_slice(&bytes).map_err(|err| {
+        AudLinkError::Storage(format!(
+            "corrupt workspace snapshot {}: {err}",
+            path.display()
+        ))
+    })?;
+    validate_mixer_snapshot(&snapshot)?;
+    Ok(Some(snapshot))
 }
 
 /// Missing file -> `Ok(None)`. A corrupt or invalid file is logged and also
@@ -467,5 +532,75 @@ mod tests {
         let live = service.state_snapshot();
         assert_eq!(live.channels[0].plugins.len(), 1);
         assert!(!live.channels[0].plugins[0].enabled);
+    }
+
+    #[test]
+    fn workspace_snapshots_save_and_load_independently() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join("nested").join("state.json");
+
+        assert_eq!(
+            workspace_state_path(&state_path, MixerWorkspace::WaveLink),
+            dir.path().join("nested").join("workspace_wavelink.json")
+        );
+        assert_eq!(
+            workspace_state_path(&state_path, MixerWorkspace::Voicemeeter),
+            dir.path().join("nested").join("workspace_voicemeeter.json")
+        );
+        assert_eq!(
+            workspace_state_path(Path::new("state.json"), MixerWorkspace::WaveLink),
+            PathBuf::from("workspace_wavelink.json")
+        );
+
+        assert_eq!(
+            load_workspace_snapshot(&state_path, MixerWorkspace::WaveLink).unwrap(),
+            None
+        );
+        assert_eq!(
+            load_workspace_snapshot(&state_path, MixerWorkspace::Voicemeeter).unwrap(),
+            None
+        );
+
+        let mut wl = MixerState::default_studio();
+        wl.channels[0].monitor_gain_db = -4.5;
+        let wl_snap = wl.to_snapshot();
+
+        let vm_snap = MixerState::voicemeeter_potato_preset(&[]).to_snapshot();
+
+        save_workspace_snapshot(&state_path, MixerWorkspace::WaveLink, &wl_snap).unwrap();
+        save_workspace_snapshot(&state_path, MixerWorkspace::Voicemeeter, &vm_snap).unwrap();
+        assert!(!dir
+            .path()
+            .join("nested")
+            .join("workspace_wavelink.json.tmp")
+            .exists());
+        assert!(!dir
+            .path()
+            .join("nested")
+            .join("workspace_voicemeeter.json.tmp")
+            .exists());
+
+        let loaded_wl = load_workspace_snapshot(&state_path, MixerWorkspace::WaveLink)
+            .unwrap()
+            .expect("Wave Link workspace loaded");
+        let loaded_vm = load_workspace_snapshot(&state_path, MixerWorkspace::Voicemeeter)
+            .unwrap()
+            .expect("Voicemeeter workspace loaded");
+        assert_eq!(loaded_wl, wl_snap);
+        assert_eq!(loaded_vm, vm_snap);
+        assert!(!loaded_wl.master.voicemeeter_mode);
+        assert!(loaded_vm.master.voicemeeter_mode);
+
+        // Invalid snapshots are rejected on save and corrupt JSON fails cleanly on load.
+        let mut bad = wl_snap;
+        bad.channels[0].monitor_gain_db = 999.0;
+        assert!(save_workspace_snapshot(&state_path, MixerWorkspace::WaveLink, &bad).is_err());
+
+        fs::write(
+            workspace_state_path(&state_path, MixerWorkspace::Voicemeeter),
+            b"{not json",
+        )
+        .unwrap();
+        assert!(load_workspace_snapshot(&state_path, MixerWorkspace::Voicemeeter).is_err());
     }
 }

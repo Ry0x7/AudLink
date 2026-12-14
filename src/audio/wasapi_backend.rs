@@ -18,9 +18,9 @@ use uuid::Uuid;
 
 use crate::domain::models::{
     AudioAppInfo, AudioDeviceInfo, AudioEngineConfig, AudioEngineStatus, AuditionTarget, BananaBus,
-    ChannelId, ChannelKind, DualOutputMode, MasterBusState, MeterReading, MeterSnapshot, MixId,
-    MixKind, MixerState, OutputBus, RecorderStatus, RecordingSource, SoundPad, SpectrumData,
-    WavBitDepth,
+    ChannelId, ChannelKind, DualOutputMode, EndpointAppSession, MasterBusState, MeterReading,
+    MeterSnapshot, MixId, MixKind, MixerState, OutputBus, RecorderStatus, RecordingSource,
+    SoundPad, SpectrumData, WavBitDepth,
 };
 use crate::domain::ports::AudioBackend;
 use crate::error::{AudLinkError, Result};
@@ -134,10 +134,10 @@ struct JitterQueue {
 
 #[cfg(any(windows, test))]
 impl JitterQueue {
-    fn with_capacity(cap: usize) -> Self {
+    fn empty() -> Self {
         Self {
-            l: std::collections::VecDeque::with_capacity(cap),
-            r: std::collections::VecDeque::with_capacity(cap),
+            l: std::collections::VecDeque::new(),
+            r: std::collections::VecDeque::new(),
             primed: false,
             had_underrun: false,
             prev_l: 0.0,
@@ -149,6 +149,22 @@ impl JitterQueue {
             fade_in_rem: 0,
             fade_from_l: 0.0,
             fade_from_r: 0.0,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_capacity(cap: usize) -> Self {
+        let mut q = Self::empty();
+        q.ensure_capacity(cap);
+        q
+    }
+
+    fn ensure_capacity(&mut self, cap: usize) {
+        if self.l.capacity() < cap {
+            self.l.reserve(cap.saturating_sub(self.l.len()));
+        }
+        if self.r.capacity() < cap {
+            self.r.reserve(cap.saturating_sub(self.r.len()));
         }
     }
 
@@ -166,6 +182,22 @@ impl JitterQueue {
         self.fade_in_rem = 0;
         self.fade_from_l = 0.0;
         self.fade_from_r = 0.0;
+    }
+
+    fn release(&mut self) {
+        self.clear();
+        self.l.shrink_to_fit();
+        self.r.shrink_to_fit();
+    }
+
+    #[inline]
+    fn is_settled_silent(&self) -> bool {
+        self.l.is_empty()
+            && self.r.is_empty()
+            && self.last_l == 0.0
+            && self.last_r == 0.0
+            && !self.primed
+            && self.fade_in_rem == 0
     }
 
     #[inline]
@@ -374,16 +406,65 @@ impl EngineTelemetry {
     }
 }
 
+#[cfg(any(windows, test))]
+const HUNG_CLOCK_TIMEOUT_LIMIT: u32 = 15;
+#[cfg(any(windows, test))]
+const INITIAL_RECONNECT_BACKOFF_MS: u64 = 250;
+#[cfg(any(windows, test))]
+const MAX_RECONNECT_BACKOFF_MS: u64 = 2_000;
+
+#[cfg(any(windows, test))]
+fn next_reconnect_backoff_ms(current_ms: u64) -> u64 {
+    current_ms
+        .max(INITIAL_RECONNECT_BACKOFF_MS)
+        .saturating_mul(2)
+        .min(MAX_RECONNECT_BACKOFF_MS)
+}
+
+#[cfg(any(windows, test))]
+fn wait_backoff_or_stop(
+    stop: &AtomicBool,
+    stop_notify: &(Mutex<bool>, std::sync::Condvar),
+    duration: std::time::Duration,
+) -> bool {
+    if stop.load(Ordering::SeqCst) {
+        return true;
+    }
+    let (lock, cvar) = stop_notify;
+    let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let deadline = std::time::Instant::now() + duration;
+    while !*stopped && !stop.load(Ordering::SeqCst) {
+        let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+            break;
+        };
+        if remaining.is_zero() {
+            break;
+        }
+        let (guard, wait_res) = cvar
+            .wait_timeout(stopped, remaining)
+            .unwrap_or_else(|e| e.into_inner());
+        stopped = guard;
+        if wait_res.timed_out() {
+            break;
+        }
+    }
+    *stopped || stop.load(Ordering::SeqCst)
+}
+
 /// WASAPI-backed `AudioBackend`. On non-Windows targets it enumerates nothing
 /// and `start` fails cleanly (see `create_audio_backend` fallback).
 pub struct WasapiAudioBackend {
     meter_tx: watch::Sender<MeterSnapshot>,
     producer: Mutex<Option<rtrb::Producer<MixerState>>>,
-    cached_state: Mutex<Option<MixerState>>,
+    cached_state: Arc<Mutex<Option<MixerState>>>,
     config: Mutex<AudioEngineConfig>,
     running: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
+    stop_notify: Arc<(Mutex<bool>, std::sync::Condvar)>,
     xrun_count: Arc<AtomicU64>,
+    reconnect_count: Arc<AtomicU64>,
+    eco_mode: Arc<AtomicBool>,
+    ui_hidden: Arc<AtomicBool>,
     telemetry: Arc<EngineTelemetry>,
     thread: Mutex<Option<JoinHandle<()>>>,
     recorder: Arc<RecorderController>,
@@ -398,7 +479,7 @@ impl Default for WasapiAudioBackend {
 
 impl Drop for WasapiAudioBackend {
     fn drop(&mut self) {
-        self.stop_flag.store(true, Ordering::SeqCst);
+        self.signal_stop();
         if let Ok(mut slot) = self.thread.lock() {
             if let Some(handle) = slot.take() {
                 let _ = handle.join();
@@ -413,11 +494,15 @@ impl WasapiAudioBackend {
         Self {
             meter_tx,
             producer: Mutex::new(None),
-            cached_state: Mutex::new(None),
+            cached_state: Arc::new(Mutex::new(None)),
             config: Mutex::new(AudioEngineConfig::default()),
             running: Arc::new(AtomicBool::new(false)),
             stop_flag: Arc::new(AtomicBool::new(false)),
+            stop_notify: Arc::new((Mutex::new(false), std::sync::Condvar::new())),
             xrun_count: Arc::new(AtomicU64::new(0)),
+            reconnect_count: Arc::new(AtomicU64::new(0)),
+            eco_mode: Arc::new(AtomicBool::new(false)),
+            ui_hidden: Arc::new(AtomicBool::new(false)),
             telemetry: Arc::new(EngineTelemetry::default()),
             thread: Mutex::new(None),
             recorder: Arc::new(RecorderController::new()),
@@ -439,8 +524,19 @@ impl WasapiAudioBackend {
         self.xrun_count.load(Ordering::Relaxed)
     }
 
-    fn join_thread(&self) {
+    pub fn reconnect_count(&self) -> u64 {
+        self.reconnect_count.load(Ordering::Relaxed)
+    }
+
+    fn signal_stop(&self) {
         self.stop_flag.store(true, Ordering::SeqCst);
+        let mut stopped = self.stop_notify.0.lock().unwrap_or_else(|e| e.into_inner());
+        *stopped = true;
+        self.stop_notify.1.notify_all();
+    }
+
+    fn join_thread(&self) {
+        self.signal_stop();
         if let Ok(mut slot) = self.thread.lock() {
             if let Some(handle) = slot.take() {
                 let _ = handle.join();
@@ -456,9 +552,18 @@ impl WasapiAudioBackend {
             *slot = Some(producer);
         }
         self.stop_flag.store(false, Ordering::SeqCst);
+        {
+            let mut stopped = self.stop_notify.0.lock().unwrap_or_else(|e| e.into_inner());
+            *stopped = false;
+        }
         let stop = Arc::clone(&self.stop_flag);
+        let stop_notify = Arc::clone(&self.stop_notify);
         let running = Arc::clone(&self.running);
         let xrun = Arc::clone(&self.xrun_count);
+        let reconnect_count = Arc::clone(&self.reconnect_count);
+        let cached_state = Arc::clone(&self.cached_state);
+        let eco_mode = Arc::clone(&self.eco_mode);
+        let ui_hidden = Arc::clone(&self.ui_hidden);
         let telemetry = Arc::clone(&self.telemetry);
         let meter_tx = self.meter_tx.clone();
         let recorder = Arc::clone(&self.recorder);
@@ -469,8 +574,22 @@ impl WasapiAudioBackend {
             .name("audlink-wasapi-rt".to_owned())
             .spawn(move || {
                 worker_main(
-                    consumer, config, state, stop, running, xrun, telemetry, meter_tx, init_tx,
-                    recorder, extras,
+                    consumer,
+                    config,
+                    state,
+                    stop,
+                    stop_notify,
+                    running,
+                    xrun,
+                    reconnect_count,
+                    cached_state,
+                    eco_mode,
+                    ui_hidden,
+                    telemetry,
+                    meter_tx,
+                    init_tx,
+                    recorder,
+                    extras,
                 );
             })
             .map_err(|e| {
@@ -506,6 +625,30 @@ impl AudioBackend for WasapiAudioBackend {
 
     fn list_audio_apps(&self) -> Result<Vec<AudioAppInfo>> {
         Ok(super::app_discovery::list_audio_apps())
+    }
+
+    fn list_endpoint_app_sessions(&self) -> Result<Vec<EndpointAppSession>> {
+        Ok(super::app_discovery::list_endpoint_app_sessions())
+    }
+
+    fn set_app_session_volume(
+        &self,
+        endpoint_id: &str,
+        process_name: &str,
+        pid: Option<u32>,
+        volume: f32,
+    ) -> Result<()> {
+        super::app_discovery::set_app_session_volume(endpoint_id, process_name, pid, volume)
+    }
+
+    fn set_app_session_mute(
+        &self,
+        endpoint_id: &str,
+        process_name: &str,
+        pid: Option<u32>,
+        muted: bool,
+    ) -> Result<()> {
+        super::app_discovery::set_app_session_mute(endpoint_id, process_name, pid, muted)
     }
 
     fn start(&self, config: &AudioEngineConfig, initial_state: &MixerState) -> Result<()> {
@@ -720,6 +863,11 @@ impl AudioBackend for WasapiAudioBackend {
     fn set_default_playback_endpoint(&self, device_id: &str) -> Result<()> {
         app_routing::set_default_playback_endpoint(device_id)
     }
+
+    fn set_telemetry_power_mode(&self, eco_mode: bool, ui_hidden: bool) {
+        self.eco_mode.store(eco_mode, Ordering::Relaxed);
+        self.ui_hidden.store(ui_hidden, Ordering::Relaxed);
+    }
 }
 
 #[cfg(windows)]
@@ -846,8 +994,13 @@ fn worker_main(
     _config: AudioEngineConfig,
     _state: MixerState,
     _stop: Arc<AtomicBool>,
+    _stop_notify: Arc<(Mutex<bool>, std::sync::Condvar)>,
     _running: Arc<AtomicBool>,
     _xrun: Arc<AtomicU64>,
+    _reconnect_count: Arc<AtomicU64>,
+    _cached_state: Arc<Mutex<Option<MixerState>>>,
+    _eco_mode: Arc<AtomicBool>,
+    _ui_hidden: Arc<AtomicBool>,
     _telemetry: Arc<EngineTelemetry>,
     _meter_tx: watch::Sender<MeterSnapshot>,
     init_tx: std::sync::mpsc::Sender<std::result::Result<(), String>>,
@@ -862,10 +1015,15 @@ fn worker_main(
 fn worker_main(
     mut consumer: rtrb::Consumer<MixerState>,
     config: AudioEngineConfig,
-    state: MixerState,
+    mut state: MixerState,
     stop: Arc<AtomicBool>,
+    stop_notify: Arc<(Mutex<bool>, std::sync::Condvar)>,
     running: Arc<AtomicBool>,
     xrun: Arc<AtomicU64>,
+    reconnect_count: Arc<AtomicU64>,
+    cached_state: Arc<Mutex<Option<MixerState>>>,
+    eco_mode: Arc<AtomicBool>,
+    ui_hidden: Arc<AtomicBool>,
     telemetry: Arc<EngineTelemetry>,
     meter_tx: watch::Sender<MeterSnapshot>,
     init_tx: std::sync::mpsc::Sender<std::result::Result<(), String>>,
@@ -876,27 +1034,69 @@ fn worker_main(
     let _ = wasapi::initialize_mta();
     // The tap is handed over once here and returned at teardown: no locks in the loop.
     let mut tap = recorder.take_tap();
-    let result: std::result::Result<(), String> = run_stream(
-        &mut consumer,
-        &config,
-        state,
-        &stop,
-        &xrun,
-        &telemetry,
-        &meter_tx,
-        &init_tx,
-        &mut tap,
-        &extras,
-    );
+    let mut init_tx = Some(init_tx);
+    let mut backoff_ms = INITIAL_RECONNECT_BACKOFF_MS;
+    let sync_latest_state = |consumer: &mut rtrb::Consumer<MixerState>, state: &mut MixerState| {
+        while let Ok(s) = consumer.pop() {
+            *state = s;
+        }
+        if let Ok(slot) = cached_state.lock() {
+            if let Some(latest) = slot.as_ref() {
+                *state = latest.clone();
+            }
+        }
+    };
+    while !stop.load(Ordering::SeqCst) {
+        let started = std::time::Instant::now();
+        let result = run_stream(
+            &mut consumer,
+            &config,
+            &mut state,
+            &stop,
+            &xrun,
+            &eco_mode,
+            &ui_hidden,
+            &telemetry,
+            &meter_tx,
+            &mut init_tx,
+            &mut tap,
+            &extras,
+        );
+        match result {
+            Ok(()) => break,
+            Err(err) => {
+                if let Some(tx) = init_tx.take() {
+                    let _ = tx.send(Err(err));
+                    break;
+                }
+                if stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                tracing::warn!("WASAPI audio stream interrupted ({err}); auto-recovering...");
+                reconnect_count.fetch_add(1, Ordering::Relaxed);
+                telemetry.set_virtual_mic_isolated(false);
+                meter_tx.send_replace(inactive_snapshot());
+                sync_latest_state(&mut consumer, &mut state);
+                if started.elapsed() >= std::time::Duration::from_secs(5) {
+                    backoff_ms = INITIAL_RECONNECT_BACKOFF_MS;
+                }
+                if wait_backoff_or_stop(
+                    &stop,
+                    &stop_notify,
+                    std::time::Duration::from_millis(backoff_ms),
+                ) {
+                    break;
+                }
+                sync_latest_state(&mut consumer, &mut state);
+                backoff_ms = next_reconnect_backoff_ms(backoff_ms);
+            }
+        }
+    }
     if let Some(tap) = tap {
         recorder.restore_tap(tap);
     }
     telemetry.set_virtual_mic_isolated(false);
     running.store(false, Ordering::SeqCst);
-    // If initialization already reported success, `init_tx` is disconnected and
-    // this send is a no-op; a post-init failure still lands in `start` if it is
-    // somehow still waiting.
-    let _ = init_tx.send(result);
 }
 
 /// Where a secondary render stream takes its samples from.
@@ -1015,7 +1215,7 @@ pub(crate) fn resolve_listening_routing_into(
     let n = slots.len().min(out_feeds.len());
     if !state.master.dual_output_mirror_audition {
         out_feeds[..n].fill(SecondaryFeed::OwnSource);
-        return PrimaryFeed::Audition;
+        return PrimaryFeed::OwnMonitor;
     }
 
     let target = state.master.effective_audition_target(&state.custom_mixes);
@@ -1114,19 +1314,21 @@ pub(crate) fn resolve_listening_routing(
 fn secondary_targets(state: &MixerState, primary_id: &str) -> Vec<(OutputSource, String)> {
     let mut candidates: Vec<(OutputSource, Option<&str>)> =
         Vec::with_capacity(5 + state.custom_mixes.len());
-    match state.master.effective_audition_target(&state.custom_mixes) {
-        AuditionTarget::Custom { id } => {
-            if let Some(mix) = state.custom_mixes.iter().find(|m| m.id == id) {
-                candidates.push((OutputSource::Mix(id), mix.output_device_id.as_deref()));
+    if state.master.dual_output_mirror_audition {
+        match state.master.effective_audition_target(&state.custom_mixes) {
+            AuditionTarget::Custom { id } => {
+                if let Some(mix) = state.custom_mixes.iter().find(|m| m.id == id) {
+                    candidates.push((OutputSource::Mix(id), mix.output_device_id.as_deref()));
+                }
             }
+            AuditionTarget::Stream | AuditionTarget::Both => {
+                candidates.push((
+                    OutputSource::Bus(BananaBus::B1),
+                    state.master.stream.output_device_id.as_deref(),
+                ));
+            }
+            AuditionTarget::Monitor => {}
         }
-        AuditionTarget::Stream | AuditionTarget::Both => {
-            candidates.push((
-                OutputSource::Bus(BananaBus::B1),
-                state.master.stream.output_device_id.as_deref(),
-            ));
-        }
-        AuditionTarget::Monitor => {}
     }
     for bus in [BananaBus::A2, BananaBus::A3, BananaBus::B1, BananaBus::B2] {
         candidates.push((
@@ -1243,6 +1445,134 @@ fn rebind_on_primary_change(source: &crate::domain::models::AudioSource, primary
     rebind_on_outputs_change(source, &ids)
 }
 
+/// Control-rate capture admission result for one channel slot.
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CaptureDecision {
+    /// Channel has `AudioSource::None` (or an empty device/app target).
+    Inactive,
+    /// Channel is allowed to open/keep its capture stream.
+    Allow,
+    /// Suppressed because an earlier channel already claimed this capture target.
+    SuppressedDuplicate,
+    /// Refused because loopback of an active AudLink render output would cause feedback.
+    RefusedOutputLoopback,
+}
+
+/// Tracks claimed capture targets across channel order so no two strips open duplicate
+/// loopback or per-app streams and double-mix identical audio.
+#[cfg(any(windows, test))]
+#[derive(Debug, Default)]
+pub(crate) struct CaptureClaimSet {
+    loopback_devices: std::collections::HashSet<String>,
+    system_loopback_claimed: bool,
+    app_stems: std::collections::HashSet<String>,
+}
+
+#[cfg(any(windows, test))]
+impl CaptureClaimSet {
+    pub(crate) fn has_loopback_device(&self, device_id: &str) -> bool {
+        self.loopback_devices.contains(device_id)
+    }
+
+    pub(crate) fn claim(
+        &mut self,
+        source: &crate::domain::models::AudioSource,
+        default_render_id: Option<&str>,
+        output_ids: &std::collections::HashSet<String>,
+    ) -> CaptureDecision {
+        use crate::domain::models::AudioSource;
+
+        match source {
+            AudioSource::None => CaptureDecision::Inactive,
+            AudioSource::DefaultInput | AudioSource::InputDevice { .. } => CaptureDecision::Allow,
+            AudioSource::LoopbackDevice { device_id } => {
+                if device_id.is_empty() {
+                    CaptureDecision::Inactive
+                } else if output_ids.contains(device_id) {
+                    CaptureDecision::RefusedOutputLoopback
+                } else if self.loopback_devices.insert(device_id.clone()) {
+                    CaptureDecision::Allow
+                } else {
+                    CaptureDecision::SuppressedDuplicate
+                }
+            }
+            AudioSource::DefaultSystemLoopback => {
+                if self.system_loopback_claimed {
+                    return CaptureDecision::SuppressedDuplicate;
+                }
+                if choose_system_loopback_strategy_for_outputs(default_render_id, output_ids)
+                    == SystemLoopbackStrategy::DefaultEndpointLoopback
+                {
+                    if let Some(def_id) = default_render_id.filter(|id| !id.is_empty()) {
+                        if !self.loopback_devices.insert(def_id.to_owned()) {
+                            return CaptureDecision::SuppressedDuplicate;
+                        }
+                    }
+                }
+                self.system_loopback_claimed = true;
+                CaptureDecision::Allow
+            }
+            AudioSource::Application { process_name, .. } => {
+                let stem = app_discovery::process_stem(process_name);
+                if stem.is_empty() {
+                    CaptureDecision::Inactive
+                } else if self.app_stems.insert(stem) {
+                    CaptureDecision::Allow
+                } else {
+                    CaptureDecision::SuppressedDuplicate
+                }
+            }
+        }
+    }
+}
+
+/// Evaluates channel sources in order, populating `out` with per-slot capture decisions
+/// without heap-allocating the output buffer.
+#[cfg(any(windows, test))]
+pub(crate) fn resolve_capture_plan_into<'a, I>(
+    sources: I,
+    default_render_id: Option<&str>,
+    output_ids: &std::collections::HashSet<String>,
+    out: &mut [CaptureDecision],
+) -> CaptureClaimSet
+where
+    I: IntoIterator<Item = &'a crate::domain::models::AudioSource>,
+{
+    let mut claims = CaptureClaimSet::default();
+    for (src, dst) in sources.into_iter().zip(out.iter_mut()) {
+        *dst = claims.claim(src, default_render_id, output_ids);
+    }
+    claims
+}
+
+#[cfg(test)]
+pub(crate) fn resolve_capture_plan(
+    sources: &[crate::domain::models::AudioSource],
+    default_render_id: Option<&str>,
+    output_ids: &std::collections::HashSet<String>,
+) -> Vec<CaptureDecision> {
+    let mut decisions = vec![CaptureDecision::Inactive; sources.len()];
+    let _ = resolve_capture_plan_into(
+        sources.iter(),
+        default_render_id,
+        output_ids,
+        &mut decisions,
+    );
+    decisions
+}
+
+/// True only when a capture slot needs background retry probes (never for `None` or
+/// intentionally suppressed duplicate / refused-output-loopback channels).
+#[cfg(any(windows, test))]
+pub(crate) fn slot_is_unresolved(
+    has_stream: bool,
+    source: &crate::domain::models::AudioSource,
+    suppressed_duplicate: bool,
+) -> bool {
+    !has_stream && !suppressed_duplicate && *source != crate::domain::models::AudioSource::None
+}
+
 /// True when a channel requested the low-latency karaoke/anti-feedback capture path.
 #[cfg(any(windows, test))]
 pub(crate) fn is_low_latency_mic_channel(ch: &crate::domain::models::ChannelState) -> bool {
@@ -1336,8 +1666,9 @@ pub(crate) struct SecondaryPacer {
     /// Last emitted output sample (used for smooth underrun decay and fade-in recovery).
     last_out_l: f32,
     last_out_r: f32,
-    /// Remaining samples in the 32-sample smooth crossfade ramp after underrun/stall recovery.
+    /// Remaining samples in the smooth crossfade ramp after underrun/stall/feed switch.
     fade_in_rem: u16,
+    fade_total: f32,
     fade_from_l: f32,
     fade_from_r: f32,
 }
@@ -1355,9 +1686,18 @@ impl SecondaryPacer {
             last_out_l: 0.0,
             last_out_r: 0.0,
             fade_in_rem: 0,
+            fade_total: 32.0,
             fade_from_l: 0.0,
             fade_from_r: 0.0,
         }
+    }
+
+    /// Triggers a click-free crossfade from the last emitted sample over `frames` samples.
+    pub(crate) fn trigger_crossfade(&mut self, frames: u16) {
+        self.fade_from_l = self.last_out_l;
+        self.fade_from_r = self.last_out_r;
+        self.fade_in_rem = frames;
+        self.fade_total = f32::from(frames.max(1));
     }
 
     /// Resamples/paces one stereo block into `out_l`/`out_r` without heap allocation (once primed).
@@ -1377,6 +1717,10 @@ impl SecondaryPacer {
     ) {
         out_l.clear();
         out_r.clear();
+        if !self.read_pos.is_finite() || !self.step.is_finite() {
+            self.read_pos = 1.0;
+            self.step = 1.0;
+        }
         let block_len = l.len().min(r.len());
         let available = buffer_size.saturating_sub(padding);
         if block_len == 0 {
@@ -1386,9 +1730,7 @@ impl SecondaryPacer {
             self.prev_in_l = l[block_len - 1];
             self.prev_in_r = r[block_len - 1];
             self.read_pos = 1.0;
-            self.fade_in_rem = 32;
-            self.fade_from_l = self.last_out_l;
-            self.fade_from_r = self.last_out_r;
+            self.trigger_crossfade(32);
             return;
         }
 
@@ -1414,9 +1756,7 @@ impl SecondaryPacer {
             self.step = 1.0;
             self.avg_padding = target as f32;
             self.avg_initialized = true;
-            self.fade_in_rem = 32;
-            self.fade_from_l = self.last_out_l;
-            self.fade_from_r = self.last_out_r;
+            self.trigger_crossfade(32);
         } else if update_clock {
             if !self.avg_initialized {
                 self.avg_padding = padding as f32;
@@ -1486,8 +1826,9 @@ impl SecondaryPacer {
                 (s0l + (s1l - s0l) * frac, s0r + (s1r - s0r) * frac)
             };
             if self.fade_in_rem > 0 {
-                let done = 32.0 - f32::from(self.fade_in_rem);
-                let t = (done / 32.0).clamp(0.0, 1.0);
+                let total = self.fade_total.max(1.0);
+                let done = total - f32::from(self.fade_in_rem);
+                let t = (done / total).clamp(0.0, 1.0);
                 ol = self.fade_from_l * (1.0 - t) + ol * t;
                 or = self.fade_from_r * (1.0 - t) + or * t;
                 self.fade_in_rem -= 1;
@@ -1502,14 +1843,83 @@ impl SecondaryPacer {
         if self.read_pos <= end_pos {
             // Ran out of WASAPI free space mid-block (severe stall): resync cleanly with fade-in.
             self.read_pos = 1.0;
-            self.fade_in_rem = 32;
-            self.fade_from_l = self.last_out_l;
-            self.fade_from_r = self.last_out_r;
+            self.trigger_crossfade(32);
         } else {
             self.read_pos = (self.read_pos - end_pos).clamp(0.0, 2.0);
         }
         self.prev_in_l = l[block_len - 1];
         self.prev_in_r = r[block_len - 1];
+    }
+}
+
+/// Zero-allocation crossfader for `primary` (`A1`) output transitions across `PrimaryFeed` and
+/// `AuditionTarget` changes so listening switches never pop or click.
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone)]
+pub(crate) struct PrimaryCrossfader {
+    prev_feed: PrimaryFeed,
+    prev_target: AuditionTarget,
+    rem: u16,
+    total: f32,
+    from_l: f32,
+    from_r: f32,
+    last_l: f32,
+    last_r: f32,
+}
+
+#[cfg(any(windows, test))]
+impl PrimaryCrossfader {
+    pub(crate) fn new() -> Self {
+        Self {
+            prev_feed: PrimaryFeed::Silent,
+            prev_target: AuditionTarget::Monitor,
+            rem: 0,
+            total: 64.0,
+            from_l: 0.0,
+            from_r: 0.0,
+            last_l: 0.0,
+            last_r: 0.0,
+        }
+    }
+
+    pub(crate) fn apply_in_place(
+        &mut self,
+        feed: PrimaryFeed,
+        target: AuditionTarget,
+        l: &mut [f32],
+        r: &mut [f32],
+    ) {
+        let n = l.len().min(r.len());
+        if n == 0 {
+            return;
+        }
+        if self.prev_feed != feed || self.prev_target != target {
+            self.from_l = self.last_l;
+            self.from_r = self.last_r;
+            self.rem = 64;
+            self.total = 64.0;
+            self.prev_feed = feed;
+            self.prev_target = target;
+        }
+        if self.rem > 0 {
+            let total = self.total.max(1.0);
+            for (sl, sr) in l[..n].iter_mut().zip(&mut r[..n]) {
+                if self.rem == 0 {
+                    break;
+                }
+                let done = total - f32::from(self.rem);
+                let t = (done / total).clamp(0.0, 1.0);
+                let nl = if sl.is_finite() { *sl } else { 0.0 };
+                let nr = if sr.is_finite() { *sr } else { 0.0 };
+                *sl = self.from_l * (1.0 - t) + nl * t;
+                *sr = self.from_r * (1.0 - t) + nr * t;
+                self.rem -= 1;
+            }
+        }
+        let tail_l = l[n - 1];
+        let tail_r = r[n - 1];
+        self.last_l = if tail_l.is_finite() { tail_l } else { 0.0 };
+        self.last_r = if tail_r.is_finite() { tail_r } else { 0.0 };
     }
 }
 /// How often unresolved sources/outputs are retried and app PIDs re-checked.
@@ -1821,7 +2231,8 @@ impl Drop for RenderStream {
 }
 
 /// Per-channel capture binding. `stream: None` with a non-`None` source means
-/// unresolved (device missing, app not running) and is retried when signaled by `BackgroundMonitor`.
+/// unresolved (device missing, app not running) and is retried when signaled by `BackgroundMonitor`,
+/// unless `suppressed_duplicate` marks it intentionally silenced.
 #[cfg(windows)]
 struct CaptureSlot {
     source: crate::domain::models::AudioSource,
@@ -1831,6 +2242,9 @@ struct CaptureSlot {
     /// Windows default render endpoint a `DefaultSystemLoopback` stream was opened against;
     /// a change reopens it so the loopback strategy follows the OS default.
     bound_default_render_id: Option<String>,
+    /// Intentionally suppressed duplicate or refused output loopback so `BackgroundMonitor`
+    /// never spins 2s retry probes.
+    suppressed_duplicate: bool,
     queue: JitterQueue,
 }
 
@@ -1839,6 +2253,8 @@ struct WatchSlotSummary {
     source: crate::domain::models::AudioSource,
     bound_pid: Option<u32>,
     bound_default_render_id: Option<String>,
+    is_bound: bool,
+    suppressed_duplicate: bool,
     unresolved: bool,
 }
 
@@ -1847,6 +2263,8 @@ struct WatchSpec {
     slots: Vec<WatchSlotSummary>,
     output_ids: std::collections::HashSet<String>,
     has_unresolved_outputs: bool,
+    preferred_primary_id: Option<String>,
+    active_primary_id: String,
 }
 
 #[cfg(windows)]
@@ -1855,6 +2273,7 @@ struct MonitorProbeResult {
     default_render_id: Option<String>,
     rebind_captures: bool,
     rebind_outputs: bool,
+    rebind_primary: bool,
 }
 
 /// Low-priority background watcher that owns ALL periodic OS probing (`CreateToolhelp32Snapshot`,
@@ -1885,11 +2304,45 @@ impl BackgroundMonitor {
             .spawn(move || {
                 crate::system::realtime::demote_background_thread();
                 let _ = wasapi::initialize_mta();
-                let enumerator = wasapi::DeviceEnumerator::new().ok();
+                let mut enumerator = wasapi::DeviceEnumerator::new().ok();
                 let own_pid = std::process::id();
                 let mut current: Option<WatchSpec> = None;
                 let mut enforced: Vec<(usize, String, String)> = Vec::new();
                 let mut prev_sources: Vec<AudioSource> = Vec::new();
+
+                let query_default_render =
+                    |enumerator: &mut Option<wasapi::DeviceEnumerator>| -> Option<String> {
+                        if let Some(id) = enumerator.as_ref().and_then(|e| {
+                            e.get_default_device(wasapi::Direction::Render)
+                                .and_then(|d| d.get_id())
+                                .ok()
+                        }) {
+                            return Some(id);
+                        }
+                        *enumerator = wasapi::DeviceEnumerator::new().ok();
+                        enumerator.as_ref().and_then(|e| {
+                            e.get_default_device(wasapi::Direction::Render)
+                                .and_then(|d| d.get_id())
+                                .ok()
+                        })
+                    };
+                let has_active_render_device =
+                    |enumerator: &mut Option<wasapi::DeviceEnumerator>, target_id: &str| -> bool {
+                        let check = |e: &wasapi::DeviceEnumerator| -> Option<bool> {
+                            let col = e.get_device_collection(wasapi::Direction::Render).ok()?;
+                            for dev in (&col).into_iter().flatten() {
+                                if dev.get_id().ok().as_deref() == Some(target_id) {
+                                    return Some(true);
+                                }
+                            }
+                            Some(false)
+                        };
+                        if let Some(found) = enumerator.as_ref().and_then(check) {
+                            return found;
+                        }
+                        *enumerator = wasapi::DeviceEnumerator::new().ok();
+                        enumerator.as_ref().and_then(check).unwrap_or(false)
+                    };
 
                 let enforce_policies =
                     |spec: &WatchSpec,
@@ -1897,6 +2350,9 @@ impl BackgroundMonitor {
                      default_now: Option<&str>,
                      enforced: &mut Vec<(usize, String, String)>| {
                         for (i, slot) in spec.slots.iter().enumerate() {
+                            if slot.suppressed_duplicate {
+                                continue;
+                            }
                             let AudioSource::Application {
                                 process_name,
                                 pid,
@@ -1968,15 +2424,16 @@ impl BackgroundMonitor {
                     let has_bound_system = spec
                         .slots
                         .iter()
-                        .any(|s| !s.unresolved && s.source == AudioSource::DefaultSystemLoopback);
+                        .any(|s| s.is_bound && s.source == AudioSource::DefaultSystemLoopback);
                     let has_isolated_app = spec.slots.iter().any(|s| {
-                        matches!(
-                            s.source,
-                            AudioSource::Application {
-                                isolated_device_id: Some(ref d),
-                                ..
-                            } if !d.is_empty()
-                        )
+                        !s.suppressed_duplicate
+                            && matches!(
+                                s.source,
+                                AudioSource::Application {
+                                    isolated_device_id: Some(ref d),
+                                    ..
+                                } if !d.is_empty()
+                            )
                     });
                     let has_bound_app = spec.slots.iter().any(|s| s.bound_pid.is_some());
                     let has_unresolved_app = spec.slots.iter().any(|s| {
@@ -1989,16 +2446,17 @@ impl BackgroundMonitor {
                                 AudioSource::None | AudioSource::Application { .. }
                             )
                     });
+                    let check_primary = spec
+                        .preferred_primary_id
+                        .as_deref()
+                        .is_some_and(|pref| pref != spec.active_primary_id)
+                        || spec.preferred_primary_id.is_none();
 
                     // On immediate spec updates (e.g. channel added/re-isolated), only enforce
                     // process-tree policy pinning off-thread without triggering a redundant rebind.
                     if wake_from_spec {
                         if has_isolated_app {
-                            let default_now = enumerator.as_ref().and_then(|e| {
-                                e.get_default_device(wasapi::Direction::Render)
-                                    .and_then(|d| d.get_id())
-                                    .ok()
-                            });
+                            let default_now = query_default_render(&mut enumerator);
                             let procs = snapshot_processes();
                             enforce_policies(spec, &procs, default_now.as_deref(), &mut enforced);
                         }
@@ -2010,17 +2468,17 @@ impl BackgroundMonitor {
                         || has_bound_app
                         || has_unresolved_app
                         || has_unresolved_non_app
-                        || spec.has_unresolved_outputs)
+                        || spec.has_unresolved_outputs
+                        || check_primary)
                     {
                         continue;
                     }
 
-                    let default_now = if has_bound_system || has_isolated_app {
-                        enumerator.as_ref().and_then(|e| {
-                            e.get_default_device(wasapi::Direction::Render)
-                                .and_then(|d| d.get_id())
-                                .ok()
-                        })
+                    let default_now = if has_bound_system
+                        || has_isolated_app
+                        || spec.preferred_primary_id.is_none()
+                    {
+                        query_default_render(&mut enumerator)
                     } else {
                         None
                     };
@@ -2037,7 +2495,7 @@ impl BackgroundMonitor {
 
                     let system_moved = has_bound_system
                         && spec.slots.iter().any(|s| {
-                            !s.unresolved
+                            s.is_bound
                                 && s.source == AudioSource::DefaultSystemLoopback
                                 && s.bound_default_render_id != default_now
                         });
@@ -2062,13 +2520,23 @@ impl BackgroundMonitor {
                         || unresolved_app_ready
                         || has_unresolved_non_app;
                     let rebind_outputs = spec.has_unresolved_outputs;
+                    let rebind_primary = match spec.preferred_primary_id.as_deref() {
+                        Some(pref) => {
+                            pref != spec.active_primary_id
+                                && has_active_render_device(&mut enumerator, pref)
+                        }
+                        None => default_now
+                            .as_deref()
+                            .is_some_and(|id| !id.is_empty() && id != spec.active_primary_id),
+                    };
 
-                    if rebind_captures || rebind_outputs {
+                    if rebind_captures || rebind_outputs || rebind_primary {
                         let _ = result_tx.push(MonitorProbeResult {
                             procs,
                             default_render_id: default_now,
                             rebind_captures,
                             rebind_outputs,
+                            rebind_primary,
                         });
                     }
                 }
@@ -2082,6 +2550,8 @@ impl BackgroundMonitor {
         slots: &[CaptureSlot],
         output_ids: &std::collections::HashSet<String>,
         outputs: &[OutputSlot],
+        preferred_primary_id: Option<&str>,
+        active_primary_id: &str,
     ) {
         let spec = WatchSpec {
             slots: slots
@@ -2090,11 +2560,17 @@ impl BackgroundMonitor {
                     source: s.source.clone(),
                     bound_pid: s.pid,
                     bound_default_render_id: s.bound_default_render_id.clone(),
+                    is_bound: s.stream.is_some(),
+                    suppressed_duplicate: s.suppressed_duplicate,
                     unresolved: s.unresolved(),
                 })
                 .collect(),
             output_ids: output_ids.clone(),
             has_unresolved_outputs: outputs.iter().any(|o| o.stream.is_none()),
+            preferred_primary_id: preferred_primary_id
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned),
+            active_primary_id: active_primary_id.to_owned(),
         };
         let _ = self.spec_tx.try_send(spec);
     }
@@ -2111,13 +2587,19 @@ impl BackgroundMonitor {
 #[cfg(windows)]
 impl CaptureSlot {
     fn unresolved(&self) -> bool {
-        self.stream.is_none() && self.source != crate::domain::models::AudioSource::None
+        slot_is_unresolved(
+            self.stream.is_some(),
+            &self.source,
+            self.suppressed_duplicate,
+        )
     }
 }
 
 #[cfg(windows)]
 struct OutputSlot {
     source: OutputSource,
+    last_feed: SecondaryFeed,
+    last_source: OutputSource,
     device_id: String,
     device_is_virtual: bool,
     is_virtual: bool,
@@ -2333,13 +2815,15 @@ fn rebind_captures(
     ctx: &RenderCtx,
     tick: bool,
     prefetched: Option<(&[super::app_discovery::ProcessEntry], Option<&str>)>,
+    queue_cap: usize,
 ) -> bool {
     use super::app_discovery::{is_running, snapshot_processes};
-    use crate::domain::models::AudioSource;
+    use crate::domain::models::{AudioSource, MAX_CHANNELS};
 
-    let mut open_now = [false; crate::domain::models::MAX_CHANNELS];
+    let mut open_now = [false; MAX_CHANNELS];
     let mut changed = false;
-    for (i, slot) in slots.iter_mut().enumerate() {
+    let slot_count = slots.len().min(MAX_CHANNELS);
+    for (i, slot) in slots.iter_mut().take(slot_count).enumerate() {
         let want = state
             .channels
             .get(i)
@@ -2349,6 +2833,7 @@ fn rebind_captures(
             slot.stream = None;
             slot.pid = None;
             slot.bound_default_render_id = None;
+            slot.suppressed_duplicate = false;
             slot.queue.clear();
             open_now[i] = true;
             changed = true;
@@ -2356,18 +2841,67 @@ fn rebind_captures(
             open_now[i] = tick && slot.unresolved();
         }
     }
-    let bound_system =
-        |s: &CaptureSlot| s.stream.is_some() && s.source == AudioSource::DefaultSystemLoopback;
-    if tick && slots.iter().any(bound_system) {
-        let default_now = match prefetched {
-            Some((_, def)) => def.map(str::to_owned),
-            None => ctx
+    let has_system_loopback = slots
+        .iter()
+        .take(slot_count)
+        .any(|s| s.source == AudioSource::DefaultSystemLoopback);
+    let default_now = if has_system_loopback {
+        match prefetched {
+            Some((_, Some(def))) => Some(def.to_owned()),
+            _ => ctx
                 .enumerator
                 .get_default_device(wasapi::Direction::Render)
                 .and_then(|d| d.get_id())
                 .ok(),
-        };
-        for (i, slot) in slots.iter_mut().enumerate() {
+        }
+    } else {
+        None
+    };
+    let mut decisions = [CaptureDecision::Inactive; MAX_CHANNELS];
+    let claims = resolve_capture_plan_into(
+        slots.iter().take(slot_count).map(|s| &s.source),
+        default_now.as_deref(),
+        &ctx.output_ids,
+        &mut decisions[..slot_count],
+    );
+    for (i, slot) in slots.iter_mut().take(slot_count).enumerate() {
+        match decisions[i] {
+            CaptureDecision::Inactive => {
+                if slot.suppressed_duplicate {
+                    slot.suppressed_duplicate = false;
+                    changed = true;
+                }
+                slot.queue.release();
+                open_now[i] = false;
+            }
+            CaptureDecision::SuppressedDuplicate | CaptureDecision::RefusedOutputLoopback => {
+                if slot.stream.is_some()
+                    || slot.pid.is_some()
+                    || slot.bound_default_render_id.is_some()
+                    || !slot.suppressed_duplicate
+                {
+                    slot.stream = None;
+                    slot.pid = None;
+                    slot.bound_default_render_id = None;
+                    slot.suppressed_duplicate = true;
+                    changed = true;
+                }
+                slot.queue.release();
+                open_now[i] = false;
+            }
+            CaptureDecision::Allow => {
+                if slot.suppressed_duplicate {
+                    slot.suppressed_duplicate = false;
+                    open_now[i] = true;
+                    changed = true;
+                }
+            }
+        }
+    }
+    let bound_system =
+        |s: &CaptureSlot| s.stream.is_some() && s.source == AudioSource::DefaultSystemLoopback;
+    if tick && slots.iter().take(slot_count).any(bound_system) {
+        for (i, slot) in slots.iter_mut().take(slot_count).enumerate() {
             if bound_system(slot) && slot.bound_default_render_id != default_now {
                 slot.stream = None;
                 slot.bound_default_render_id = None;
@@ -2377,9 +2911,10 @@ fn rebind_captures(
             }
         }
     }
-    let check_bound = tick && slots.iter().any(|s| s.pid.is_some());
+    let check_bound = tick && slots.iter().take(slot_count).any(|s| s.pid.is_some());
     let want_app = slots
         .iter()
+        .take(slot_count)
         .zip(open_now)
         .any(|(s, o)| o && matches!(s.source, AudioSource::Application { .. }));
     if !check_bound && !open_now.iter().any(|&o| o) {
@@ -2394,14 +2929,14 @@ fn rebind_captures(
     } else {
         &[]
     };
-    for (i, slot) in slots.iter_mut().enumerate() {
+    for (i, slot) in slots.iter_mut().take(slot_count).enumerate() {
         if let (true, Some(pid), AudioSource::Application { process_name, .. }) =
             (check_bound, slot.pid, &slot.source)
         {
             if !is_running(procs, pid, process_name) {
                 slot.stream = None;
                 slot.pid = None;
-                open_now[i] = true;
+                open_now[i] = decisions[i] == CaptureDecision::Allow;
                 changed = true;
             }
         }
@@ -2411,27 +2946,33 @@ fn rebind_captures(
                     isolated_device_id: Some(dev_id),
                     ..
                 } if !dev_id.is_empty() => {
-                    state
-                        .channels
-                        .iter()
-                        .filter(|c| {
-                            matches!(
-                                &c.source,
-                                AudioSource::Application {
-                                    isolated_device_id: Some(other),
-                                    ..
-                                } if other == dev_id
-                            )
-                        })
-                        .count()
-                        > 1
+                    claims.has_loopback_device(dev_id)
+                        || state
+                            .channels
+                            .iter()
+                            .enumerate()
+                            .take(slot_count)
+                            .filter(|&(j, c)| {
+                                decisions[j] == CaptureDecision::Allow
+                                    && matches!(
+                                        &c.source,
+                                        AudioSource::Application {
+                                            isolated_device_id: Some(other),
+                                            ..
+                                        } if other == dev_id
+                                    )
+                            })
+                            .count()
+                            > 1
                 }
                 _ => false,
             };
+            slot.queue.ensure_capacity(queue_cap);
             if let Some((stream, pid, bound)) = open_source(ctx, &slot.source, procs, shared_sink) {
                 slot.stream = Some(stream);
                 slot.pid = pid;
                 slot.bound_default_render_id = bound;
+                slot.suppressed_duplicate = false;
                 changed = true;
             }
         }
@@ -2473,6 +3014,7 @@ fn rebind_outputs(
             let (stream, dev_virt) = open_output(ctx, &o.device_id, want_excl);
             o.stream = stream;
             o.device_is_virtual = dev_virt;
+            o.last_feed = SecondaryFeed::Silent;
         }
         o.is_virtual = is_virtual_output_source(o.source, state, o.device_is_virtual);
     }
@@ -2483,6 +3025,8 @@ fn rebind_outputs(
             let is_virtual = is_virtual_output_source(source, state, device_is_virtual);
             outputs.push(OutputSlot {
                 source,
+                last_feed: SecondaryFeed::Silent,
+                last_source: source,
                 device_id,
                 device_is_virtual,
                 is_virtual,
@@ -2501,12 +3045,14 @@ fn rebind_outputs(
 fn run_stream(
     consumer: &mut rtrb::Consumer<MixerState>,
     config: &AudioEngineConfig,
-    mut state: MixerState,
+    state: &mut MixerState,
     stop: &AtomicBool,
     xrun: &AtomicU64,
+    eco_mode: &AtomicBool,
+    ui_hidden: &AtomicBool,
     telemetry: &EngineTelemetry,
     meter_tx: &watch::Sender<MeterSnapshot>,
-    init_tx: &std::sync::mpsc::Sender<std::result::Result<(), String>>,
+    init_tx: &mut Option<std::sync::mpsc::Sender<std::result::Result<(), String>>>,
     tap: &mut Option<super::recorder::RecorderTap>,
     extras: &BackendExtras,
 ) -> std::result::Result<(), String> {
@@ -2529,7 +3075,7 @@ fn run_stream(
     )?;
     telemetry.set_primary(primary.wire_format.label(), primary.exclusive);
     let primary_id = primary.device_id.clone();
-    let output_ids = collect_all_output_device_ids(&state, &primary_id);
+    let output_ids = collect_all_output_device_ids(state, &primary_id);
     let mut ctx = RenderCtx {
         enumerator,
         sample_rate: sr,
@@ -2549,21 +3095,30 @@ fn run_stream(
             stream: None,
             pid: None,
             bound_default_render_id: None,
-            queue: JitterQueue::with_capacity(queue_cap),
+            suppressed_duplicate: false,
+            queue: JitterQueue::empty(),
         })
         .collect();
     let mut bg_monitor = BackgroundMonitor::spawn();
     let mut outputs: Vec<OutputSlot> = Vec::with_capacity(4 + MAX_CUSTOM_MIXES);
-    let _ = rebind_captures(&mut slots, &state, &ctx, false, None);
-    rebind_outputs(&mut outputs, &state, &ctx, telemetry, false);
+    let _ = rebind_captures(&mut slots, state, &ctx, false, None, queue_cap);
+    rebind_outputs(&mut outputs, state, &ctx, telemetry, false);
     if let Some(mon) = bg_monitor.as_ref() {
-        mon.update_spec(&slots, &ctx.output_ids, &outputs);
+        mon.update_spec(
+            &slots,
+            &ctx.output_ids,
+            &outputs,
+            primary_req.as_deref(),
+            &ctx.primary_id,
+        );
     }
-    let _ = init_tx.send(Ok(()));
+    if let Some(tx) = init_tx.take() {
+        let _ = tx.send(Ok(()));
+    }
 
     let mut engine = AudioMixerEngine::with_config(config);
     extras.attach(&mut engine);
-    engine.set_state(&state);
+    engine.set_state(state);
     let mut input_l: Vec<Vec<f32>> = vec![vec![0.0; frames]; MAX_CHANNELS];
     let mut input_r: Vec<Vec<f32>> = vec![vec![0.0; frames]; MAX_CHANNELS];
     let mut out_l = vec![0.0f32; frames];
@@ -2578,7 +3133,7 @@ fn run_stream(
     let mut byte_buf: Vec<u8> = Vec::with_capacity(sec_cap * 8);
     let init_primary_frames = primary.buffer_size_frames.max(frames);
     let mut primary_byte_buf: Vec<u8> = Vec::with_capacity(init_primary_frames * 8);
-    // Pre-allocated meter snapshot scratch reused across ~30 Hz publishes (zero per-block allocs).
+    // Pre-allocated meter snapshot scratch reused across ~65 Hz / ~15 Hz publishes (zero per-block allocs).
     let mut meter_scratch = MeterSnapshot {
         timestamp_ms: 0,
         active: true,
@@ -2589,10 +3144,47 @@ fn run_stream(
         master_spectrum: SpectrumData::default(),
         selected_spectrum: SpectrumData::default(),
     };
-    // Publish at ~60 Hz (768 samples = 16.0 ms @ 48 kHz / 256 frames) while audio is moving,
+    // Publish at ~65 Hz normally or ~15 Hz in Eco Mode while audio is moving,
     // staying strictly zero-wakeup when silent via `send_if_modified`.
     let publish_interval_samples = (sr as usize / 65).max(frames);
+    let eco_publish_interval = (sr as usize / 15).max(frames);
     let mut publish_samples = 0usize;
+    let mut consecutive_timeouts: u32 = 0;
+    let mut primary_crossfader = PrimaryCrossfader::new();
+
+    let install_primary = |p: RenderStream,
+                           e: wasapi::Handle,
+                           primary: &mut RenderStream,
+                           event: &mut wasapi::Handle,
+                           ctx: &mut RenderCtx,
+                           primary_byte_buf: &mut Vec<u8>,
+                           consecutive_timeouts: &mut u32,
+                           primary_crossfader: &mut PrimaryCrossfader| {
+        ctx.primary_id = p.device_id.clone();
+        telemetry.set_primary(p.wire_format.label(), p.exclusive);
+        let want_cap = p.buffer_size_frames.max(frames) * 8;
+        if primary_byte_buf.capacity() < want_cap {
+            primary_byte_buf.reserve(want_cap - primary_byte_buf.capacity());
+        }
+        *primary = p;
+        *event = e;
+        *consecutive_timeouts = 0;
+        *primary_crossfader = PrimaryCrossfader::new();
+    };
+
+    let release_affected_captures =
+        |slots: &mut [CaptureSlot], output_ids: &std::collections::HashSet<String>| {
+            for slot in slots
+                .iter_mut()
+                .filter(|s| rebind_on_outputs_change(&s.source, output_ids))
+            {
+                slot.stream = None;
+                slot.pid = None;
+                slot.bound_default_render_id = None;
+                slot.suppressed_duplicate = false;
+                slot.queue.release();
+            }
+        };
 
     loop {
         if stop.load(Ordering::SeqCst) {
@@ -2605,12 +3197,13 @@ fn run_stream(
             latest = Some(s);
         }
         if let Some(s) = latest {
-            state = s;
-            engine.set_state(&state);
+            *state = s;
+            engine.set_state(state);
             let mut outputs_changed = false;
             if state.master.monitor.output_device_id != primary_req {
                 primary_req = state.master.monitor.output_device_id.clone();
-                // On failure keep playing on the current endpoint.
+                monitor_spec_dirty = true;
+                // On failure keep playing on the current endpoint; BackgroundMonitor reattaches when ready.
                 if let Ok((p, e)) = open_primary(
                     &ctx.enumerator,
                     primary_req.as_deref(),
@@ -2618,33 +3211,29 @@ fn run_stream(
                     &ctx.format,
                     buffer_hns,
                 ) {
-                    outputs_changed = p.device_id != ctx.primary_id;
-                    ctx.primary_id = p.device_id.clone();
-                    telemetry.set_primary(p.wire_format.label(), p.exclusive);
-                    let want_cap = p.buffer_size_frames.max(frames) * 8;
-                    if primary_byte_buf.capacity() < want_cap {
-                        primary_byte_buf.reserve(want_cap - primary_byte_buf.capacity());
+                    if p.device_id != ctx.primary_id {
+                        outputs_changed = true;
+                        install_primary(
+                            p,
+                            e,
+                            &mut primary,
+                            &mut event,
+                            &mut ctx,
+                            &mut primary_byte_buf,
+                            &mut consecutive_timeouts,
+                            &mut primary_crossfader,
+                        );
                     }
-                    primary = p;
-                    event = e;
                 }
             }
-            let next_output_ids = collect_all_output_device_ids(&state, &ctx.primary_id);
+            let next_output_ids = collect_all_output_device_ids(state, &ctx.primary_id);
             if next_output_ids != ctx.output_ids {
                 ctx.output_ids = next_output_ids;
                 outputs_changed = true;
             }
             if outputs_changed {
                 // Never keep a stale System strategy or a loopback of any active AudLink output.
-                for slot in slots
-                    .iter_mut()
-                    .filter(|s| rebind_on_outputs_change(&s.source, &ctx.output_ids))
-                {
-                    slot.stream = None;
-                    slot.pid = None;
-                    slot.bound_default_render_id = None;
-                    slot.queue.clear();
-                }
+                release_affected_captures(&mut slots, &ctx.output_ids);
             }
             let any_source_changed = slots.iter().enumerate().any(|(i, slot)| {
                 let want = state
@@ -2654,13 +3243,13 @@ fn run_stream(
                 slot.source != *want
             });
             if (any_source_changed || outputs_changed)
-                && rebind_captures(&mut slots, &state, &ctx, outputs_changed, None)
+                && rebind_captures(&mut slots, state, &ctx, outputs_changed, None, queue_cap)
             {
                 monitor_spec_dirty = true;
             }
             let prev_out_len = outputs.len();
             let prev_unresolved = outputs.iter().filter(|o| o.stream.is_none()).count();
-            rebind_outputs(&mut outputs, &state, &ctx, telemetry, false);
+            rebind_outputs(&mut outputs, state, &ctx, telemetry, false);
             if outputs_changed
                 || outputs.len() != prev_out_len
                 || outputs.iter().filter(|o| o.stream.is_none()).count() != prev_unresolved
@@ -2670,21 +3259,53 @@ fn run_stream(
         }
         // Lock-free poll for off-thread probe alerts (only arrives when something actually changed).
         if let Some(probe) = bg_monitor.as_mut().and_then(BackgroundMonitor::pop_latest) {
-            if probe.rebind_captures
-                && rebind_captures(
-                    &mut slots,
-                    &state,
-                    &ctx,
-                    true,
-                    Some((&probe.procs, probe.default_render_id.as_deref())),
-                )
+            let mut force_rebind_captures = probe.rebind_captures;
+            let mut force_rebind_outputs = probe.rebind_outputs;
+            if probe.rebind_primary {
+                if let Ok((p, e)) = open_primary(
+                    &ctx.enumerator,
+                    primary_req.as_deref(),
+                    config,
+                    &ctx.format,
+                    buffer_hns,
+                ) {
+                    if p.device_id != ctx.primary_id {
+                        install_primary(
+                            p,
+                            e,
+                            &mut primary,
+                            &mut event,
+                            &mut ctx,
+                            &mut primary_byte_buf,
+                            &mut consecutive_timeouts,
+                            &mut primary_crossfader,
+                        );
+                        ctx.output_ids = collect_all_output_device_ids(state, &ctx.primary_id);
+                        release_affected_captures(&mut slots, &ctx.output_ids);
+                        force_rebind_captures = true;
+                        force_rebind_outputs = true;
+                        monitor_spec_dirty = true;
+                    }
+                }
+            }
+            let prefetched =
+                if probe.rebind_captures && (!probe.rebind_primary || !probe.procs.is_empty()) {
+                    Some((probe.procs.as_slice(), probe.default_render_id.as_deref()))
+                } else {
+                    None
+                };
+            if force_rebind_captures
+                && rebind_captures(&mut slots, state, &ctx, true, prefetched, queue_cap)
             {
                 monitor_spec_dirty = true;
             }
-            if probe.rebind_outputs {
+            if force_rebind_outputs {
+                let prev_len = outputs.len();
                 let before = outputs.iter().filter(|o| o.stream.is_none()).count();
-                rebind_outputs(&mut outputs, &state, &ctx, telemetry, true);
-                if outputs.iter().filter(|o| o.stream.is_none()).count() != before {
+                rebind_outputs(&mut outputs, state, &ctx, telemetry, true);
+                if outputs.len() != prev_len
+                    || outputs.iter().filter(|o| o.stream.is_none()).count() != before
+                {
                     monitor_spec_dirty = true;
                 }
             }
@@ -2709,18 +3330,30 @@ fn run_stream(
         drain_captures(&mut slots, &mut monitor_spec_dirty);
         if monitor_spec_dirty {
             if let Some(mon) = bg_monitor.as_ref() {
-                mon.update_spec(&slots, &ctx.output_ids, &outputs);
+                mon.update_spec(
+                    &slots,
+                    &ctx.output_ids,
+                    &outputs,
+                    primary_req.as_deref(),
+                    &ctx.primary_id,
+                );
             }
             monitor_spec_dirty = false;
         }
 
         match event.wait_for_event(200) {
-            Ok(()) => {}
+            Ok(()) => {
+                consecutive_timeouts = 0;
+            }
             Err(wasapi::WasapiError::EventTimeout) => {
                 if stop.load(Ordering::SeqCst) {
                     break;
                 }
                 xrun.fetch_add(1, Ordering::Relaxed);
+                consecutive_timeouts = consecutive_timeouts.saturating_add(1);
+                if consecutive_timeouts >= HUNG_CLOCK_TIMEOUT_LIMIT {
+                    return Err("WASAPI render clock stalled".to_owned());
+                }
                 continue;
             }
             Err(e) => return Err(e.to_string()),
@@ -2734,10 +3367,24 @@ fn run_stream(
             .map_err(|e| e.to_string())? as usize;
         primary_byte_buf.clear();
         let mut written = 0usize;
-        let has_meter_subs = meter_tx.receiver_count() > 0;
+        let receiver_count = meter_tx.receiver_count();
+        let has_meter_subs =
+            receiver_count > 0 && !(ui_hidden.load(Ordering::Relaxed) && receiver_count <= 1);
+        let is_eco = eco_mode.load(Ordering::Relaxed);
+        let active_publish_interval = if is_eco {
+            eco_publish_interval
+        } else {
+            publish_interval_samples
+        };
         // 75% overlapping Hann FFT (512-sample hop on 2048-pt FFT = 10.7 ms @ 48 kHz) eliminates
-        // window-edge amplitude modulation flicker.
-        let spectrum_hop = has_meter_subs.then_some(512);
+        // window-edge amplitude modulation flicker; Eco Mode drops to 2048-pt only for selected channel.
+        let spectrum_hop = if !has_meter_subs {
+            None
+        } else if is_eco {
+            state.selected_spectrum_channel.map(|_| 2048)
+        } else {
+            Some(512)
+        };
         while written < available {
             if stop.load(Ordering::SeqCst) {
                 break;
@@ -2745,6 +3392,11 @@ fn run_stream(
             let n = (available - written).min(frames);
             let channel_count = state.channels.len().min(MAX_CHANNELS);
             for (i, slot) in slots.iter_mut().enumerate().take(channel_count) {
+                if slot.stream.is_none() && slot.queue.is_settled_silent() {
+                    input_l[i][..n].fill(0.0);
+                    input_r[i][..n].fill(0.0);
+                    continue;
+                }
                 let low_lat = state
                     .channels
                     .get(i)
@@ -2766,7 +3418,7 @@ fn run_stream(
             let inputs: [(&[f32], &[f32]); MAX_CHANNELS] =
                 std::array::from_fn(|i| (&input_l[i][..n], &input_r[i][..n]));
             publish_samples += n;
-            let publish_now = has_meter_subs && publish_samples >= publish_interval_samples;
+            let publish_now = has_meter_subs && publish_samples >= active_publish_interval;
             if publish_now {
                 publish_samples = 0;
             }
@@ -2795,11 +3447,13 @@ fn run_stream(
                 slot_meta[k] = (o.source, o.is_virtual);
             }
             let primary_feed = resolve_listening_routing_into(
-                &state,
+                state,
                 &ctx.primary_id,
                 &slot_meta[..slot_count],
                 &mut secondary_feeds[..slot_count],
             );
+            let audition_target = state.master.effective_audition_target(&state.custom_mixes);
+            let audition_target_switched = audition_target != primary_crossfader.prev_target;
             for (idx, o) in outputs.iter_mut().enumerate() {
                 let Some(stream) = o.stream.as_mut() else {
                     continue;
@@ -2808,6 +3462,14 @@ fn run_stream(
                     .get(idx)
                     .copied()
                     .unwrap_or(SecondaryFeed::Silent);
+                if o.last_feed != feed
+                    || (feed == SecondaryFeed::OwnSource && o.last_source != o.source)
+                    || (feed == SecondaryFeed::Audition && audition_target_switched)
+                {
+                    stream.pacer.trigger_crossfade(64);
+                    o.last_feed = feed;
+                    o.last_source = o.source;
+                }
                 let (l, r) = match feed {
                     SecondaryFeed::Silent => (&silent_buf[..n], &silent_buf[..n]),
                     SecondaryFeed::Audition => engine.audition_output(),
@@ -2832,37 +3494,34 @@ fn run_stream(
                     .is_err()
                 {
                     o.stream = None;
+                    o.last_feed = SecondaryFeed::Silent;
                     monitor_spec_dirty = true;
                 }
             }
             match primary_feed {
                 PrimaryFeed::Audition => {
                     engine.audition_into(&mut out_l[..n], &mut out_r[..n]);
-                    interleave_format_append(
-                        &mut primary_byte_buf,
-                        &out_l[..n],
-                        &out_r[..n],
-                        primary.wire_format,
-                    );
                 }
                 PrimaryFeed::OwnMonitor => {
                     // `out_l`/`out_r` already carries A1 (`My Mix`) from `engine.process_block_into`.
-                    interleave_format_append(
-                        &mut primary_byte_buf,
-                        &out_l[..n],
-                        &out_r[..n],
-                        primary.wire_format,
-                    );
                 }
                 PrimaryFeed::Silent => {
-                    interleave_format_append(
-                        &mut primary_byte_buf,
-                        &silent_buf[..n],
-                        &silent_buf[..n],
-                        primary.wire_format,
-                    );
+                    out_l[..n].fill(0.0);
+                    out_r[..n].fill(0.0);
                 }
             }
+            primary_crossfader.apply_in_place(
+                primary_feed,
+                audition_target,
+                &mut out_l[..n],
+                &mut out_r[..n],
+            );
+            interleave_format_append(
+                &mut primary_byte_buf,
+                &out_l[..n],
+                &out_r[..n],
+                primary.wire_format,
+            );
             written += n;
 
             if publish_now {
@@ -2884,7 +3543,13 @@ fn run_stream(
         }
         if monitor_spec_dirty {
             if let Some(mon) = bg_monitor.as_ref() {
-                mon.update_spec(&slots, &ctx.output_ids, &outputs);
+                mon.update_spec(
+                    &slots,
+                    &ctx.output_ids,
+                    &outputs,
+                    primary_req.as_deref(),
+                    &ctx.primary_id,
+                );
             }
         }
     }
@@ -3333,18 +3998,47 @@ mod tests {
             )
         );
 
-        // 6. Voicemeeter mode (`dual_output_mirror_audition == false`): every output plays independently.
+        // 6. Voicemeeter mode (`dual_output_mirror_audition == false`): every output plays independently
+        //    on its own bus (`PrimaryFeed::OwnMonitor`), never bleeding stale Wave Link audition state.
+        state.master.audition_mode = AuditionMode::Stream;
+        state.master.audition_custom_mix_id = Some(micfx_id);
         state.master.dual_output_mirror_audition = false;
         assert_eq!(
             resolve_listening_routing(&state, "speakers", &slots),
             (
-                PrimaryFeed::Audition,
+                PrimaryFeed::OwnMonitor,
                 vec![
                     SecondaryFeed::OwnSource,
                     SecondaryFeed::OwnSource,
                     SecondaryFeed::OwnSource,
                 ]
             )
+        );
+    }
+
+    #[test]
+    fn secondary_targets_ignores_stale_audition_in_voicemeeter_mode() {
+        use crate::domain::models::{AuditionMode, CustomMixState};
+
+        let mut state = MixerState::empty();
+        state.master.dual_output_mirror_audition = false;
+        state.master.a2.output_device_id = Some("speakers".into());
+        state.master.stream.output_device_id = Some("speakers".into());
+        let mix_id = MixId::new_v4();
+        state.custom_mixes.push(CustomMixState {
+            id: mix_id,
+            name: "Karaoke".into(),
+            kind: MixKind::Hardware,
+            output_device_id: Some("speakers".into()),
+            gain_db: 0.0,
+            muted: false,
+            color_accent: "#F97316".into(),
+        });
+        state.master.audition_mode = AuditionMode::Stream;
+        state.master.audition_custom_mix_id = Some(mix_id);
+        assert_eq!(
+            secondary_targets(&state, "focusrite"),
+            vec![(OutputSource::Bus(BananaBus::A2), "speakers".to_owned())]
         );
     }
 
@@ -3661,5 +4355,375 @@ mod tests {
             "ASRC drift compensation must stabilize queue well below overflow_limit (got {})",
             q.l.len()
         );
+    }
+
+    #[test]
+    fn capture_plan_deduplicates_loopback_devices_and_prevents_retry_spin() {
+        use crate::domain::models::AudioSource;
+        use CaptureDecision::*;
+
+        let outputs = std::collections::HashSet::from(["render-a1".to_owned()]);
+        let loopback_a = AudioSource::LoopbackDevice {
+            device_id: "vm-vaio".into(),
+        };
+        let loopback_b = AudioSource::LoopbackDevice {
+            device_id: "vm-aux".into(),
+        };
+
+        let plan = resolve_capture_plan(
+            &[
+                loopback_a.clone(),
+                loopback_a.clone(),
+                loopback_a.clone(),
+                loopback_b.clone(),
+            ],
+            Some("speakers"),
+            &outputs,
+        );
+        assert_eq!(
+            plan,
+            vec![Allow, SuppressedDuplicate, SuppressedDuplicate, Allow]
+        );
+        assert!(slot_is_unresolved(false, &loopback_a, false));
+        assert!(!slot_is_unresolved(false, &loopback_a, true));
+
+        #[cfg(windows)]
+        {
+            let suppressed_slot = CaptureSlot {
+                source: loopback_a.clone(),
+                stream: None,
+                pid: None,
+                bound_default_render_id: None,
+                suppressed_duplicate: true,
+                queue: JitterQueue::with_capacity(64),
+            };
+            assert!(!suppressed_slot.unresolved());
+            let active_slot = CaptureSlot {
+                source: loopback_a,
+                stream: None,
+                pid: None,
+                bound_default_render_id: None,
+                suppressed_duplicate: false,
+                queue: JitterQueue::with_capacity(64),
+            };
+            assert!(active_slot.unresolved());
+        }
+    }
+
+    #[test]
+    fn capture_plan_deduplicates_system_loopback_and_shared_default_endpoint() {
+        use crate::domain::models::AudioSource;
+        use CaptureDecision::*;
+
+        let outputs = std::collections::HashSet::from(["render-a1".to_owned()]);
+        let default_loop = AudioSource::LoopbackDevice {
+            device_id: "sys-sink".into(),
+        };
+        let other_loop = AudioSource::LoopbackDevice {
+            device_id: "aux-sink".into(),
+        };
+
+        // Duplicate DefaultSystemLoopback under DefaultEndpointLoopback & ExcludeSelfProcessLoopback.
+        assert_eq!(
+            resolve_capture_plan(
+                &[
+                    AudioSource::DefaultSystemLoopback,
+                    AudioSource::DefaultSystemLoopback
+                ],
+                Some("sys-sink"),
+                &outputs,
+            ),
+            vec![Allow, SuppressedDuplicate]
+        );
+        assert_eq!(
+            resolve_capture_plan(
+                &[
+                    AudioSource::DefaultSystemLoopback,
+                    AudioSource::DefaultSystemLoopback
+                ],
+                Some("render-a1"),
+                &outputs,
+            ),
+            vec![Allow, SuppressedDuplicate]
+        );
+
+        // DefaultSystemLoopback first -> LoopbackDevice on the same default endpoint is suppressed.
+        assert_eq!(
+            resolve_capture_plan(
+                &[
+                    AudioSource::DefaultSystemLoopback,
+                    default_loop.clone(),
+                    other_loop.clone(),
+                ],
+                Some("sys-sink"),
+                &outputs,
+            ),
+            vec![Allow, SuppressedDuplicate, Allow]
+        );
+
+        // LoopbackDevice on default endpoint first -> DefaultSystemLoopback is suppressed.
+        assert_eq!(
+            resolve_capture_plan(
+                &[default_loop, AudioSource::DefaultSystemLoopback, other_loop,],
+                Some("sys-sink"),
+                &outputs,
+            ),
+            vec![Allow, SuppressedDuplicate, Allow]
+        );
+    }
+
+    #[test]
+    fn capture_plan_deduplicates_app_stems_and_refuses_active_output_loopback() {
+        use crate::domain::models::AudioSource;
+        use CaptureDecision::*;
+
+        let outputs = std::collections::HashSet::from(["render-a1".to_owned(), "obs-b1".into()]);
+        let app = |name: &str| AudioSource::Application {
+            process_name: name.into(),
+            pid: None,
+            isolated_device_id: None,
+            isolated_device_name: None,
+        };
+
+        assert_eq!(
+            resolve_capture_plan(
+                &[
+                    app("Spotify.exe"),
+                    app("spotify"),
+                    app("SPOTIFY.EXE"),
+                    app("Discord.exe"),
+                ],
+                Some("sys-sink"),
+                &outputs,
+            ),
+            vec![Allow, SuppressedDuplicate, SuppressedDuplicate, Allow]
+        );
+
+        let output_loop = AudioSource::LoopbackDevice {
+            device_id: "obs-b1".into(),
+        };
+        assert_eq!(
+            resolve_capture_plan(
+                std::slice::from_ref(&output_loop),
+                Some("sys-sink"),
+                &outputs
+            ),
+            vec![RefusedOutputLoopback]
+        );
+        assert!(!slot_is_unresolved(false, &output_loop, true));
+    }
+
+    #[test]
+    fn secondary_pacer_crossfades_cleanly_to_and_from_silent() {
+        let buf = 2_048;
+        let block = 256;
+        let target = secondary_target_padding(48_000, block, buf);
+        let mut pacer = SecondaryPacer::new();
+        let mut out_l = Vec::with_capacity(2_048);
+        let mut out_r = Vec::with_capacity(2_048);
+
+        let sine: Vec<f32> = (0..block)
+            .map(|k| (2.0 * std::f32::consts::PI * 1_500.0 * (k + 9) as f32 / 48_000.0).sin() * 0.6)
+            .collect();
+        pacer.pace_block(
+            &sine, &sine, target, buf, target, true, &mut out_l, &mut out_r,
+        );
+        assert_eq!(out_l, sine);
+        let mut prev = *out_l.last().unwrap();
+        assert!(prev.abs() > 0.3);
+
+        // Switch to silence with 64-sample crossfade: smooth ramp with zero pop, exact 0.0 after.
+        let silence = vec![0.0f32; block];
+        pacer.trigger_crossfade(64);
+        pacer.pace_block(
+            &silence, &silence, target, buf, target, true, &mut out_l, &mut out_r,
+        );
+        assert_eq!(out_l.len(), block);
+        let max_fade_step = prev.abs() / 64.0 + 1e-4;
+        for &s in &out_l[..64] {
+            assert!(
+                (s - prev).abs() <= max_fade_step,
+                "fade-to-silent step click: {prev} -> {s}"
+            );
+            prev = s;
+        }
+        assert!(out_l[64..].iter().all(|&s| s == 0.0));
+
+        // Switch back from silence to a peak-starting cosine wave: smooth ramp up, exact steady state.
+        let cosine: Vec<f32> = (0..block)
+            .map(|k| (2.0 * std::f32::consts::PI * 1_500.0 * k as f32 / 48_000.0).cos() * 0.6)
+            .collect();
+        pacer.trigger_crossfade(64);
+        pacer.pace_block(
+            &cosine, &cosine, target, buf, target, true, &mut out_l, &mut out_r,
+        );
+        assert_eq!(out_l.len(), block);
+        assert_eq!(out_l[0], 0.0);
+        prev = 0.0;
+        let max_cos_step =
+            0.6 * (2.0 * std::f32::consts::PI * 1_500.0 / 48_000.0) + (0.6 / 64.0) + 1e-3;
+        for &s in &out_l {
+            assert!(
+                (s - prev).abs() <= max_cos_step,
+                "fade-from-silent step click: {prev} -> {s}"
+            );
+            prev = s;
+        }
+        assert_eq!(&out_l[64..], &cosine[64..]);
+
+        // NaN/Inf cursor guard resets cleanly to finite output.
+        pacer.read_pos = f64::NAN;
+        pacer.step = f64::INFINITY;
+        pacer.pace_block(
+            &cosine, &cosine, target, buf, target, true, &mut out_l, &mut out_r,
+        );
+        assert!(!out_l.is_empty() && out_l.iter().all(|s| s.is_finite()));
+    }
+
+    #[test]
+    fn primary_crossfader_ramps_smoothly_on_feed_or_target_switch() {
+        let mut xf = PrimaryCrossfader::new();
+        let mut l = vec![0.8f32; 128];
+        let mut r = vec![-0.8f32; 128];
+
+        // Prime initial steady state on Monitor audition.
+        xf.apply_in_place(
+            PrimaryFeed::Audition,
+            AuditionTarget::Monitor,
+            &mut l,
+            &mut r,
+        );
+        assert!(l[64..].iter().all(|&s| (s - 0.8).abs() < 1e-6));
+
+        // Switch AuditionTarget -> Stream with inverted polarity (-0.8 / +0.8): smooth 64-sample ramp.
+        l.fill(-0.8);
+        r.fill(0.8);
+        xf.apply_in_place(
+            PrimaryFeed::Audition,
+            AuditionTarget::Stream,
+            &mut l,
+            &mut r,
+        );
+        assert!((l[0] - 0.8).abs() < 1e-6);
+        assert!((r[0] + 0.8).abs() < 1e-6);
+        let mut prev_l = l[0];
+        for &s in &l[1..64] {
+            assert!((s - prev_l).abs() <= (1.6 / 64.0) + 1e-4);
+            assert!(s <= prev_l);
+            prev_l = s;
+        }
+        assert!(l[64..].iter().all(|&s| (s + 0.8).abs() < 1e-6));
+        assert!(r[64..].iter().all(|&s| (s - 0.8).abs() < 1e-6));
+
+        // Switch PrimaryFeed -> Silent: ramps smoothly to 0.0.
+        l.fill(0.0);
+        r.fill(0.0);
+        xf.apply_in_place(PrimaryFeed::Silent, AuditionTarget::Stream, &mut l, &mut r);
+        assert!((l[0] + 0.8).abs() < 1e-6);
+        assert!(l[64..].iter().all(|&s| s == 0.0));
+
+        // Switch PrimaryFeed -> OwnMonitor: ramps smoothly from 0.0 to 0.5.
+        l.fill(0.5);
+        r.fill(0.5);
+        xf.apply_in_place(
+            PrimaryFeed::OwnMonitor,
+            AuditionTarget::Stream,
+            &mut l,
+            &mut r,
+        );
+        assert_eq!(l[0], 0.0);
+        assert!(l[32] > 0.2 && l[32] < 0.3);
+        assert!(l[64..].iter().all(|&s| (s - 0.5).abs() < 1e-6));
+    }
+
+    #[test]
+    fn jitter_queue_lazy_alloc_release_and_settled_silent() {
+        let mut q = JitterQueue::empty();
+        assert_eq!(q.l.capacity(), 0);
+        assert_eq!(q.r.capacity(), 0);
+        assert!(q.is_settled_silent());
+
+        q.ensure_capacity(512);
+        assert!(q.l.capacity() >= 512);
+        assert!(q.r.capacity() >= 512);
+        assert!(q.is_settled_silent());
+
+        for _ in 0..64 {
+            q.l.push_back(0.5);
+            q.r.push_back(0.5);
+        }
+        assert!(!q.is_settled_silent());
+
+        let mut out_l = [0.0f32; 32];
+        let mut out_r = [0.0f32; 32];
+        q.pop_into(&mut out_l, &mut out_r, 64);
+        assert!(!q.is_settled_silent());
+
+        q.release();
+        assert_eq!(q.l.capacity(), 0);
+        assert_eq!(q.r.capacity(), 0);
+        assert!(q.is_settled_silent());
+    }
+
+    #[test]
+    fn supervisor_backoff_progression_and_instant_stop_wakeup() {
+        assert_eq!(HUNG_CLOCK_TIMEOUT_LIMIT, 15);
+        assert_eq!(next_reconnect_backoff_ms(250), 500);
+        assert_eq!(next_reconnect_backoff_ms(500), 1_000);
+        assert_eq!(next_reconnect_backoff_ms(1_000), 2_000);
+        assert_eq!(next_reconnect_backoff_ms(2_000), 2_000);
+
+        let backend = WasapiAudioBackend::new();
+        assert_eq!(backend.reconnect_count(), 0);
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_notify = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+
+        assert!(!wait_backoff_or_stop(
+            &stop,
+            &stop_notify,
+            std::time::Duration::from_millis(10)
+        ));
+
+        // Immediate stop when already signaled returns in < 50ms even with a 5s duration.
+        {
+            let mut stopped = stop_notify.0.lock().unwrap();
+            *stopped = true;
+            stop_notify.1.notify_all();
+        }
+        let t_pre = std::time::Instant::now();
+        assert!(wait_backoff_or_stop(
+            &stop,
+            &stop_notify,
+            std::time::Duration::from_secs(5)
+        ));
+        assert!(t_pre.elapsed() < std::time::Duration::from_millis(50));
+
+        // Concurrent Condvar wakeup cancels a 5s backoff sleep promptly.
+        {
+            let mut stopped = stop_notify.0.lock().unwrap();
+            *stopped = false;
+        }
+        let stop2 = Arc::clone(&stop);
+        let notify2 = Arc::clone(&stop_notify);
+        let t_start = std::time::Instant::now();
+        let wake_thread = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            stop2.store(true, Ordering::SeqCst);
+            let mut stopped = notify2.0.lock().unwrap();
+            *stopped = true;
+            notify2.1.notify_all();
+        });
+        assert!(wait_backoff_or_stop(
+            &stop,
+            &stop_notify,
+            std::time::Duration::from_secs(5)
+        ));
+        assert!(
+            t_start.elapsed() < std::time::Duration::from_millis(250),
+            "expected prompt condvar wakeup, elapsed {:?}",
+            t_start.elapsed()
+        );
+        wake_thread.join().unwrap();
     }
 }

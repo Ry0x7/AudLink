@@ -132,7 +132,7 @@ impl CaptureStream {
         let stride = self.channels * 4;
         let mut total = 0;
         while let Some(n) = self.capture.get_next_packet_size()?.filter(|&n| n > 0) {
-            let need = n as usize * stride;
+            let need = (n as usize).saturating_mul(stride);
             if self.bytes.len() < need {
                 self.bytes.resize(need, 0);
             }
@@ -144,11 +144,13 @@ impl CaptureStream {
                     out_l.push_back(0.0);
                     out_r.push_back(0.0);
                 }
+                total += got;
             } else {
                 let sample = |f: &[u8], at: usize| {
                     f32::from_le_bytes([f[at], f[at + 1], f[at + 2], f[at + 3]])
                 };
-                for frame in self.bytes[..got * stride].chunks_exact(stride) {
+                let safe_bytes = got.saturating_mul(stride).min(self.bytes.len());
+                for frame in self.bytes[..safe_bytes].chunks_exact(stride) {
                     let l = sample(frame, 0);
                     out_l.push_back(l);
                     out_r.push_back(if self.channels > 1 {
@@ -157,8 +159,8 @@ impl CaptureStream {
                         l
                     });
                 }
+                total += safe_bytes / stride;
             }
-            total += got;
         }
         if out_l.len() > self.max_queued_frames {
             let drop = out_l.len() - self.max_queued_frames / 2;

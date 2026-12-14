@@ -18,6 +18,7 @@ use tokio::sync::broadcast::error::RecvError;
 use tracing::warn;
 use uuid::Uuid;
 
+use crate::audio::app_discovery::process_stem;
 use crate::audio::app_routing::classify_virtual_sink;
 use crate::audio::soundboard::delete_recording as delete_recording_file;
 use crate::audio::{list_recordings, DEFAULT_RECORDINGS_DIR};
@@ -26,10 +27,11 @@ use crate::domain::models::{
     AudioAppInfo, AudioDeviceInfo, AudioDirection, AudioEngineConfig, AudioEngineStatus,
     AudioSource, AuditionMode, AuditionTarget, BananaBus, BusPatch, ChannelConfig, ChannelId,
     ChannelKind, ChannelPatch, ChannelState, CustomMixPatch, DspChainConfig, DualOutputMode,
-    InputChannelMode, IntellipanConfig, MixColumnId, MixId, MixKind, MixerEvent, MixerState,
-    OutputBus, PluginDescriptor, ProfileSummary, RecorderStatus, RecordingFileInfo,
-    RecordingSource, SoundPad, SpatialConfig, SpatialMode, SpatialPreset, VoicePreset, WavBitDepth,
-    MAX_GAIN_DB, MAX_INPUT_TRIM_DB, MIN_GAIN_DB, MIN_INPUT_TRIM_DB,
+    EndpointAppSession, InputChannelMode, IntellipanConfig, MixColumnId, MixId, MixKind,
+    MixerEvent, MixerSnapshot, MixerState, OutputBus, PluginDescriptor, ProfileSummary,
+    RecorderStatus, RecordingFileInfo, RecordingSource, SoundPad, SpatialConfig, SpatialMode,
+    SpatialPreset, VoicePreset, WavBitDepth, MAX_GAIN_DB, MAX_INPUT_TRIM_DB, MIN_GAIN_DB,
+    MIN_INPUT_TRIM_DB,
 };
 use crate::domain::ports::AudioBackend;
 use crate::domain::service::MixerService;
@@ -43,7 +45,10 @@ use crate::system::settings::{
     HOTKEY_MOD_SHIFT, HOTKEY_MOD_WIN,
 };
 use crate::system::startup::set_startup_enabled;
-use crate::system::state_store::{default_state_path, flush_mixer_state};
+use crate::system::state_store::{
+    default_state_path, flush_mixer_state, load_workspace_snapshot, save_workspace_snapshot,
+    MixerWorkspace,
+};
 use crate::system::updater::ReleaseInfo;
 use crate::system::voicemeeter::detect_voicemeeter_xml_paths;
 use crate::ui::components::app_avatar::{
@@ -158,6 +163,69 @@ pub(crate) fn gpui_modifiers_to_hotkey_mask(mods: &gpui::Modifiers) -> u32 {
     mask
 }
 
+/// True only while viewing the visible, non-mini Vertical Potato Mixer page.
+pub(crate) fn should_poll_potato_sessions(
+    voicemeeter_mode: bool,
+    active_page: NavPage,
+    mini_mode: bool,
+    ui_hidden: bool,
+    layout: MixerLayout,
+) -> bool {
+    voicemeeter_mode
+        && active_page == NavPage::Mixer
+        && !mini_mode
+        && !ui_hidden
+        && layout == MixerLayout::Vertical
+}
+
+/// Immediately updates cached per-app session volumes on the UI snapshot for zero-latency drags.
+pub(crate) fn apply_optimistic_session_volume(
+    sessions: &mut [EndpointAppSession],
+    endpoint_id: &str,
+    process_name: &str,
+    volume: f32,
+) -> bool {
+    if !volume.is_finite() {
+        return false;
+    }
+    let vol = volume.clamp(0.0, 1.0);
+    let target_stem = process_stem(process_name);
+    if target_stem.is_empty() {
+        return false;
+    }
+    let mut matched = false;
+    for s in sessions.iter_mut() {
+        if s.endpoint_id == endpoint_id && process_stem(&s.process_name) == target_stem {
+            s.volume = vol;
+            matched = true;
+        }
+    }
+    matched
+}
+
+/// Flips mute across matching cached endpoint sessions and returns the target mute state.
+pub(crate) fn toggle_optimistic_session_mute(
+    sessions: &mut [EndpointAppSession],
+    endpoint_id: &str,
+    process_name: &str,
+) -> Option<bool> {
+    let target_stem = process_stem(process_name);
+    if target_stem.is_empty() {
+        return None;
+    }
+    let current = sessions
+        .iter()
+        .find(|s| s.endpoint_id == endpoint_id && process_stem(&s.process_name) == target_stem)
+        .map(|s| s.muted)?;
+    let next = !current;
+    for s in sessions.iter_mut() {
+        if s.endpoint_id == endpoint_id && process_stem(&s.process_name) == target_stem {
+            s.muted = next;
+        }
+    }
+    Some(next)
+}
+
 /// Main GPUI studio console entity.
 /// Settings → App Updates state machine (one check per click / launch).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -198,6 +266,12 @@ pub struct MixerView {
     close_to_tray_flag: Rc<Cell<bool>>,
     hotkeys: Option<Arc<GlobalHotkeyManager>>,
     pub(crate) recording_hotkey: Option<HotkeyAction>,
+    window_hwnd: Rc<Cell<isize>>,
+    ui_shows_meters: Rc<Cell<bool>>,
+    eco_mode: Rc<Cell<bool>>,
+    ui_hidden: Rc<Cell<bool>>,
+    pub(crate) diagnostic_banner_dismissed: bool,
+    pub(crate) separating_apps: bool,
 
     // Dedicated scroll handles for horizontal channel deck, matrix view & isolated modals/lists
     pub(crate) channel_deck_scroll: ScrollHandle,
@@ -231,8 +305,11 @@ pub struct MixerView {
 
     // Running apps discovery (background executor)
     pub(crate) audio_apps: Vec<AudioAppInfo>,
+    pub(crate) endpoint_sessions: Vec<EndpointAppSession>,
     pub(crate) window_titles: HashMap<u32, String>,
     pub(crate) loading_apps: bool,
+    sessions_refresh_in_flight: bool,
+    sessions_mutation_epoch: u64,
     pub(crate) apps_nonce: u64,
 
     // Recorder & library
@@ -284,6 +361,7 @@ pub struct MixerView {
     pub(crate) focus_handle: FocusHandle,
     _event_task: Task<()>,
     _rec_task: Option<Task<()>>,
+    _sessions_task: Option<Task<()>>,
 }
 
 impl MixerView {
@@ -340,8 +418,20 @@ impl MixerView {
 
         let initial_palette =
             Palette::for_theme_and_accent(settings.effective_theme(), settings.accent_color);
-        let meter_store = cx.new(|_| MeterStore::new(meters, initial_palette));
+        let initial_hidden =
+            crate::ui::window_render_tier(window_hwnd.get()) == crate::ui::WindowRenderTier::Hidden;
+        let ui_shows_meters = Rc::new(Cell::new(onboarding.is_none()));
+        let eco_mode = Rc::new(Cell::new(settings.low_resource_mode));
+        let ui_hidden = Rc::new(Cell::new(initial_hidden));
+
+        let meter_store = cx.new(|_| {
+            let mut store = MeterStore::new(meters, initial_palette);
+            store.set_eco_mode(settings.low_resource_mode);
+            store.attach_telemetry_wake(service.clone(), window_hwnd.clone(), ui_hidden.clone());
+            store
+        });
         let meter_cache = MeterViewCache::new(meter_store.clone(), cx);
+        service.set_telemetry_power_mode(settings.low_resource_mode, initial_hidden);
 
         // Single zero-idle-poll listener awaiting domain broadcasts and active meter updates.
         // Incoming 60 Hz meter updates notify ONLY `meter_store` (mounted leaf meter & spectrum
@@ -349,7 +439,11 @@ impl MixerView {
         // rebuilds, zero hover/click flicker, and zero D3D11 frames when hidden or silent.
         let mut event_rx = service.subscribe_events();
         let mut meter_rx = service.subscribe_meters();
-        let hwnd_for_meters = window_hwnd;
+        let hwnd_for_meters = window_hwnd.clone();
+        let service_for_events = service.clone();
+        let ui_shows_meters_for_events = ui_shows_meters.clone();
+        let eco_mode_for_events = eco_mode.clone();
+        let ui_hidden_for_events = ui_hidden.clone();
         let event_task = cx.spawn(async move |this, cx| {
             let mut events_open = true;
             let mut meters_open = true;
@@ -362,11 +456,13 @@ impl MixerView {
                         let alive = match ev {
                             Ok(event) => this.update(cx, |view, cx| {
                                 view.apply_event(event);
+                                view.sync_sessions_poll_timer(cx);
                                 view.sync_meter_store(cx);
                                 cx.notify();
                             }).is_ok(),
                             Err(RecvError::Lagged(_)) => this.update(cx, |view, cx| {
                                 view.refresh_all();
+                                view.sync_sessions_poll_timer(cx);
                                 view.sync_meter_store(cx);
                                 cx.notify();
                             }).is_ok(),
@@ -385,14 +481,23 @@ impl MixerView {
                             continue;
                         }
                         let tier = crate::ui::window_render_tier(hwnd_for_meters.get());
-                        let min_interval = match tier {
-                            crate::ui::WindowRenderTier::Hidden => {
-                                // Drain the watch flag without waking GPUI / D3D11 at all.
-                                let _ = meter_rx.borrow_and_update();
-                                continue;
-                            }
-                            crate::ui::WindowRenderTier::Background => Duration::from_millis(48),
-                            crate::ui::WindowRenderTier::Foreground => Duration::from_millis(14),
+                        let eco = eco_mode_for_events.get();
+                        let is_hidden = tier == crate::ui::WindowRenderTier::Hidden;
+                        if is_hidden != ui_hidden_for_events.get() {
+                            ui_hidden_for_events.set(is_hidden);
+                            service_for_events.set_telemetry_power_mode(eco, is_hidden);
+                        }
+                        if is_hidden || !ui_shows_meters_for_events.get() {
+                            // Drain the watch flag without cloning MeterSnapshot or waking GPUI / D3D11.
+                            let _ = meter_rx.borrow_and_update();
+                            continue;
+                        }
+                        let min_interval = match (eco, tier) {
+                            (true, crate::ui::WindowRenderTier::Background) => Duration::from_millis(150),
+                            (true, crate::ui::WindowRenderTier::Foreground) => Duration::from_millis(66),
+                            (false, crate::ui::WindowRenderTier::Background) => Duration::from_millis(48),
+                            (false, crate::ui::WindowRenderTier::Foreground) => Duration::from_millis(14),
+                            (_, crate::ui::WindowRenderTier::Hidden) => unreachable!(),
                         };
                         if last_meter_notify.elapsed() < min_interval {
                             let is_silent = {
@@ -418,6 +523,10 @@ impl MixerView {
                         let snapshot = meter_rx.borrow_and_update().clone();
                         last_meter_notify = std::time::Instant::now();
                         let alive = this.update(cx, |view, cx| {
+                            if view.should_poll_endpoint_sessions() && view._sessions_task.is_none() {
+                                view.refresh_endpoint_sessions(cx);
+                                view.sync_sessions_poll_timer(cx);
+                            }
                             let visible = view.shows_meters();
                             view.meter_store.update(cx, |store, cx| {
                                 store.update_snapshot(snapshot);
@@ -458,6 +567,12 @@ impl MixerView {
             close_to_tray_flag,
             hotkeys,
             recording_hotkey: None,
+            window_hwnd,
+            ui_shows_meters,
+            eco_mode,
+            ui_hidden,
+            diagnostic_banner_dismissed: false,
+            separating_apps: false,
             channel_deck_scroll: ScrollHandle::new(),
             matrix_mix_scroll: ScrollHandle::new(),
             matrix_page_scroll: ScrollHandle::new(),
@@ -481,8 +596,11 @@ impl MixerView {
             source_picker_tab: SourcePickerTab::RunningApps,
             add_channel_tab: AddChannelTab::RunningApp,
             audio_apps: Vec::new(),
+            endpoint_sessions: Vec::new(),
             window_titles: HashMap::new(),
             loading_apps: false,
+            sessions_refresh_in_flight: false,
+            sessions_mutation_epoch: 0,
             apps_nonce: 0,
             record_source: recorder.source,
             record_bit_depth: recorder.bit_depth,
@@ -523,6 +641,7 @@ impl MixerView {
             focus_handle: cx.focus_handle(),
             _event_task: event_task,
             _rec_task: None,
+            _sessions_task: None,
         };
         if let Some(err) = startup_error.or(device_err) {
             view.push_toast(err, ToastKind::Error, cx);
@@ -533,11 +652,18 @@ impl MixerView {
         if view.settings.auto_update {
             view.check_for_updates(cx);
         }
+        view.sync_meter_visibility_flag();
+        if view.settings.auto_separate_apps_on_launch && view.onboarding.is_none() {
+            view.auto_separate_running_apps(cx);
+        }
+        view.refresh_endpoint_sessions(cx);
+        view.sync_sessions_poll_timer(cx);
         view.sync_meter_store(cx);
         view
     }
 
     pub fn focus_handle(&self) -> FocusHandle {
+        self.sync_telemetry_visibility();
         self.focus_handle.clone()
     }
 
@@ -671,6 +797,11 @@ impl MixerView {
                 NavPage::Mixer | NavPage::Settings => {}
             }
             self.sync_selected_spectrum_channel();
+            self.sync_meter_visibility_flag();
+            self.sync_sessions_poll_timer(cx);
+            if page == NavPage::Mixer && self.should_poll_endpoint_sessions() {
+                self.refresh_endpoint_sessions(cx);
+            }
             self.sync_meter_store(cx);
             cx.notify();
         }
@@ -718,11 +849,17 @@ impl MixerView {
             size(px(FULL_WINDOW_WIDTH_PX), px(FULL_WINDOW_HEIGHT_PX))
         };
         window.resize(target);
+        self.sync_meter_visibility_flag();
+        self.sync_sessions_poll_timer(cx);
         self.sync_meter_store(cx);
         cx.notify();
     }
 
     pub(crate) fn handle_minimize(&mut self, window: &mut Window, _cx: &mut Context<Self>) {
+        self.ui_hidden.set(true);
+        self._sessions_task = None;
+        self.service
+            .set_telemetry_power_mode(self.eco_mode.get(), true);
         if self.settings.minimize_to_tray && self.tray_available {
             crate::ui::hide_window_to_tray(window);
         } else {
@@ -732,6 +869,10 @@ impl MixerView {
 
     pub(crate) fn handle_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.settings.close_to_tray && self.tray_available {
+            self.ui_hidden.set(true);
+            self._sessions_task = None;
+            self.service
+                .set_telemetry_power_mode(self.eco_mode.get(), true);
             crate::ui::hide_window_to_tray(window);
         } else {
             cx.quit();
@@ -798,6 +939,17 @@ impl MixerView {
     /// profile (preserving the live mix in `"Before Voicemeeter Import"`), persists settings/state,
     /// and shows a summary toast. Extra A2/A3/B2/A4/A5/B3 buses import as Custom Mixes.
     pub(crate) fn import_voicemeeter_file(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let state_path = default_state_path();
+        if !self.state.master.voicemeeter_mode {
+            if let Err(err) = save_workspace_snapshot(
+                &state_path,
+                MixerWorkspace::WaveLink,
+                &self.state.to_snapshot(),
+            ) {
+                warn!("could not save Wave Link workspace before Voicemeeter import: {err}");
+            }
+            self.settings.wavelink_pro_mode = Some(self.settings.pro_mode);
+        }
         let service = self.service.clone();
         let bg = cx.background_executor().clone();
         cx.spawn(async move |this, cx| {
@@ -818,9 +970,22 @@ impl MixerView {
                 .await;
             let _ = this.update(cx, |view, cx| match result {
                 Ok(summary) => {
-                    view.sync_dual_output_to_service();
+                    let imported_snap = view.service.state_snapshot().to_snapshot();
+                    if let Err(err) = save_workspace_snapshot(
+                        &state_path,
+                        MixerWorkspace::Voicemeeter,
+                        &imported_snap,
+                    ) {
+                        warn!("could not save imported Voicemeeter workspace: {err}");
+                    }
+                    view.settings.voicemeeter_mode = true;
+                    if view.settings.effective_mixer_layout() == MixerLayout::Matrix {
+                        let target = view.settings.last_console_layout();
+                        view.settings.set_mixer_layout(target);
+                        view.page_nonce = view.page_nonce.wrapping_add(1);
+                    }
                     view.save_user_settings();
-                    flush_mixer_state(&view.service, &default_state_path());
+                    flush_mixer_state(&view.service, &state_path);
                     view.sync_from_service(cx);
                     // Re-seed an open Setup Wizard so Steps 1-2 show the imported devices
                     // instead of re-applying the pre-import defaults on finish.
@@ -833,6 +998,8 @@ impl MixerView {
                         );
                         wiz.step = prev.step;
                         wiz.select_path(prev.path);
+                        wiz.load_voicemeeter_potato = false;
+                        wiz.auto_separate_apps = prev.auto_separate_apps;
                         view.onboarding = Some(wiz);
                     }
                     let mut msg = if summary.unmatched_devices.is_empty() {
@@ -866,6 +1033,8 @@ impl MixerView {
                         );
                     }
                     view.push_toast(msg, ToastKind::Success, cx);
+                    view.refresh_endpoint_sessions(cx);
+                    view.sync_sessions_poll_timer(cx);
                 }
                 Err(err) => {
                     view.push_toast(
@@ -1028,6 +1197,7 @@ impl MixerView {
             }
             Err(err) => self.push_toast(err.to_string(), ToastKind::Error, cx),
         }
+        self.refresh_endpoint_sessions(cx);
         cx.notify();
     }
 
@@ -1057,6 +1227,8 @@ impl MixerView {
     /// leaf meter/capsule/spectrum views so slider drags, theme flips, and layout switches repaint
     /// in the same frame without touching `meter_store` inside `render()`.
     pub(crate) fn sync_meter_store(&self, cx: &mut Context<Self>) {
+        self.sync_meter_visibility_flag();
+        self.sync_telemetry_visibility();
         let p = self.palette();
         let master_accent = match self
             .state
@@ -1077,7 +1249,9 @@ impl MixerView {
             .active_effects_channel()
             .map(|c| parse_hex_color(&c.color_accent, p.accent))
             .unwrap_or(p.accent);
+        let eco = self.eco_mode.get();
         self.meter_store.update(cx, |store, cx| {
+            store.set_eco_mode(eco);
             store.sync_visuals(p, master_accent, eq_accent);
             cx.notify();
         });
@@ -1112,6 +1286,21 @@ impl MixerView {
                     self.active_page,
                     NavPage::Mixer | NavPage::Recorder | NavPage::Effects
                 ))
+    }
+
+    pub(crate) fn sync_meter_visibility_flag(&self) {
+        self.ui_shows_meters.set(self.shows_meters());
+    }
+
+    fn sync_telemetry_visibility(&self) {
+        if self.ui_hidden.get()
+            && crate::ui::window_render_tier(self.window_hwnd.get())
+                != crate::ui::WindowRenderTier::Hidden
+        {
+            self.ui_hidden.set(false);
+            self.service
+                .set_telemetry_power_mode(self.eco_mode.get(), false);
+        }
     }
 
     /// Resolves `self.record_source`, falling back to `Stream` if a targeted custom mix was deleted.
@@ -1175,6 +1364,148 @@ impl MixerView {
             });
         })
         .detach();
+    }
+
+    fn should_poll_endpoint_sessions(&self) -> bool {
+        should_poll_potato_sessions(
+            self.state.master.voicemeeter_mode,
+            self.active_page,
+            self.mini_mode,
+            self.ui_hidden.get(),
+            self.settings.effective_mixer_layout(),
+        )
+    }
+
+    pub(crate) fn refresh_endpoint_sessions(&mut self, cx: &mut Context<Self>) {
+        if self.sessions_refresh_in_flight {
+            return;
+        }
+        self.sessions_refresh_in_flight = true;
+        let epoch = self.sessions_mutation_epoch;
+
+        let service = self.service.clone();
+        let bg = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            let res = bg
+                .spawn(async move {
+                    let sessions = service.list_endpoint_app_sessions();
+                    if let Ok(ref list) = sessions {
+                        for s in list {
+                            let _ = render_image_for_process(&s.process_name, Some(s.pid));
+                        }
+                    }
+                    sessions
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.sessions_refresh_in_flight = false;
+                match res {
+                    Ok(sessions) => {
+                        if view.sessions_mutation_epoch == epoch
+                            && view.endpoint_sessions != sessions
+                        {
+                            view.endpoint_sessions = sessions;
+                            cx.notify();
+                        }
+                    }
+                    Err(err) => warn!("could not list endpoint app sessions: {err}"),
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn sync_sessions_poll_timer(&mut self, cx: &mut Context<Self>) {
+        if !self.should_poll_endpoint_sessions() {
+            self._sessions_task = None;
+            return;
+        }
+        if self._sessions_task.is_some() {
+            return;
+        }
+        self._sessions_task = Some(cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(Duration::from_secs(3)).await;
+            let keep_going = this
+                .update(cx, |view, cx| {
+                    if crate::ui::window_render_tier(view.window_hwnd.get())
+                        == crate::ui::WindowRenderTier::Hidden
+                    {
+                        view.ui_hidden.set(true);
+                    }
+                    if !view.should_poll_endpoint_sessions() {
+                        view._sessions_task = None;
+                        return false;
+                    }
+                    view.refresh_endpoint_sessions(cx);
+                    true
+                })
+                .unwrap_or(false);
+            if !keep_going {
+                break;
+            }
+        }));
+    }
+
+    pub(crate) fn set_app_session_volume(
+        &mut self,
+        endpoint_id: String,
+        process_name: String,
+        pid: Option<u32>,
+        volume: f32,
+        cx: &mut Context<Self>,
+    ) {
+        if !volume.is_finite() {
+            return;
+        }
+        let vol = volume.clamp(0.0, 1.0);
+        apply_optimistic_session_volume(
+            &mut self.endpoint_sessions,
+            &endpoint_id,
+            &process_name,
+            vol,
+        );
+        self.sessions_mutation_epoch = self.sessions_mutation_epoch.wrapping_add(1);
+        cx.notify();
+
+        let service = self.service.clone();
+        cx.background_executor()
+            .spawn(async move {
+                if let Err(err) =
+                    service.set_app_session_volume(&endpoint_id, &process_name, pid, vol)
+                {
+                    warn!("could not set app session volume: {err}");
+                }
+            })
+            .detach();
+    }
+
+    pub(crate) fn toggle_app_session_mute(
+        &mut self,
+        endpoint_id: String,
+        process_name: String,
+        pid: Option<u32>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(next_muted) = toggle_optimistic_session_mute(
+            &mut self.endpoint_sessions,
+            &endpoint_id,
+            &process_name,
+        ) else {
+            return;
+        };
+        self.sessions_mutation_epoch = self.sessions_mutation_epoch.wrapping_add(1);
+        cx.notify();
+
+        let service = self.service.clone();
+        cx.background_executor()
+            .spawn(async move {
+                if let Err(err) =
+                    service.set_app_session_mute(&endpoint_id, &process_name, pid, next_muted)
+                {
+                    warn!("could not toggle app session mute: {err}");
+                }
+            })
+            .detach();
     }
 
     pub(crate) fn scan_plugins_async(&mut self, cx: &mut Context<Self>) {
@@ -2523,8 +2854,12 @@ impl MixerView {
     }
 
     /// Keeps the live mixer's Dual Physical Output state (mirror flag, active mode, A2 device)
-    /// aligned with `UserSettings` across profile switches, studio resets, and Voicemeeter imports.
+    /// aligned with `UserSettings` across profile switches, studio resets, and Wave Link switches.
     fn sync_dual_output_to_service(&mut self) {
+        let live = self.service.state_snapshot();
+        if live.master.voicemeeter_mode {
+            return;
+        }
         let desired_a2 = self
             .settings
             .secondary_speakers_device_id
@@ -2532,7 +2867,6 @@ impl MixerView {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
-        let live = self.service.state_snapshot();
         let needs_sync = !live.master.dual_output_mirror_audition
             || live.master.dual_output_mode != self.settings.dual_output_mode
             || live.master.a2.output_device_id != desired_a2;
@@ -2572,17 +2906,408 @@ impl MixerView {
         self.commit(res, cx);
     }
 
+    pub(crate) fn switch_to_wavelink_workspace(&mut self, cx: &mut Context<Self>) {
+        let state_path = default_state_path();
+        if self.state.master.voicemeeter_mode {
+            if let Err(err) = save_workspace_snapshot(
+                &state_path,
+                MixerWorkspace::Voicemeeter,
+                &self.state.to_snapshot(),
+            ) {
+                warn!("could not save Voicemeeter workspace snapshot: {err}");
+            }
+            self.settings.voicemeeter_pro_mode = Some(self.settings.pro_mode);
+            let snap = resolve_wavelink_restore_snapshot(&state_path, &self.service);
+            if let Err(err) = self.service.replace_mixer_snapshot(snap, None) {
+                self.push_toast(err.to_string(), ToastKind::Error, cx);
+                return;
+            }
+            self.sync_dual_output_to_service();
+            let wl_pro = self.settings.wavelink_pro_mode.unwrap_or(false);
+            self.settings.pro_mode = wl_pro;
+            self.prefs.ui_mode = if wl_pro { UiMode::Pro } else { UiMode::Simple };
+            self.state = self.service.state_snapshot();
+        }
+        self.settings.voicemeeter_mode = false;
+        self.settings.set_mixer_layout(MixerLayout::Matrix);
+        self.matrix_page_scroll.set_offset(point(px(0.0), px(0.0)));
+        self.matrix_mix_scroll.set_offset(point(px(0.0), px(0.0)));
+        self.popover = None;
+        self.focused_field = None;
+        self.recording_hotkey = None;
+        self.page_nonce = self.page_nonce.wrapping_add(1);
+        self.ensure_valid_selection();
+        self.save_user_settings();
+        flush_mixer_state(&self.service, &state_path);
+        self.sync_sessions_poll_timer(cx);
+        self.sync_meter_store(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn switch_to_voicemeeter_workspace(&mut self, cx: &mut Context<Self>) {
+        let state_path = default_state_path();
+        if !self.state.master.voicemeeter_mode {
+            if let Err(err) = save_workspace_snapshot(
+                &state_path,
+                MixerWorkspace::WaveLink,
+                &self.state.to_snapshot(),
+            ) {
+                warn!("could not save Wave Link workspace snapshot: {err}");
+            }
+            self.settings.wavelink_pro_mode = Some(self.settings.pro_mode);
+            let loaded = match load_workspace_snapshot(&state_path, MixerWorkspace::Voicemeeter) {
+                Ok(found) => found,
+                Err(err) => {
+                    warn!("ignoring unreadable Voicemeeter workspace snapshot: {err}");
+                    None
+                }
+            };
+            if let Some(mut snap) = loaded {
+                snap.master.voicemeeter_mode = true;
+                snap.master.dual_output_mirror_audition = false;
+                if let Err(err) = self
+                    .service
+                    .replace_mixer_snapshot(snap, Some("Voicemeeter Potato".to_owned()))
+                {
+                    self.push_toast(err.to_string(), ToastKind::Error, cx);
+                    return;
+                }
+            } else {
+                match self.service.apply_voicemeeter_potato_preset() {
+                    Ok(next) => {
+                        if let Err(err) = save_workspace_snapshot(
+                            &state_path,
+                            MixerWorkspace::Voicemeeter,
+                            &next.to_snapshot(),
+                        ) {
+                            warn!("could not save initial Voicemeeter workspace snapshot: {err}");
+                        }
+                        self.profiles = self.service.list_profiles().unwrap_or_default();
+                    }
+                    Err(err) => {
+                        self.push_toast(err.to_string(), ToastKind::Error, cx);
+                        return;
+                    }
+                }
+            }
+            let vm_pro = self.settings.voicemeeter_pro_mode.unwrap_or(true);
+            self.settings.pro_mode = vm_pro;
+            self.prefs.ui_mode = if vm_pro { UiMode::Pro } else { UiMode::Simple };
+            self.state = self.service.state_snapshot();
+        }
+        self.settings.voicemeeter_mode = true;
+        if self.settings.effective_mixer_layout() == MixerLayout::Matrix {
+            let target = self.settings.last_console_layout();
+            self.settings.set_mixer_layout(target);
+        }
+        self.popover = None;
+        self.focused_field = None;
+        self.recording_hotkey = None;
+        self.page_nonce = self.page_nonce.wrapping_add(1);
+        self.ensure_valid_selection();
+        self.save_user_settings();
+        flush_mixer_state(&self.service, &state_path);
+        self.refresh_endpoint_sessions(cx);
+        self.sync_sessions_poll_timer(cx);
+        self.sync_meter_store(cx);
+        cx.notify();
+    }
+
     pub(crate) fn set_mixer_layout(&mut self, layout: MixerLayout, cx: &mut Context<Self>) {
-        if self.settings.effective_mixer_layout() != layout {
+        if layout == MixerLayout::Matrix {
+            self.switch_to_wavelink_workspace(cx);
+            return;
+        }
+        if self.settings.effective_mixer_layout() == MixerLayout::Matrix
+            && self.settings.voicemeeter_mode
+        {
             self.settings.set_mixer_layout(layout);
-            self.popover = None;
-            self.focused_field = None;
-            self.recording_hotkey = None;
-            self.page_nonce = self.page_nonce.wrapping_add(1);
-            self.ensure_valid_selection();
-            self.save_user_settings();
-            self.sync_meter_store(cx);
+            self.switch_to_voicemeeter_workspace(cx);
+            return;
+        }
+        if self.settings.effective_mixer_layout() == layout {
+            return;
+        }
+        self.settings.set_mixer_layout(layout);
+        self.popover = None;
+        self.focused_field = None;
+        self.recording_hotkey = None;
+        self.page_nonce = self.page_nonce.wrapping_add(1);
+        self.ensure_valid_selection();
+        self.save_user_settings();
+        self.sync_sessions_poll_timer(cx);
+        if self.should_poll_endpoint_sessions() {
+            self.refresh_endpoint_sessions(cx);
+        }
+        self.sync_meter_store(cx);
+        cx.notify();
+    }
+
+    /// Pure routing diagnostics snapshot (zero COM calls on the UI thread).
+    pub(crate) fn routing_diagnostics(&self) -> crate::domain::models::RoutingDiagnostics {
+        crate::domain::analyze_routing_diagnostics(&self.state, &self.devices)
+    }
+
+    pub(crate) fn dismiss_diagnostic_banner(&mut self, cx: &mut Context<Self>) {
+        if !self.diagnostic_banner_dismissed {
+            self.diagnostic_banner_dismissed = true;
             cx.notify();
+        }
+    }
+
+    pub(crate) fn auto_separate_running_apps(&mut self, cx: &mut Context<Self>) {
+        if self.separating_apps {
+            return;
+        }
+        self.separating_apps = true;
+        let prev_diag = self.routing_diagnostics();
+        cx.notify();
+
+        let service = self.service.clone();
+        let bg = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            let res = bg
+                .spawn(async move {
+                    let summary = service.auto_separate_apps().map_err(|e| e.to_string())?;
+                    let devices = service.list_devices().ok();
+                    Ok::<_, String>((summary, devices))
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.separating_apps = false;
+                match res {
+                    Ok((summary, devices)) => {
+                        if let Some(devs) = devices {
+                            view.devices = devs;
+                        }
+                        view.state = view.service.state_snapshot();
+                        view.ensure_valid_selection();
+                        view.sync_meter_store(cx);
+                        let next_diag = view.routing_diagnostics();
+                        if (
+                            next_diag.single_interface_mode,
+                            next_diag.system_isolated,
+                            next_diag.system_overlap_warning,
+                            next_diag.unisolated_app_channels.len(),
+                            next_diag.duplicate_loopback_channels.len(),
+                            next_diag.output_loopback_conflicts.len(),
+                        ) != (
+                            prev_diag.single_interface_mode,
+                            prev_diag.system_isolated,
+                            prev_diag.system_overlap_warning,
+                            prev_diag.unisolated_app_channels.len(),
+                            prev_diag.duplicate_loopback_channels.len(),
+                            prev_diag.output_loopback_conflicts.len(),
+                        ) {
+                            view.diagnostic_banner_dismissed = false;
+                        }
+                        flush_mixer_state(&view.service, &default_state_path());
+                        let total = summary.created_channels + summary.bound_existing_channels;
+                        let (msg, kind) = if total > 0 {
+                            let text =
+                                if summary.isolated_count > 0 && summary.unisolated_count == 0 {
+                                    format!(
+                                        "Separated {total} app{} · {} isolated",
+                                        if total == 1 { "" } else { "s" },
+                                        summary.isolated_count
+                                    )
+                                } else if summary.isolated_count > 0 {
+                                    format!(
+                                    "Separated {total} app{} · {} isolated, {} stream-safe off A1",
+                                    if total == 1 { "" } else { "s" },
+                                    summary.isolated_count,
+                                    summary.unisolated_count
+                                )
+                                } else {
+                                    format!(
+                                        "Separated {total} app{} (Stream-safe off A1)",
+                                        if total == 1 { "" } else { "s" }
+                                    )
+                                };
+                            (text, ToastKind::Success)
+                        } else if summary.skipped_already_bound > 0 {
+                            (
+                                "All running apps already separated".to_owned(),
+                                ToastKind::Info,
+                            )
+                        } else {
+                            (
+                                "No active audio apps found to separate".to_owned(),
+                                ToastKind::Info,
+                            )
+                        };
+                        view.push_toast(msg, kind, cx);
+                        view.refresh_endpoint_sessions(cx);
+                    }
+                    Err(err) => {
+                        view.push_toast(
+                            format!("Auto-separate failed: {err}"),
+                            ToastKind::Error,
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn apply_voicemeeter_potato_preset(&mut self, cx: &mut Context<Self>) {
+        let state_path = default_state_path();
+        if !self.state.master.voicemeeter_mode {
+            if let Err(err) = save_workspace_snapshot(
+                &state_path,
+                MixerWorkspace::WaveLink,
+                &self.state.to_snapshot(),
+            ) {
+                warn!("could not save Wave Link workspace before Potato preset: {err}");
+            }
+            self.settings.wavelink_pro_mode = Some(self.settings.pro_mode);
+        }
+        let service = self.service.clone();
+        let bg = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            let res = bg
+                .spawn(async move {
+                    service
+                        .apply_voicemeeter_potato_preset()
+                        .map_err(|e| e.to_string())
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| match res {
+                Ok(next) => {
+                    if let Err(err) = save_workspace_snapshot(
+                        &state_path,
+                        MixerWorkspace::Voicemeeter,
+                        &next.to_snapshot(),
+                    ) {
+                        warn!("could not save Voicemeeter workspace after Potato preset: {err}");
+                    }
+                    view.settings.voicemeeter_mode = true;
+                    view.settings.voicemeeter_pro_mode = Some(true);
+                    if view.settings.effective_mixer_layout() == MixerLayout::Matrix {
+                        let target = view.settings.last_console_layout();
+                        view.settings.set_mixer_layout(target);
+                        view.page_nonce = view.page_nonce.wrapping_add(1);
+                    }
+                    view.prefs.ui_mode = UiMode::Pro;
+                    view.settings.pro_mode = true;
+                    view.popover = None;
+                    view.focused_field = None;
+                    view.save_user_settings();
+                    flush_mixer_state(&view.service, &state_path);
+                    view.sync_from_service(cx);
+                    view.push_toast(
+                        "Voicemeeter Potato layout loaded (A1-A5 / B1-B3); previous mix backed up",
+                        ToastKind::Success,
+                        cx,
+                    );
+                    view.refresh_endpoint_sessions(cx);
+                    view.sync_sessions_poll_timer(cx);
+                }
+                Err(err) => {
+                    view.push_toast(
+                        format!("Voicemeeter Potato preset failed: {err}"),
+                        ToastKind::Error,
+                        cx,
+                    );
+                }
+            });
+        })
+        .detach();
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn set_voicemeeter_mode(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if enabled {
+            self.switch_to_voicemeeter_workspace(cx);
+        } else {
+            self.switch_to_wavelink_workspace(cx);
+        }
+        if self.state.master.voicemeeter_mode == enabled {
+            self.push_toast(
+                if enabled {
+                    "Voicemeeter Console Grouping enabled (independent A1-A5 / B1-B3 buses)"
+                } else {
+                    "Voicemeeter Console Grouping disabled"
+                },
+                ToastKind::Info,
+                cx,
+            );
+        }
+    }
+
+    pub(crate) fn set_auto_separate_apps_on_launch(
+        &mut self,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings.auto_separate_apps_on_launch = enabled;
+        self.save_user_settings();
+        cx.notify();
+    }
+
+    pub(crate) fn set_low_resource_mode(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.settings.low_resource_mode = enabled;
+        self.eco_mode.set(enabled);
+        self.service
+            .set_telemetry_power_mode(enabled, self.ui_hidden.get());
+        self.meter_store.update(cx, |store, cx| {
+            store.set_eco_mode(enabled);
+            cx.notify();
+        });
+        self.save_user_settings();
+        self.push_toast(
+            if enabled {
+                "Low-Resource / Eco Laptop Mode on · 15 Hz meters, spectrum FFT off"
+            } else {
+                "Low-Resource / Eco Laptop Mode off · full 60 Hz meters & spectrum"
+            },
+            ToastKind::Info,
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub(crate) fn fix_routing_overlap(&mut self, cx: &mut Context<Self>) {
+        let diag = self.routing_diagnostics();
+        let only_system_overlap = diag.system_overlap_warning
+            && diag.duplicate_loopback_channels.is_empty()
+            && diag.output_loopback_conflicts.is_empty();
+        if only_system_overlap {
+            if let (Some(sink_id), Some(sink_name)) = (
+                diag.recommended_system_sink_id,
+                diag.recommended_system_sink_name,
+            ) {
+                self.isolate_system_audio(sink_id, sink_name, cx);
+                return;
+            }
+        }
+        match self.service.fix_routing_conflicts() {
+            Ok(0) => {
+                self.push_toast("No active routing conflicts found", ToastKind::Info, cx);
+            }
+            Ok(fixes) => {
+                self.diagnostic_banner_dismissed = false;
+                flush_mixer_state(&self.service, &default_state_path());
+                self.sync_from_service(cx);
+                self.push_toast(
+                    format!(
+                        "Resolved {fixes} routing overlap{}",
+                        if fixes == 1 { "" } else { "s" }
+                    ),
+                    ToastKind::Success,
+                    cx,
+                );
+            }
+            Err(err) => {
+                self.push_toast(
+                    format!("Couldn't fix routing conflicts: {err}"),
+                    ToastKind::Error,
+                    cx,
+                );
+            }
         }
     }
 
@@ -2660,6 +3385,8 @@ impl MixerView {
     pub(crate) fn activate_profile(&mut self, name: &str, cx: &mut Context<Self>) {
         let res = self.service.activate_profile(name);
         if self.commit(res, cx).is_some() {
+            self.settings.voicemeeter_mode = self.state.master.voicemeeter_mode;
+            self.save_user_settings();
             self.sync_dual_output_to_service();
             self.profiles = self.service.list_profiles().unwrap_or_default();
             self.push_toast(format!("Switched to {name}"), ToastKind::Success, cx);
@@ -2681,6 +3408,8 @@ impl MixerView {
     pub(crate) fn reset_studio(&mut self, cx: &mut Context<Self>) {
         let res = self.service.reset_to_default_studio();
         if self.commit(res, cx).is_some() {
+            self.settings.voicemeeter_mode = self.state.master.voicemeeter_mode;
+            self.save_user_settings();
             self.sync_dual_output_to_service();
             self.push_toast("Studio defaults restored", ToastKind::Success, cx);
         }
@@ -2818,12 +3547,24 @@ impl MixerView {
         }
     }
 
+    #[allow(dead_code)]
     pub(crate) fn set_ui_mode(&mut self, mode: UiMode, cx: &mut Context<Self>) {
-        if self.prefs.ui_mode != mode {
+        let pro = mode == UiMode::Pro;
+        let changed = self.prefs.ui_mode != mode || self.settings.pro_mode != pro;
+        let slot = if self.state.master.voicemeeter_mode {
+            &mut self.settings.voicemeeter_pro_mode
+        } else {
+            &mut self.settings.wavelink_pro_mode
+        };
+        let slot_changed = *slot != Some(pro);
+        if changed || slot_changed {
             self.prefs.ui_mode = mode;
-            self.settings.pro_mode = mode == UiMode::Pro;
-            self.popover = None;
-            self.focused_field = None;
+            self.settings.pro_mode = pro;
+            *slot = Some(pro);
+            if changed {
+                self.popover = None;
+                self.focused_field = None;
+            }
             self.save_user_settings();
             self.sync_meter_store(cx);
             cx.notify();
@@ -3070,6 +3811,12 @@ impl MixerView {
         let needs_apps = matches!(kind, PopoverKind::ChannelSource(_) | PopoverKind::Add);
         self.focused_field = None;
         match &kind {
+            PopoverKind::ChannelSource(id) => {
+                self.source_picker_tab = self
+                    .channel(*id)
+                    .map(default_source_picker_tab)
+                    .unwrap_or(SourcePickerTab::RunningApps);
+            }
             PopoverKind::ChannelMenu(id) => {
                 self.rename_draft = self
                     .channel(*id)
@@ -3451,6 +4198,82 @@ impl MixerView {
     }
 }
 
+/// Resolves the Wave Link workspace snapshot to restore when leaving Voicemeeter,
+/// trying `workspace_wavelink.json`, backup profiles, and finally `MixerState::default_studio()`.
+pub fn resolve_wavelink_restore_snapshot(
+    state_path: &Path,
+    service: &MixerService,
+) -> MixerSnapshot {
+    let mut snap = match load_workspace_snapshot(state_path, MixerWorkspace::WaveLink) {
+        Ok(Some(snap)) => Some(snap),
+        Ok(None) => None,
+        Err(err) => {
+            warn!("ignoring unreadable Wave Link workspace snapshot: {err}");
+            None
+        }
+    }
+    .or_else(
+        || match service.find_profile_snapshot("Before Voicemeeter Potato") {
+            Ok(found) => found,
+            Err(err) => {
+                warn!("could not load Before Voicemeeter Potato backup profile: {err}");
+                None
+            }
+        },
+    )
+    .or_else(
+        || match service.find_profile_snapshot("Before Voicemeeter Import") {
+            Ok(found) => found,
+            Err(err) => {
+                warn!("could not load Before Voicemeeter Import backup profile: {err}");
+                None
+            }
+        },
+    )
+    .unwrap_or_else(|| MixerState::default_studio().to_snapshot());
+
+    snap.master.voicemeeter_mode = false;
+    snap.master.dual_output_mirror_audition = true;
+    snap.master.audition_custom_mix_id = None;
+    snap.master.audition_mode = AuditionMode::Monitor;
+    snap.master.monitor_output_mix = OutputBus::Monitor;
+    snap
+}
+
+/// Resolves the Voicemeeter workspace snapshot to restore, falling back to a fresh
+/// `voicemeeter_potato_preset` when `workspace_voicemeeter.json` is absent or unreadable.
+pub fn resolve_voicemeeter_restore_snapshot(
+    state_path: &Path,
+    _service: &MixerService,
+    devices: &[AudioDeviceInfo],
+) -> MixerSnapshot {
+    let mut snap = match load_workspace_snapshot(state_path, MixerWorkspace::Voicemeeter) {
+        Ok(Some(snap)) => Some(snap),
+        Ok(None) => None,
+        Err(err) => {
+            warn!("ignoring unreadable Voicemeeter workspace snapshot: {err}");
+            None
+        }
+    }
+    .unwrap_or_else(|| MixerState::voicemeeter_potato_preset(devices).to_snapshot());
+
+    snap.master.voicemeeter_mode = true;
+    snap.master.dual_output_mirror_audition = false;
+    snap
+}
+
+/// Picks the initial tab for the `ChannelSource` picker: hardware/blank Aux strips open on
+/// Audio Devices, while app/loopback channels open on Running Apps (Isolated).
+pub(crate) fn default_source_picker_tab(ch: &ChannelState) -> SourcePickerTab {
+    if crate::ui::pages::effects::is_hardware_input_channel(ch)
+        || (ch.kind == ChannelKind::Aux && matches!(ch.source, AudioSource::None))
+    {
+        SourcePickerTab::AudioDevices
+    } else {
+        SourcePickerTab::RunningApps
+    }
+}
+
 /// Moves `dragged` directly onto `target`'s index in `items`, shifting intervening elements
 /// smoothly (standard drag-and-drop list permutation). Returns `false` if no change occurred.
 pub(crate) fn reorder_slice_item<T: PartialEq>(
@@ -3760,5 +4583,395 @@ mod tests {
         // Dragging last item onto first shifts everything right.
         assert!(reorder_slice_item(&mut items, &4, &2));
         assert_eq!(items, vec![4, 2, 3, 1]);
+    }
+
+    fn make_test_service(initial: MixerState) -> MixerService {
+        MixerService::new(
+            initial,
+            Arc::new(crate::audio::MockAudioBackend::new()),
+            Arc::new(crate::storage::InMemoryProfileRepository::new()),
+        )
+        .expect("service starts")
+    }
+
+    #[test]
+    fn resolve_wavelink_snapshot_prefers_workspace_then_backups_and_enforces_master() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join("state.json");
+
+        // 1. Default studio fallback when neither workspace file nor backup profile exists.
+        let svc = make_test_service(MixerState::default_studio());
+        let fallback = resolve_wavelink_restore_snapshot(&state_path, &svc);
+        assert!(!fallback.master.voicemeeter_mode);
+        assert!(fallback.master.dual_output_mirror_audition);
+        assert_eq!(fallback.master.audition_custom_mix_id, None);
+        assert_eq!(fallback.master.audition_mode, AuditionMode::Monitor);
+        assert_eq!(fallback.master.monitor_output_mix, OutputBus::Monitor);
+
+        // 2. Falls back to "Before Voicemeeter Import" if "Before Voicemeeter Potato" is absent.
+        let mut before_import = MixerState::default_studio();
+        before_import.channels[0].monitor_gain_db = -8.0;
+        svc.replace_mixer_snapshot(before_import.to_snapshot(), None)
+            .unwrap();
+        svc.save_profile("Before Voicemeeter Import").unwrap();
+        assert_eq!(
+            resolve_wavelink_restore_snapshot(&state_path, &svc).channels[0].monitor_gain_db,
+            -8.0
+        );
+
+        // 3. Prefers "Before Voicemeeter Potato" over "Before Voicemeeter Import".
+        let mut before_potato = MixerState::default_studio();
+        before_potato.channels[0].monitor_gain_db = -4.5;
+        svc.replace_mixer_snapshot(before_potato.to_snapshot(), None)
+            .unwrap();
+        svc.save_profile("Before Voicemeeter Potato").unwrap();
+        assert_eq!(
+            resolve_wavelink_restore_snapshot(&state_path, &svc).channels[0].monitor_gain_db,
+            -4.5
+        );
+
+        // 4. Prefers `workspace_wavelink.json` over backup profiles and normalizes dirty master flags.
+        let mut saved_wl = MixerState::default_studio();
+        saved_wl.channels[0].monitor_gain_db = -2.25;
+        saved_wl.master.voicemeeter_mode = true;
+        saved_wl.master.dual_output_mirror_audition = false;
+        saved_wl.master.audition_mode = AuditionMode::Stream;
+        saved_wl.master.monitor_output_mix = OutputBus::Stream;
+        saved_wl.master.audition_custom_mix_id = Some(Uuid::new_v4());
+        save_workspace_snapshot(
+            &state_path,
+            MixerWorkspace::WaveLink,
+            &saved_wl.to_snapshot(),
+        )
+        .unwrap();
+
+        let resolved = resolve_wavelink_restore_snapshot(&state_path, &svc);
+        assert_eq!(resolved.channels[0].monitor_gain_db, -2.25);
+        assert!(!resolved.master.voicemeeter_mode);
+        assert!(resolved.master.dual_output_mirror_audition);
+        assert_eq!(resolved.master.audition_custom_mix_id, None);
+        assert_eq!(resolved.master.audition_mode, AuditionMode::Monitor);
+        assert_eq!(resolved.master.monitor_output_mix, OutputBus::Monitor);
+
+        // 5. Corrupt workspace file falls back cleanly to backup profile instead of panicking.
+        std::fs::write(
+            crate::system::state_store::workspace_state_path(&state_path, MixerWorkspace::WaveLink),
+            b"{corrupt",
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_wavelink_restore_snapshot(&state_path, &svc).channels[0].monitor_gain_db,
+            -4.5
+        );
+    }
+
+    #[test]
+    fn resolve_voicemeeter_snapshot_restores_saved_or_potato_preset_without_bleed() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join("state.json");
+        let svc = make_test_service(MixerState::default_studio());
+
+        // Missing file -> fresh Potato preset with Voicemeeter master invariants.
+        let fresh = resolve_voicemeeter_restore_snapshot(&state_path, &svc, &[]);
+        assert!(fresh.master.voicemeeter_mode);
+        assert!(!fresh.master.dual_output_mirror_audition);
+        assert!(fresh.channels.iter().any(|c| c.name == "VAIO · System"));
+
+        // Saved Voicemeeter snapshot wins and enforces master flags.
+        let mut custom_vm = MixerState::voicemeeter_potato_preset(&[]);
+        custom_vm.channels[0].monitor_gain_db = -6.5;
+        custom_vm.master.voicemeeter_mode = false;
+        custom_vm.master.dual_output_mirror_audition = true;
+        save_workspace_snapshot(
+            &state_path,
+            MixerWorkspace::Voicemeeter,
+            &custom_vm.to_snapshot(),
+        )
+        .unwrap();
+
+        let restored = resolve_voicemeeter_restore_snapshot(&state_path, &svc, &[]);
+        assert_eq!(restored.channels[0].monitor_gain_db, -6.5);
+        assert!(restored.master.voicemeeter_mode);
+        assert!(!restored.master.dual_output_mirror_audition);
+
+        // Corrupt Voicemeeter snapshot falls back cleanly to Potato preset.
+        std::fs::write(
+            crate::system::state_store::workspace_state_path(
+                &state_path,
+                MixerWorkspace::Voicemeeter,
+            ),
+            b"{corrupt",
+        )
+        .unwrap();
+        let healed = resolve_voicemeeter_restore_snapshot(&state_path, &svc, &[]);
+        assert!(healed.master.voicemeeter_mode);
+        assert!(!healed.master.dual_output_mirror_audition);
+    }
+
+    #[test]
+    fn workspace_roundtrip_wavelink_potato_wavelink_potato_has_zero_bleed() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join("state.json");
+
+        // 1. Start in Wave Link workspace with custom Aux channel & gain edit.
+        let svc = make_test_service(MixerState::default_studio());
+        let spotify = svc
+            .create_channel(ChannelConfig {
+                name: "Spotify".into(),
+                kind: ChannelKind::Aux,
+                input_device_id: None,
+                color_accent: None,
+                source: Some(AudioSource::Application {
+                    process_name: "Spotify.exe".into(),
+                    pid: None,
+                    isolated_device_id: None,
+                    isolated_device_name: None,
+                }),
+            })
+            .unwrap();
+        svc.set_channel_gain(spotify.id, OutputBus::Monitor, -5.5)
+            .unwrap();
+        save_workspace_snapshot(
+            &state_path,
+            MixerWorkspace::WaveLink,
+            &svc.state_snapshot().to_snapshot(),
+        )
+        .unwrap();
+
+        // 2. Switch to Potato workspace for the first time & mutate Potato state.
+        let potato = svc.apply_voicemeeter_potato_preset().unwrap();
+        assert!(potato.master.voicemeeter_mode);
+        assert!(!potato.master.dual_output_mirror_audition);
+        assert!(!potato.channels.iter().any(|c| c.name == "Spotify"));
+        let mic1_id = potato
+            .channels
+            .iter()
+            .find(|c| c.name == "Mic 1")
+            .expect("Potato Mic 1")
+            .id;
+        svc.set_channel_gain(mic1_id, OutputBus::Monitor, -3.5)
+            .unwrap();
+        svc.set_audition_mode(AuditionMode::Stream).unwrap();
+        let vm_mix_count = svc.state_snapshot().custom_mixes.len();
+        assert!(vm_mix_count >= 5);
+        save_workspace_snapshot(
+            &state_path,
+            MixerWorkspace::Voicemeeter,
+            &svc.state_snapshot().to_snapshot(),
+        )
+        .unwrap();
+
+        // 3. Switch back to Wave Link: zero Potato strips, custom mixes, or audition bleed.
+        let wl_snap = resolve_wavelink_restore_snapshot(&state_path, &svc);
+        let wl_live = svc.replace_mixer_snapshot(wl_snap, None).unwrap();
+        assert!(!wl_live.master.voicemeeter_mode);
+        assert!(wl_live.master.dual_output_mirror_audition);
+        assert_eq!(wl_live.master.audition_mode, AuditionMode::Monitor);
+        assert_eq!(wl_live.master.audition_custom_mix_id, None);
+        assert_eq!(wl_live.custom_mixes.len(), 0);
+        assert!(!wl_live.channels.iter().any(|c| c.name == "VAIO · System"));
+        let restored_spotify = wl_live
+            .channels
+            .iter()
+            .find(|c| c.name == "Spotify")
+            .expect("Wave Link Spotify kept");
+        assert_eq!(restored_spotify.monitor_gain_db, -5.5);
+
+        // 4. Switch back to Potato: saved Potato edit survives with zero Wave Link bleed.
+        let vm_snap = resolve_voicemeeter_restore_snapshot(&state_path, &svc, &[]);
+        let vm_live = svc
+            .replace_mixer_snapshot(vm_snap, Some("Voicemeeter Potato".to_owned()))
+            .unwrap();
+        assert!(vm_live.master.voicemeeter_mode);
+        assert!(!vm_live.master.dual_output_mirror_audition);
+        assert_eq!(vm_live.master.audition_mode, AuditionMode::Stream);
+        assert_eq!(vm_live.custom_mixes.len(), vm_mix_count);
+        assert!(!vm_live.channels.iter().any(|c| c.name == "Spotify"));
+        assert_eq!(
+            vm_live
+                .channels
+                .iter()
+                .find(|c| c.name == "Mic 1")
+                .unwrap()
+                .monitor_gain_db,
+            -3.5
+        );
+    }
+
+    #[test]
+    fn source_picker_tab_defaults_by_channel_role() {
+        let ch = |kind, source| {
+            ChannelState::from_config(
+                ChannelConfig {
+                    name: "Strip".into(),
+                    kind,
+                    input_device_id: None,
+                    color_accent: None,
+                    source: Some(source),
+                },
+                0,
+            )
+        };
+
+        assert_eq!(
+            default_source_picker_tab(&ch(ChannelKind::Mic, AudioSource::DefaultInput)),
+            SourcePickerTab::AudioDevices
+        );
+        assert_eq!(
+            default_source_picker_tab(&ch(
+                ChannelKind::Aux,
+                AudioSource::InputDevice {
+                    device_id: "line-in".into()
+                }
+            )),
+            SourcePickerTab::AudioDevices
+        );
+        assert_eq!(
+            default_source_picker_tab(&ch(ChannelKind::Aux, AudioSource::None)),
+            SourcePickerTab::AudioDevices
+        );
+        assert_eq!(
+            default_source_picker_tab(&ch(
+                ChannelKind::Aux,
+                AudioSource::Application {
+                    process_name: "Discord.exe".into(),
+                    pid: None,
+                    isolated_device_id: None,
+                    isolated_device_name: None,
+                }
+            )),
+            SourcePickerTab::RunningApps
+        );
+        assert_eq!(
+            default_source_picker_tab(&ch(ChannelKind::Game, AudioSource::None)),
+            SourcePickerTab::RunningApps
+        );
+        assert_eq!(
+            default_source_picker_tab(&ch(ChannelKind::System, AudioSource::DefaultSystemLoopback)),
+            SourcePickerTab::RunningApps
+        );
+    }
+
+    fn test_session(
+        endpoint_id: &str,
+        pid: u32,
+        process_name: &str,
+        volume: f32,
+        muted: bool,
+    ) -> EndpointAppSession {
+        EndpointAppSession {
+            endpoint_id: endpoint_id.to_owned(),
+            pid,
+            process_name: process_name.to_owned(),
+            display_name: process_name.trim_end_matches(".exe").to_owned(),
+            volume,
+            muted,
+            active: true,
+        }
+    }
+
+    #[test]
+    fn potato_session_poll_gate_runs_only_for_visible_vertical_potato_mixer() {
+        assert!(should_poll_potato_sessions(
+            true,
+            NavPage::Mixer,
+            false,
+            false,
+            MixerLayout::Vertical,
+        ));
+        assert!(!should_poll_potato_sessions(
+            false,
+            NavPage::Mixer,
+            false,
+            false,
+            MixerLayout::Vertical,
+        ));
+        assert!(!should_poll_potato_sessions(
+            true,
+            NavPage::Routing,
+            false,
+            false,
+            MixerLayout::Vertical,
+        ));
+        assert!(!should_poll_potato_sessions(
+            true,
+            NavPage::Mixer,
+            true,
+            false,
+            MixerLayout::Vertical,
+        ));
+        assert!(!should_poll_potato_sessions(
+            true,
+            NavPage::Mixer,
+            false,
+            true,
+            MixerLayout::Vertical,
+        ));
+        assert!(!should_poll_potato_sessions(
+            true,
+            NavPage::Mixer,
+            false,
+            false,
+            MixerLayout::Matrix,
+        ));
+        assert!(!should_poll_potato_sessions(
+            true,
+            NavPage::Mixer,
+            false,
+            false,
+            MixerLayout::Horizontal,
+        ));
+    }
+
+    #[test]
+    fn optimistic_session_volume_and_mute_match_endpoint_and_stem() {
+        let mut sessions = vec![
+            test_session("vaio-1", 101, "Spotify.exe", 0.8, false),
+            test_session("vaio-1", 202, "spotify.exe", 0.6, false),
+            test_session("vaio-2", 303, "Spotify.exe", 0.5, false),
+        ];
+
+        assert!(apply_optimistic_session_volume(
+            &mut sessions,
+            "vaio-1",
+            "spotify",
+            1.4
+        ));
+        assert_eq!(sessions[0].volume, 1.0);
+        assert_eq!(sessions[1].volume, 1.0);
+        assert_eq!(sessions[2].volume, 0.5);
+
+        assert!(!apply_optimistic_session_volume(
+            &mut sessions,
+            "vaio-1",
+            "Spotify.exe",
+            f32::NAN
+        ));
+        assert!(!apply_optimistic_session_volume(
+            &mut sessions,
+            "missing",
+            "Spotify.exe",
+            0.25
+        ));
+        assert_eq!(sessions[0].volume, 1.0);
+
+        assert_eq!(
+            toggle_optimistic_session_mute(&mut sessions, "vaio-1", "SPOTIFY.EXE"),
+            Some(true)
+        );
+        assert!(sessions[0].muted);
+        assert!(sessions[1].muted);
+        assert!(!sessions[2].muted);
+
+        assert_eq!(
+            toggle_optimistic_session_mute(&mut sessions, "vaio-1", "SPOTIFY.EXE"),
+            Some(false)
+        );
+        assert!(!sessions[0].muted);
+        assert!(!sessions[1].muted);
+        assert_eq!(
+            toggle_optimistic_session_mute(&mut sessions, "vaio-1", "discord.exe"),
+            None
+        );
     }
 }

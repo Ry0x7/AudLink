@@ -119,6 +119,49 @@ impl VirtualSinkSummary {
     }
 }
 
+fn is_voicemeeter_name(lower: &str) -> bool {
+    if !lower.contains("voicemeeter") {
+        return false;
+    }
+    const KEYWORDS: &[&str] = &[
+        "voicemeeter input",
+        "voicemeeter aux input",
+        "voicemeeter vaio",
+        "voicemeeter aux",
+        "voicemeeter output",
+        "voicemeeter out a1",
+        "voicemeeter out a2",
+        "voicemeeter out a3",
+        "voicemeeter out a4",
+        "voicemeeter out a5",
+        "voicemeeter out b1",
+        "voicemeeter out b2",
+        "voicemeeter out b3",
+        "voicemeeter in 1",
+        "voicemeeter in 2",
+        "voicemeeter in 3",
+        "voicemeeter in 4",
+        "voicemeeter in 5",
+        "voicemeeter in 6",
+        "voicemeeter in 7",
+        "voicemeeter in 8",
+    ];
+    KEYWORDS.iter().any(|kw| lower.contains(kw))
+}
+
+fn is_voicemeeter_output_side(lower: &str) -> bool {
+    let has_out_word = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| tok == "out" || tok == "output");
+    has_out_word
+        || [
+            "out a1", "out a2", "out a3", "out a4", "out a5", "out b1", "out b2", "out b3",
+            "outa1", "outa2", "outa3", "outa4", "outa5", "outb1", "outb2", "outb3",
+        ]
+        .iter()
+        .any(|kw| lower.contains(kw))
+}
+
 /// Classifies a device friendly name into a known WHQL-signed virtual audio sink provider,
 /// or `None` for physical DACs, headphones, speakers, and microphones.
 pub fn classify_virtual_sink_name(name: &str) -> Option<VirtualSinkProvider> {
@@ -129,16 +172,7 @@ pub fn classify_virtual_sink_name(name: &str) -> Option<VirtualSinkProvider> {
     if elgato::is_elgato_virtual(name) {
         return Some(VirtualSinkProvider::ElgatoWaveLink);
     }
-    if [
-        "voicemeeter input",
-        "voicemeeter aux input",
-        "voicemeeter vaio",
-        "voicemeeter aux",
-        "voicemeeter output",
-    ]
-    .iter()
-    .any(|kw| lower.contains(kw))
-    {
+    if is_voicemeeter_name(&lower) {
         return Some(VirtualSinkProvider::Voicemeeter);
     }
     if [
@@ -186,6 +220,96 @@ pub fn is_virtual_endpoint(device: &AudioDeviceInfo) -> bool {
     classify_virtual_sink(device).is_some()
 }
 
+/// Returns the 1-based Voicemeeter virtual input lane (`1` = VAIO / `VoiceMeeter Input`,
+/// `2` = VAIO Aux / `VoiceMeeter Aux Input`, `3` = VAIO3, `4..=8` = VAIO4..VAIO8), or `None`
+/// for Voicemeeter output-side (`Output`, `Out A1..A5`, `Out B1..B3`), mic, or non-Voicemeeter devices.
+pub fn voicemeeter_vaio_slot(device_name: &str) -> Option<u8> {
+    if classify_virtual_sink_name(device_name) != Some(VirtualSinkProvider::Voicemeeter) {
+        return None;
+    }
+    let lower = device_name.to_ascii_lowercase();
+    if is_voicemeeter_output_side(&lower) {
+        return None;
+    }
+    let tokens: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+    if tokens
+        .iter()
+        .any(|&t| matches!(t, "mic" | "microphone" | "headphones"))
+    {
+        return None;
+    }
+
+    let parse_lane = |s: &str| -> Option<std::result::Result<u8, ()>> {
+        if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        Some(match s.parse::<u8>() {
+            Ok(n @ 1..=8) => Ok(n),
+            _ => Err(()),
+        })
+    };
+
+    let mut saw_invalid_numbered = false;
+    for (idx, &tok) in tokens.iter().enumerate() {
+        if let Some(rest) = tok.strip_prefix("vaio") {
+            if let Some(res) = parse_lane(rest) {
+                match res {
+                    Ok(n) => return Some(n),
+                    Err(()) => saw_invalid_numbered = true,
+                }
+            }
+        }
+        if tok == "vaio" {
+            if let Some(next) = tokens.get(idx + 1) {
+                if let Some(res) = parse_lane(next) {
+                    match res {
+                        Ok(n) => return Some(n),
+                        Err(()) => saw_invalid_numbered = true,
+                    }
+                }
+            }
+        }
+        if tok == "in" && idx > 0 && tokens[idx - 1] == "voicemeeter" {
+            if let Some(next) = tokens.get(idx + 1) {
+                if let Some(res) = parse_lane(next) {
+                    match res {
+                        Ok(n) => return Some(n),
+                        Err(()) => saw_invalid_numbered = true,
+                    }
+                }
+            }
+        }
+    }
+    if saw_invalid_numbered {
+        return None;
+    }
+    if tokens.contains(&"aux") {
+        return Some(2);
+    }
+    if tokens.contains(&"vaio") || lower.contains("voicemeeter input") {
+        return Some(1);
+    }
+    None
+}
+
+/// Deterministically matches a Voicemeeter virtual render sink by VAIO slot (`1..=8`),
+/// excluding capture and output-side (`Output` / `Out A1..A5` / `Out B1..B3`) endpoints.
+pub fn match_voicemeeter_vaio_sink(
+    devices: &[AudioDeviceInfo],
+    slot: u8,
+) -> Option<AudioDeviceInfo> {
+    if !(1..=8).contains(&slot) {
+        return None;
+    }
+    devices
+        .iter()
+        .find(|d| is_virtual_output_sink(d) && voicemeeter_vaio_slot(&d.name) == Some(slot))
+        .cloned()
+}
+
 fn replace_input_with_output(name: &str) -> Option<String> {
     // `to_ascii_lowercase` preserves UTF-8 byte offsets 1:1.
     let pos = name.to_ascii_lowercase().find(" input")?;
@@ -211,6 +335,9 @@ fn is_virtual_output_sink(device: &AudioDeviceInfo) -> bool {
         return false;
     };
     let lower = device.name.to_ascii_lowercase();
+    if provider == VirtualSinkProvider::Voicemeeter && is_voicemeeter_output_side(&lower) {
+        return false;
+    }
     if inferred_sink_kind(&lower, provider) == Some(ChannelKind::Mic) {
         return false;
     }
@@ -317,7 +444,13 @@ fn score_virtual_sink(device: &AudioDeviceInfo, app_stem: &str, desired_kind: Ch
     match provider {
         VirtualSinkProvider::VbCable => 35,
         VirtualSinkProvider::VirtualAudioCable => 32,
-        VirtualSinkProvider::Voicemeeter => 30,
+        VirtualSinkProvider::Voicemeeter => match voicemeeter_vaio_slot(&device.name) {
+            Some(2) => 31,     // VAIO Aux: preferred per-app isolation lane
+            Some(3) => 30,     // VAIO3 (Potato)
+            Some(4..=8) => 29, // VAIO4..VAIO8 (Potato extension)
+            Some(1) => 18,     // Keep primary System VAIO free while Aux/VAIO3..8 exist
+            _ => 27,
+        },
         _ => 25,
     }
 }
@@ -347,11 +480,11 @@ fn score_system_output(
     Some(match provider {
         VirtualSinkProvider::AudLinkVad if kind == Some(ChannelKind::System) => 110,
         VirtualSinkProvider::ElgatoWaveLink if kind == Some(ChannelKind::System) => 100,
-        VirtualSinkProvider::Voicemeeter
-            if lower.contains("voicemeeter input") || lower.contains("voicemeeter vaio") =>
-        {
-            85
-        }
+        VirtualSinkProvider::Voicemeeter => match voicemeeter_vaio_slot(&device.name) {
+            Some(1) => 85,
+            Some(2..=8) => 70,
+            _ => return None,
+        },
         VirtualSinkProvider::VbCable
             if lower.contains("cable input") || lower.contains("vb-audio virtual cable") =>
         {
@@ -382,7 +515,7 @@ fn score_system_output(
                 20
             }
         }
-        VirtualSinkProvider::VbCable | VirtualSinkProvider::Voicemeeter => return None,
+        VirtualSinkProvider::VbCable => return None,
     })
 }
 
@@ -421,13 +554,11 @@ fn score_discord_output(device: &AudioDeviceInfo, provider: VirtualSinkProvider)
                 90
             }
         }
-        VirtualSinkProvider::Voicemeeter => {
-            if lower.contains("voicemeeter input") || lower.contains("voicemeeter vaio") {
-                75
-            } else {
-                72
-            }
-        }
+        VirtualSinkProvider::Voicemeeter => match voicemeeter_vaio_slot(&device.name) {
+            Some(1) => 75,
+            Some(2..=8) => 72,
+            _ => return None,
+        },
         VirtualSinkProvider::VirtualAudioCable => 70,
         // One-way proprietary sinks work for per-app WASAPI loopback isolation, but do not loop
         // Render -> Capture for Discord/OBS without their companion app running.
@@ -1743,5 +1874,196 @@ mod tests {
             })
             .expect("spawn sta check");
         handle.join().expect("sta check panicked");
+    }
+
+    #[test]
+    fn voicemeeter_potato_classification_slots_and_matching() {
+        let vm_names = [
+            ("VoiceMeeter Input (VB-Audio VoiceMeeter VAIO)", Some(1)),
+            (
+                "VoiceMeeter Aux Input (VB-Audio VoiceMeeter AUX VAIO)",
+                Some(2),
+            ),
+            ("Voicemeeter Aux (VB-Audio Voicemeeter AUX VAIO)", Some(2)),
+            (
+                "VoiceMeeter VAIO3 Input (VB-Audio VoiceMeeter VAIO3)",
+                Some(3),
+            ),
+            ("VoiceMeeter VAIO 3 (VB-Audio VoiceMeeter VAIO)", Some(3)),
+            ("VoiceMeeter VAIO4 (VB-Audio Virtual)", Some(4)),
+            ("VoiceMeeter VAIO5 (VB-Audio Virtual)", Some(5)),
+            ("VoiceMeeter VAIO6 (VB-Audio Virtual)", Some(6)),
+            ("VoiceMeeter VAIO7 (VB-Audio Virtual)", Some(7)),
+            ("VoiceMeeter VAIO8 (VB-Audio Virtual)", Some(8)),
+            ("Voicemeeter In 4 (VB-Audio Voicemeeter VAIO)", Some(4)),
+            ("VoiceMeeter VAIO9 (VB-Audio VoiceMeeter VAIO)", None),
+            ("VoiceMeeter Output (VB-Audio VoiceMeeter VAIO)", None),
+            (
+                "VoiceMeeter Aux Output (VB-Audio VoiceMeeter AUX VAIO)",
+                None,
+            ),
+            (
+                "VoiceMeeter VAIO3 Output (VB-Audio VoiceMeeter VAIO3)",
+                None,
+            ),
+            ("VoiceMeeter Out A1 (VB-Audio VoiceMeeter VAIO)", None),
+            ("VoiceMeeter Out A5 (VB-Audio VoiceMeeter VAIO)", None),
+            ("VoiceMeeter Out B1 (VB-Audio VoiceMeeter VAIO)", None),
+            ("VoiceMeeter Out B2 (VB-Audio VoiceMeeter VAIO)", None),
+            ("VoiceMeeter Out B3 (VB-Audio VoiceMeeter VAIO)", None),
+        ];
+        for (name, expected_slot) in vm_names {
+            assert_eq!(
+                classify_virtual_sink_name(name),
+                Some(VirtualSinkProvider::Voicemeeter),
+                "should classify Voicemeeter device: {name}"
+            );
+            assert_eq!(voicemeeter_vaio_slot(name), expected_slot, "slot: {name}");
+        }
+        assert_eq!(
+            voicemeeter_vaio_slot("CABLE Input (VB-Audio Virtual Cable)"),
+            None
+        );
+
+        let devices = vec![
+            dev(
+                "vm-out-b1",
+                "VoiceMeeter Out B1 (VB-Audio VoiceMeeter VAIO)",
+                AudioDirection::Output,
+                false,
+                false,
+            ),
+            dev(
+                "vm-out-b2",
+                "VoiceMeeter Out B2 (VB-Audio VoiceMeeter VAIO)",
+                AudioDirection::Output,
+                false,
+                false,
+            ),
+            dev(
+                "vm-out-b3",
+                "VoiceMeeter Out B3 (VB-Audio VoiceMeeter VAIO)",
+                AudioDirection::Output,
+                false,
+                false,
+            ),
+            dev(
+                "vm-out-a1",
+                "VoiceMeeter Out A1 (VB-Audio VoiceMeeter VAIO)",
+                AudioDirection::Output,
+                false,
+                false,
+            ),
+            dev(
+                "vm-output-cap",
+                "VoiceMeeter Output (VB-Audio VoiceMeeter VAIO)",
+                AudioDirection::Input,
+                false,
+                false,
+            ),
+            dev(
+                "vm-vaio3",
+                "VoiceMeeter VAIO3 Input (VB-Audio VoiceMeeter VAIO3)",
+                AudioDirection::Output,
+                false,
+                false,
+            ),
+            dev(
+                "vm-vaio4",
+                "VoiceMeeter VAIO4 (VB-Audio VoiceMeeter VAIO)",
+                AudioDirection::Output,
+                false,
+                false,
+            ),
+            dev(
+                "vm-vaio1",
+                "VoiceMeeter Input (VB-Audio VoiceMeeter VAIO)",
+                AudioDirection::Output,
+                true,
+                false,
+            ),
+            dev(
+                "vm-vaio2",
+                "VoiceMeeter Aux Input (VB-Audio VoiceMeeter AUX VAIO)",
+                AudioDirection::Output,
+                false,
+                false,
+            ),
+        ];
+
+        assert_eq!(
+            match_voicemeeter_vaio_sink(&devices, 1).map(|d| d.id),
+            Some("vm-vaio1".into())
+        );
+        assert_eq!(
+            match_voicemeeter_vaio_sink(&devices, 2).map(|d| d.id),
+            Some("vm-vaio2".into())
+        );
+        assert_eq!(
+            match_voicemeeter_vaio_sink(&devices, 3).map(|d| d.id),
+            Some("vm-vaio3".into())
+        );
+        assert_eq!(
+            match_voicemeeter_vaio_sink(&devices, 4).map(|d| d.id),
+            Some("vm-vaio4".into())
+        );
+        assert!(match_voicemeeter_vaio_sink(&devices, 0).is_none());
+        assert!(match_voicemeeter_vaio_sink(&devices, 9).is_none());
+
+        // App isolation chooses VAIO Aux -> VAIO3 -> VAIO4 without stealing System VAIO or Out B1..B3.
+        let mut non_default = devices.clone();
+        non_default.iter_mut().for_each(|d| d.is_default = false);
+        let p1 =
+            pick_virtual_sink_for_app(&non_default, &[], "Discord.exe", ChannelKind::VoiceChat)
+                .unwrap();
+        assert_eq!(p1.id, "vm-vaio2");
+        let p2 = pick_virtual_sink_for_app(
+            &non_default,
+            std::slice::from_ref(&p1.id),
+            "Spotify.exe",
+            ChannelKind::Music,
+        )
+        .unwrap();
+        assert_eq!(p2.id, "vm-vaio3");
+        let p3 = pick_virtual_sink_for_app(
+            &non_default,
+            &[p1.id.clone(), p2.id.clone()],
+            "chrome.exe",
+            ChannelKind::Browser,
+        )
+        .unwrap();
+        assert_eq!(p3.id, "vm-vaio4");
+
+        // When all VAIO input lanes are exhausted, Output / Out A1..A5 / Out B1..B3 are never picked.
+        let all_inputs_used = vec![
+            "vm-vaio1".to_owned(),
+            "vm-vaio2".to_owned(),
+            "vm-vaio3".to_owned(),
+            "vm-vaio4".to_owned(),
+        ];
+        assert!(pick_virtual_sink_for_app(
+            &non_default,
+            &all_inputs_used,
+            "Valorant.exe",
+            ChannelKind::Game,
+        )
+        .is_none());
+
+        // Summary picks primary VAIO for System even when VAIO3 appears first in enumeration order,
+        // and never includes Out A/B/Output in available_sinks or recommendations.
+        let sum = detect_virtual_sink_summary(&non_default);
+        assert_eq!(sum.available_sinks.len(), 4);
+        assert!(sum
+            .available_sinks
+            .iter()
+            .all(|(d, _)| !d.id.starts_with("vm-out")));
+        assert_eq!(
+            sum.recommended_system_output.map(|(d, _)| d.id),
+            Some("vm-vaio1".into())
+        );
+        assert_eq!(
+            sum.recommended_discord_output.map(|(d, _)| d.id),
+            Some("vm-vaio1".into())
+        );
     }
 }

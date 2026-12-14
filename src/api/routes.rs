@@ -20,10 +20,10 @@ use crate::audio::soundboard::{delete_recording as remove_recording_file, record
 use crate::audio::{list_recordings as list_recording_files, DEFAULT_RECORDINGS_DIR};
 use crate::domain::models::{
     AntiFeedbackConfig, AudioAppInfo, AudioDeviceInfo, AudioEngineConfig, AudioEngineStatus,
-    AudioSource, BananaBus, BusPatch, ChannelConfig, ChannelId, ChannelPatch, ChannelState,
-    CustomMixPatch, CustomMixState, DspChainConfig, MasterBusState, MixId, MixerState,
-    PluginDescriptor, ProfileSummary, RecorderStatus, RecordingFileInfo, RecordingSource, SoundPad,
-    SpatialConfig, WavBitDepth,
+    AudioSource, AutoSeparateSummary, BananaBus, BusPatch, ChannelConfig, ChannelId, ChannelPatch,
+    ChannelState, CustomMixPatch, CustomMixState, DspChainConfig, EndpointAppSession,
+    MasterBusState, MixId, MixerState, PluginDescriptor, ProfileSummary, RecorderStatus,
+    RecordingFileInfo, RecordingSource, RoutingDiagnostics, SoundPad, SpatialConfig, WavBitDepth,
 };
 use crate::domain::MixerService;
 use crate::error::AudLinkError;
@@ -83,6 +83,66 @@ pub async fn list_devices(State(service): SharedService) -> ApiResult<Json<Vec<A
 
 pub async fn list_audio_apps(State(service): SharedService) -> ApiResult<Json<Vec<AudioAppInfo>>> {
     Ok(Json(service.list_audio_apps()?))
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+pub struct AppSessionVolumeRequest {
+    pub endpoint_id: String,
+    pub process_name: String,
+    #[serde(default)]
+    pub pid: Option<u32>,
+    pub volume: f32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct AppSessionMuteRequest {
+    pub endpoint_id: String,
+    pub process_name: String,
+    #[serde(default)]
+    pub pid: Option<u32>,
+    pub muted: bool,
+}
+
+pub async fn list_endpoint_app_sessions(
+    State(service): SharedService,
+) -> ApiResult<Json<Vec<EndpointAppSession>>> {
+    Ok(Json(service.list_endpoint_app_sessions()?))
+}
+
+pub async fn set_app_session_volume(
+    State(service): SharedService,
+    payload: Result<Json<AppSessionVolumeRequest>, JsonRejection>,
+) -> ApiResult<StatusCode> {
+    let req: AppSessionVolumeRequest = json_body(payload)?;
+    service.set_app_session_volume(&req.endpoint_id, &req.process_name, req.pid, req.volume)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn set_app_session_mute(
+    State(service): SharedService,
+    payload: Result<Json<AppSessionMuteRequest>, JsonRejection>,
+) -> ApiResult<StatusCode> {
+    let req: AppSessionMuteRequest = json_body(payload)?;
+    service.set_app_session_mute(&req.endpoint_id, &req.process_name, req.pid, req.muted)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn auto_separate_apps(
+    State(service): SharedService,
+) -> ApiResult<Json<AutoSeparateSummary>> {
+    Ok(Json(service.auto_separate_apps()?))
+}
+
+pub async fn apply_voicemeeter_potato_preset(
+    State(service): SharedService,
+) -> ApiResult<Json<MixerState>> {
+    Ok(Json(service.apply_voicemeeter_potato_preset()?))
+}
+
+pub async fn routing_diagnostics(
+    State(service): SharedService,
+) -> ApiResult<Json<RoutingDiagnostics>> {
+    Ok(Json(service.routing_diagnostics()?))
 }
 
 pub async fn set_channel_source(

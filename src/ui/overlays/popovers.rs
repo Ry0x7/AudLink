@@ -13,8 +13,9 @@ use gpui::{
 use crate::audio::app_discovery::process_stem;
 use crate::audio::app_routing::{detect_virtual_sink_summary, is_virtual_endpoint};
 use crate::domain::models::{
-    AudioAppInfo, AudioDirection, AudioSource, AuditionTarget, BananaBus, ChannelId, ChannelState,
-    MixColumnId, MixId, MixKind, OutputBus, PluginDescriptor, SpatialMode, MAX_CUSTOM_MIXES,
+    AudioAppInfo, AudioDeviceInfo, AudioDirection, AudioSource, AuditionTarget, BananaBus,
+    ChannelId, ChannelState, MixColumnId, MixId, MixKind, MixerState, OutputBus, PluginDescriptor,
+    SpatialMode, MAX_CUSTOM_MIXES,
 };
 use crate::ui::components::app_avatar::{app_icon_badge, channel_avatar};
 use crate::ui::components::controls::{
@@ -24,8 +25,8 @@ use crate::ui::components::controls::{
 };
 use crate::ui::design::icons::{
     icon, BROADCAST, CHECK, EYE, EYE_OFF, HEADPHONES, LINK, MICROPHONE, PENCIL, PLUS, REFRESH,
-    SEARCH, SLIDERS, SPARKLES, SPEAKER, STOP_SQUARE, TRASH, UNLINK, VOLUME, VOLUME_MUTED, WAVE,
-    WIN_CLOSE,
+    ROUTING, SEARCH, SLIDERS, SPARKLES, SPEAKER, STOP_SQUARE, TRASH, UNLINK, VOLUME, VOLUME_MUTED,
+    WAVE, WIN_CLOSE,
 };
 use crate::ui::design::theme::{alpha, modal_shadows, opaque, specular_top_rim, Palette};
 use crate::ui::design::tokens::{RADIUS_CARD, RADIUS_CONTROL, RADIUS_PILL};
@@ -71,6 +72,11 @@ impl MatrixMixTarget {
             Self::Custom(id) => MixColumnId::Custom { id },
         }
     }
+}
+
+/// Returns `true` when removing/hiding a mix still leaves at least one visible mix column.
+pub(crate) fn can_remove_mix(state: &MixerState) -> bool {
+    state.visible_mix_count() > 1
 }
 
 /// Filter tab inside the Wave Link-style `ChannelEffects` popover.
@@ -195,6 +201,134 @@ pub struct Toast {
     pub(crate) id: u64,
     pub(crate) text: SharedString,
     pub(crate) kind: ToastKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LoopbackConflict {
+    ActiveOutput(String),
+    InUseBy(String),
+}
+
+pub(crate) fn app_in_use_by(
+    channels: &[ChannelState],
+    process_name: &str,
+    exclude_id: Option<ChannelId>,
+) -> Option<String> {
+    let target = process_stem(process_name);
+    if target.is_empty() {
+        return None;
+    }
+    channels.iter().find_map(|ch| {
+        if Some(ch.id) == exclude_id {
+            return None;
+        }
+        matches!(
+            &ch.source,
+            AudioSource::Application { process_name: p, .. }
+                if process_stem(p) == target
+        )
+        .then(|| ch.name.clone())
+    })
+}
+
+pub(crate) fn input_device_in_use_by(
+    channels: &[ChannelState],
+    device: &AudioDeviceInfo,
+    exclude_id: Option<ChannelId>,
+) -> Option<String> {
+    let target = device.id.trim();
+    if target.is_empty() {
+        return None;
+    }
+    channels.iter().find_map(|ch| {
+        if Some(ch.id) == exclude_id {
+            return None;
+        }
+        let matches = match &ch.source {
+            AudioSource::InputDevice { device_id } => device_id.trim() == target,
+            AudioSource::DefaultInput => device.is_default,
+            _ => false,
+        };
+        matches.then(|| ch.name.clone())
+    })
+}
+
+pub(crate) fn loopback_conflict(
+    state: &MixerState,
+    devices: &[AudioDeviceInfo],
+    device: &AudioDeviceInfo,
+    exclude_id: Option<ChannelId>,
+) -> Option<LoopbackConflict> {
+    let target = device.id.trim();
+    if target.is_empty() {
+        return None;
+    }
+    let default_out_id = devices
+        .iter()
+        .find(|d| d.direction == AudioDirection::Output && d.is_default)
+        .map(|d| d.id.trim());
+    let is_default_out = device.is_default || default_out_id == Some(target);
+
+    for bus in BananaBus::ALL {
+        let bus_label = match bus {
+            BananaBus::A1 => state.master.monitor_display_name().to_owned(),
+            BananaBus::A2 => "A2".to_owned(),
+            BananaBus::A3 => "A3".to_owned(),
+            BananaBus::B1 => state.master.stream_display_name().to_owned(),
+            BananaBus::B2 => "B2".to_owned(),
+        };
+        let explicit = state
+            .master
+            .bus(bus)
+            .output_device_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if explicit == Some(target)
+            || (bus == BananaBus::A1 && explicit.is_none() && is_default_out)
+        {
+            return Some(LoopbackConflict::ActiveOutput(bus_label));
+        }
+    }
+
+    for mix in &state.custom_mixes {
+        if mix
+            .output_device_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            == Some(target)
+        {
+            return Some(LoopbackConflict::ActiveOutput(mix.name.clone()));
+        }
+    }
+
+    for ch in &state.channels {
+        if Some(ch.id) == exclude_id {
+            continue;
+        }
+        match &ch.source {
+            AudioSource::LoopbackDevice { device_id } if device_id.trim() == target => {
+                return Some(LoopbackConflict::InUseBy(ch.name.clone()));
+            }
+            AudioSource::DefaultSystemLoopback if is_default_out => {
+                return Some(LoopbackConflict::InUseBy(ch.name.clone()));
+            }
+            _ => {}
+        }
+    }
+
+    None
+}
+
+pub(crate) fn system_loopback_in_use_by(
+    channels: &[ChannelState],
+    exclude_id: Option<ChannelId>,
+) -> Option<String> {
+    channels.iter().find_map(|ch| {
+        (Some(ch.id) != exclude_id && ch.source == AudioSource::DefaultSystemLoopback)
+            .then(|| ch.name.clone())
+    })
 }
 
 /// Filters running audio apps by display name or executable name.
@@ -584,11 +718,32 @@ impl MixerView {
                         )
                     }),
             )
+            .child(
+                button(
+                    "pop-add-auto-separate",
+                    Some(ROUTING),
+                    if self.separating_apps {
+                        "Separating running apps..."
+                    } else {
+                        "Auto-Separate Running Apps"
+                    },
+                    p,
+                )
+                .w_full()
+                .justify_center()
+                .when(self.separating_apps, |d| d.opacity(0.6))
+                .on_click(cx.listener(|view, _, _, cx| {
+                    if !view.separating_apps {
+                        view.close_popover(cx);
+                        view.auto_separate_running_apps(cx);
+                    }
+                })),
+            )
             .child(segmented(
                 "pop-add-tabs",
                 vec![
                     (
-                        "Running App".into(),
+                        "Running Apps (Isolated)".into(),
                         tab == AddChannelTab::RunningApp,
                         to_app,
                     ),
@@ -631,6 +786,8 @@ impl MixerView {
                     } else {
                         for (idx, app) in apps.into_iter().take(24).enumerate() {
                             let app_clone = app.clone();
+                            let in_use =
+                                app_in_use_by(&self.state.channels, &app.process_name, None);
                             let subtitle = self.window_titles.get(&app.pid).cloned();
                             col = col.child(
                                 app_picker_row(
@@ -638,10 +795,22 @@ impl MixerView {
                                     app,
                                     subtitle,
                                     false,
+                                    in_use.as_deref(),
                                     p,
                                 )
                                 .on_click(cx.listener(
                                     move |view, _, _, cx| {
+                                        if let Some(ch_name) = in_use.as_ref() {
+                                            view.push_toast(
+                                                format!(
+                                                    "{} is already assigned to \"{ch_name}\". Adjust that strip instead of creating a duplicate.",
+                                                    app_clone.display_name
+                                                ),
+                                                ToastKind::Info,
+                                                cx,
+                                            );
+                                            return;
+                                        }
                                         view.close_popover(cx);
                                         view.add_channel_from_app(app_clone.clone(), cx);
                                     },
@@ -650,11 +819,12 @@ impl MixerView {
                         }
                     }
                 }
-                (312.0, 390.0, col)
+                (368.0, 420.0, col)
             }
             AddChannelTab::AudioDevice => {
                 let inputs = self.devices_in(AudioDirection::Input);
                 let outputs = self.devices_in(AudioDirection::Output);
+                let sys_in_use = system_loopback_in_use_by(&self.state.channels, None);
                 col = col
                     .child(caption("Quick Presets", p))
                     .child(
@@ -685,7 +855,21 @@ impl MixerView {
                             p.text_primary,
                             p,
                         )
-                        .on_click(cx.listener(|view, _, _, cx| {
+                        .when_some(sys_in_use.as_deref(), |d, ch_name| {
+                            d.opacity(0.55)
+                                .child(conflict_pill(format!("In use · {ch_name}"), false, p))
+                        })
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            if let Some(ch_name) = sys_in_use.as_ref() {
+                                view.push_toast(
+                                    format!(
+                                        "\"{ch_name}\" already captures System Audio. Adding another System loopback repeats audio; pick a running App or use Auto-Separate Running Apps."
+                                    ),
+                                    ToastKind::Info,
+                                    cx,
+                                );
+                                return;
+                            }
                             view.close_popover(cx);
                             view.add_channel_with_source(
                                 "System",
@@ -696,10 +880,13 @@ impl MixerView {
                         })),
                     );
                 if !inputs.is_empty() {
-                    col = col.child(divider(p)).child(caption("Input Microphones", p));
+                    col = col
+                        .child(divider(p))
+                        .child(caption("Hardware Inputs (Mic / Line)", p));
                     for (idx, dev) in inputs.iter().enumerate() {
                         let dev_id = dev.id.clone();
                         let name = dev.name.clone();
+                        let in_use = input_device_in_use_by(&self.state.channels, dev, None);
                         col = col.child(
                             menu_item(
                                 ElementId::Name(format!("pop-add-in-{idx}").into()),
@@ -709,6 +896,9 @@ impl MixerView {
                                 p.text_primary,
                                 p,
                             )
+                            .when_some(in_use.as_deref(), |d, ch_name| {
+                                d.child(conflict_pill(format!("In use · {ch_name}"), false, p))
+                            })
                             .on_click(cx.listener(
                                 move |view, _, _, cx| {
                                     view.close_popover(cx);
@@ -728,10 +918,11 @@ impl MixerView {
                 if !outputs.is_empty() {
                     col = col
                         .child(divider(p))
-                        .child(caption("Playback Devices (Loopback)", p));
+                        .child(caption("Virtual / Playback Loopback", p));
                     for (idx, dev) in outputs.iter().enumerate() {
                         let dev_id = dev.id.clone();
                         let name = dev.name.clone();
+                        let conflict = loopback_conflict(&self.state, &self.devices, dev, None);
                         col = col.child(
                             menu_item(
                                 ElementId::Name(format!("pop-add-out-{idx}").into()),
@@ -741,8 +932,31 @@ impl MixerView {
                                 p.text_primary,
                                 p,
                             )
+                            .when_some(conflict.as_ref(), |d, c| {
+                                let (pill_lbl, is_warn) = match c {
+                                    LoopbackConflict::ActiveOutput(bus) => {
+                                        (format!("Active Output · {bus}"), true)
+                                    }
+                                    LoopbackConflict::InUseBy(ch) => {
+                                        (format!("In use · {ch}"), false)
+                                    }
+                                };
+                                d.opacity(0.55).child(conflict_pill(pill_lbl, is_warn, p))
+                            })
                             .on_click(cx.listener(
                                 move |view, _, _, cx| {
+                                    if let Some(c) = conflict.as_ref() {
+                                        let msg = match c {
+                                            LoopbackConflict::ActiveOutput(bus) => format!(
+                                                "\"{name}\" is already active output {bus}. Capturing an active output causes feedback and repeated audio — pick a running App instead."
+                                            ),
+                                            LoopbackConflict::InUseBy(ch) => format!(
+                                                "\"{ch}\" already captures \"{name}\". Reusing one playback interface across multiple channels repeats the same audio — pick a running App or use Auto-Separate."
+                                            ),
+                                        };
+                                        view.push_toast(msg, ToastKind::Info, cx);
+                                        return;
+                                    }
                                     view.close_popover(cx);
                                     view.add_channel_with_source(
                                         &name,
@@ -757,7 +971,7 @@ impl MixerView {
                         );
                     }
                 }
-                (312.0, 390.0, col)
+                (368.0, 420.0, col)
             }
             AddChannelTab::Blank => {
                 for (idx, kind) in ADDABLE_KINDS.into_iter().enumerate() {
@@ -785,7 +999,7 @@ impl MixerView {
                             })),
                     );
                 }
-                (288.0, 340.0, col)
+                (368.0, 380.0, col)
             }
         }
     }
@@ -1025,7 +1239,7 @@ impl MixerView {
                 "pop-src-tabs",
                 vec![
                     (
-                        "Running Apps".into(),
+                        "Running Apps (Isolated)".into(),
                         tab == SourcePickerTab::RunningApps,
                         to_apps,
                     ),
@@ -1068,12 +1282,14 @@ impl MixerView {
                     } else {
                         for (idx, app) in apps.into_iter().take(28).enumerate() {
                             let proc_name = app.process_name.clone();
+                            let display_name = app.display_name.clone();
                             let pid = app.pid;
                             let checked = matches!(
                                 &current,
                                 AudioSource::Application { process_name, .. }
                                 if process_stem(process_name) == process_stem(&proc_name)
                             );
+                            let in_use = app_in_use_by(&self.state.channels, &proc_name, Some(id));
                             let subtitle = self.window_titles.get(&pid).cloned();
                             col = col.child(
                                 app_picker_row(
@@ -1081,10 +1297,21 @@ impl MixerView {
                                     app,
                                     subtitle,
                                     checked,
+                                    in_use.as_deref(),
                                     p,
                                 )
                                 .on_click(cx.listener(
                                     move |view, _, _, cx| {
+                                        if let Some(ch_name) = in_use.as_ref() {
+                                            view.push_toast(
+                                                format!(
+                                                    "{display_name} is already assigned to \"{ch_name}\". Adjust that strip instead of duplicating it here."
+                                                ),
+                                                ToastKind::Info,
+                                                cx,
+                                            );
+                                            return;
+                                        }
                                         view.close_popover(cx);
                                         view.set_channel_source(
                                             id,
@@ -1107,6 +1334,8 @@ impl MixerView {
                 let sys_isolated = self.system_loopback_is_isolated();
                 let inputs = self.devices_in(AudioDirection::Input);
                 let outputs = self.devices_in(AudioDirection::Output);
+                let sys_active = matches!(current, AudioSource::DefaultSystemLoopback);
+                let sys_in_use = system_loopback_in_use_by(&self.state.channels, Some(id));
                 col = col
                     .child(
                         menu_item(
@@ -1145,11 +1374,27 @@ impl MixerView {
                             } else {
                                 "System Audio (All Apps · Unisolated)"
                             },
-                            matches!(current, AudioSource::DefaultSystemLoopback),
+                            sys_active,
                             p.text_primary,
                             p,
                         )
+                        .when_some(sys_in_use.as_deref(), |d, ch_name| {
+                            d.when(!sys_active, |el| el.opacity(0.55))
+                                .child(conflict_pill(format!("In use · {ch_name}"), false, p))
+                        })
                         .on_click(cx.listener(move |view, _, _, cx| {
+                            if let Some(ch_name) = sys_in_use.as_ref() {
+                                if !sys_active {
+                                    view.push_toast(
+                                        format!(
+                                            "\"{ch_name}\" already captures System Audio. Assigning a second System loopback repeats audio; pick a running App instead."
+                                        ),
+                                        ToastKind::Info,
+                                        cx,
+                                    );
+                                    return;
+                                }
+                            }
                             view.close_popover(cx);
                             view.set_channel_source(id, AudioSource::DefaultSystemLoopback, cx);
                         })),
@@ -1175,13 +1420,16 @@ impl MixerView {
                 }
 
                 if !inputs.is_empty() {
-                    col = col.child(divider(p)).child(caption("Input Devices", p));
+                    col = col
+                        .child(divider(p))
+                        .child(caption("Hardware Inputs (Mic / Line)", p));
                     for (idx, dev) in inputs.iter().enumerate() {
                         let dev_id = dev.id.clone();
                         let active = matches!(
                             &current,
                             AudioSource::InputDevice { device_id } if device_id == &dev_id
                         );
+                        let in_use = input_device_in_use_by(&self.state.channels, dev, Some(id));
                         col = col.child(
                             menu_item(
                                 ElementId::Name(format!("pop-src-in-{idx}").into()),
@@ -1191,6 +1439,9 @@ impl MixerView {
                                 p.text_primary,
                                 p,
                             )
+                            .when_some(in_use.as_deref(), |d, ch_name| {
+                                d.child(conflict_pill(format!("In use · {ch_name}"), false, p))
+                            })
                             .on_click(cx.listener(
                                 move |view, _, _, cx| {
                                     view.close_popover(cx);
@@ -1210,24 +1461,50 @@ impl MixerView {
                 if !outputs.is_empty() {
                     col = col
                         .child(divider(p))
-                        .child(caption("Playback Loopback Devices", p));
+                        .child(caption("Virtual / Playback Loopback", p));
                     for (idx, dev) in outputs.iter().enumerate() {
                         let dev_id = dev.id.clone();
+                        let dev_name = dev.name.clone();
                         let active = matches!(
                             &current,
                             AudioSource::LoopbackDevice { device_id } if device_id == &dev_id
                         );
+                        let conflict = loopback_conflict(&self.state, &self.devices, dev, Some(id));
                         col = col.child(
                             menu_item(
                                 ElementId::Name(format!("pop-src-loop-{idx}").into()),
                                 Some(SPEAKER),
-                                dev.name.clone(),
+                                dev_name.clone(),
                                 active,
                                 p.text_primary,
                                 p,
                             )
+                            .when_some(conflict.as_ref(), |d, c| {
+                                let (pill_lbl, is_warn) = match c {
+                                    LoopbackConflict::ActiveOutput(bus) => {
+                                        (format!("Active Output · {bus}"), true)
+                                    }
+                                    LoopbackConflict::InUseBy(ch) => {
+                                        (format!("In use · {ch}"), false)
+                                    }
+                                };
+                                d.when(!active, |el| el.opacity(0.55))
+                                    .child(conflict_pill(pill_lbl, is_warn, p))
+                            })
                             .on_click(cx.listener(
                                 move |view, _, _, cx| {
+                                    if let Some(c) = conflict.as_ref() {
+                                        let msg = match c {
+                                            LoopbackConflict::ActiveOutput(bus) => format!(
+                                                "\"{dev_name}\" is already active output {bus}. Capturing an active output causes feedback and repeated audio — pick a running App instead."
+                                            ),
+                                            LoopbackConflict::InUseBy(ch) => format!(
+                                                "\"{ch}\" already captures \"{dev_name}\". Reusing one playback interface across multiple channels repeats the same audio — pick a running App instead."
+                                            ),
+                                        };
+                                        view.push_toast(msg, ToastKind::Info, cx);
+                                        return;
+                                    }
                                     view.close_popover(cx);
                                     view.set_channel_source(
                                         id,
@@ -1244,7 +1521,7 @@ impl MixerView {
             }
         }
 
-        Some((316.0, 396.0, col))
+        Some((356.0, 396.0, col))
     }
 
     fn popover_output_device(
@@ -1575,6 +1852,10 @@ impl MixerView {
             MixKind::Hardware => format!("{} · Hardware Outputs", mix.name),
             MixKind::Virtual => format!("{} · Virtual Cables", mix.name),
         };
+        let has_device = current
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
         let mut col = div()
             .flex()
             .flex_col()
@@ -1585,7 +1866,7 @@ impl MixerView {
                     "pop-cmix-default",
                     None,
                     "System default",
-                    current.is_none(),
+                    !has_device,
                     p.text_primary,
                     p,
                 )
@@ -1614,8 +1895,28 @@ impl MixerView {
             );
         }
 
-        let est_h = (display_list.len() as f32 + 2.0) * 32.0 + 28.0;
-        Some((284.0, est_h.min(360.0), col))
+        let can_remove = can_remove_mix(&self.state);
+        col = col.child(divider(p)).child(
+            menu_item(
+                "pop-cmix-remove",
+                Some(TRASH),
+                "Remove Mix",
+                false,
+                if can_remove { p.danger } else { p.text_muted },
+                p,
+            )
+            .when(!can_remove, |d| d.opacity(0.45))
+            .on_click(cx.listener(move |view, _, _, cx| {
+                if !can_remove {
+                    return;
+                }
+                view.close_popover(cx);
+                view.delete_custom_mix(mix_id, cx);
+            })),
+        );
+
+        let est_h = (display_list.len() as f32 + 3.0) * 32.0 + 40.0;
+        Some((284.0, est_h.min(404.0), col))
     }
 
     fn popover_mix_menu(
@@ -1659,10 +1960,9 @@ impl MixerView {
                 let mix = self.state.custom_mixes.iter().find(|m| m.id == id)?;
                 (
                     mix.name.clone(),
-                    device_display_name(
+                    crate::ui::layout::master_dock::custom_mix_device_label(
                         mix.output_device_id.as_deref(),
                         &outputs,
-                        "System default",
                     ),
                     TextFieldId::MixRename(id),
                     PopoverKind::CustomMixOutputDevice(id),
@@ -1670,7 +1970,7 @@ impl MixerView {
             }
         };
 
-        let can_remove = self.state.visible_mix_count() > 1;
+        let can_remove = can_remove_mix(&self.state);
 
         let col = div()
             .flex()
@@ -2545,16 +2845,44 @@ fn dsp_badge(p: &Palette) -> Div {
         .child("DSP")
 }
 
+fn conflict_pill(text: impl Into<SharedString>, warn: bool, p: &Palette) -> Div {
+    div()
+        .flex_none()
+        .h(px(18.0))
+        .max_w(px(136.0))
+        .px(px(6.0))
+        .flex()
+        .items_center()
+        .rounded(px(RADIUS_PILL))
+        .bg(if warn {
+            alpha(p.warn, 0.14)
+        } else {
+            p.bg_inset
+        })
+        .border_1()
+        .border_color(if warn {
+            alpha(p.warn, 0.35)
+        } else {
+            p.border_subtle
+        })
+        .text_size(px(10.0))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(if warn { p.warn } else { p.text_muted })
+        .child(div().truncate().whitespace_nowrap().child(text.into()))
+}
+
 fn app_picker_row(
     id: ElementId,
     app: &AudioAppInfo,
     window_title: Option<String>,
     checked: bool,
+    in_use_by: Option<&str>,
     p: &Palette,
 ) -> gpui::Stateful<Div> {
     let meta = window_title
         .filter(|t| !t.eq_ignore_ascii_case(&app.display_name))
         .unwrap_or_else(|| app.process_name.clone());
+    let conflicted = in_use_by.is_some() && !checked;
 
     div()
         .id(id)
@@ -2565,6 +2893,7 @@ fn app_picker_row(
         .items_center()
         .gap(px(9.0))
         .rounded(px(RADIUS_CONTROL - 1.0))
+        .when(conflicted, |d| d.opacity(0.55))
         .cursor_pointer()
         .hover(|s| s.bg(p.bg_hover))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -2606,6 +2935,11 @@ fn app_picker_row(
                         .child(meta),
                 ),
         )
+        .when(conflicted, |d| {
+            d.when_some(in_use_by, |el, ch_name| {
+                el.child(conflict_pill(format!("In use · {ch_name}"), false, p))
+            })
+        })
         .when(checked, |d| d.child(icon(CHECK, 14.0, p.accent)))
 }
 
@@ -2613,6 +2947,45 @@ fn app_picker_row(
 mod tests {
     use super::*;
     use gpui::{point, size};
+
+    #[test]
+    fn can_remove_mix_requires_more_than_one_visible_mix() {
+        use crate::domain::models::CustomMixState;
+        use uuid::Uuid;
+
+        let mut state = MixerState::empty();
+        // Default MixerState::empty() has Monitor + Stream visible (count = 2).
+        assert_eq!(state.visible_mix_count(), 2);
+        assert!(can_remove_mix(&state));
+
+        // Hiding Stream leaves only Monitor (count = 1): cannot remove last mix.
+        state.master.hide_stream_mix = true;
+        assert_eq!(state.visible_mix_count(), 1);
+        assert!(!can_remove_mix(&state));
+
+        // Adding a custom mix brings visible count to 2: both mixes can be removed.
+        let id = Uuid::new_v4();
+        state.custom_mixes.push(CustomMixState {
+            id,
+            name: "IEM".into(),
+            kind: MixKind::Hardware,
+            output_device_id: None,
+            gain_db: 0.0,
+            muted: false,
+            color_accent: "#38BDF8".into(),
+        });
+        assert_eq!(state.visible_mix_count(), 2);
+        assert!(can_remove_mix(&state));
+
+        // Hiding Monitor too leaves only the 1 custom mix: cannot remove the sole mix.
+        state.master.hide_monitor_mix = true;
+        assert_eq!(state.visible_mix_count(), 1);
+        assert!(!can_remove_mix(&state));
+        assert_eq!(
+            MatrixMixTarget::Custom(id).to_column_id(),
+            MixColumnId::Custom { id }
+        );
+    }
 
     #[test]
     fn popover_placement_clamps_and_flips_upward_on_maximized_bottom_click() {
@@ -2733,5 +3106,208 @@ mod tests {
         assert_eq!(filter_audio_apps(&apps, "spot")[0].pid, 100);
         assert_eq!(filter_audio_apps(&apps, "obs64")[0].pid, 200);
         assert!(filter_audio_apps(&apps, "discord").is_empty());
+    }
+
+    #[test]
+    fn source_conflict_helpers_catch_duplicate_apps_inputs_and_loopback_buses() {
+        use crate::domain::models::{ChannelConfig, ChannelKind, CustomMixState};
+        use uuid::Uuid;
+
+        let mut state = MixerState::empty();
+        let hp = AudioDeviceInfo {
+            id: "hp-1".into(),
+            name: "Headphones".into(),
+            direction: AudioDirection::Output,
+            is_default: true,
+            is_elgato_virtual: false,
+            sample_rate: 48_000,
+            channels: 2,
+        };
+        let cable = AudioDeviceInfo {
+            id: "cable-1".into(),
+            name: "CABLE Input (VB-Audio Virtual Cable)".into(),
+            direction: AudioDirection::Output,
+            is_default: false,
+            is_elgato_virtual: false,
+            sample_rate: 48_000,
+            channels: 2,
+        };
+        let vaio = AudioDeviceInfo {
+            id: "vaio-1".into(),
+            name: "VoiceMeeter Input".into(),
+            direction: AudioDirection::Output,
+            is_default: false,
+            is_elgato_virtual: false,
+            sample_rate: 48_000,
+            channels: 2,
+        };
+        let obs_mix = AudioDeviceInfo {
+            id: "obs-sink".into(),
+            name: "OBS Virtual Sink".into(),
+            direction: AudioDirection::Output,
+            is_default: false,
+            is_elgato_virtual: false,
+            sample_rate: 48_000,
+            channels: 2,
+        };
+        let mic_def = AudioDeviceInfo {
+            id: "mic-1".into(),
+            name: "USB Mic".into(),
+            direction: AudioDirection::Input,
+            is_default: true,
+            is_elgato_virtual: false,
+            sample_rate: 48_000,
+            channels: 1,
+        };
+        let mic_line = AudioDeviceInfo {
+            id: "line-2".into(),
+            name: "Focusrite Line".into(),
+            direction: AudioDirection::Input,
+            is_default: false,
+            is_elgato_virtual: false,
+            sample_rate: 48_000,
+            channels: 2,
+        };
+
+        state.master.stream.output_device_id = Some("cable-1".into());
+        state.custom_mixes.push(CustomMixState {
+            id: Uuid::new_v4(),
+            name: "OBS Bus".into(),
+            kind: MixKind::Virtual,
+            output_device_id: Some("obs-sink".into()),
+            gain_db: 0.0,
+            muted: false,
+            color_accent: "#10B981".into(),
+        });
+
+        let ch_app = ChannelState::from_config(
+            ChannelConfig {
+                name: "Music".into(),
+                kind: ChannelKind::Music,
+                input_device_id: None,
+                color_accent: None,
+                source: Some(AudioSource::Application {
+                    process_name: "Spotify.exe".into(),
+                    pid: Some(42),
+                    isolated_device_id: None,
+                    isolated_device_name: None,
+                }),
+            },
+            0,
+        );
+        let ch_mic = ChannelState::from_config(
+            ChannelConfig {
+                name: "Mic".into(),
+                kind: ChannelKind::Mic,
+                input_device_id: None,
+                color_accent: None,
+                source: Some(AudioSource::DefaultInput),
+            },
+            1,
+        );
+        let ch_line = ChannelState::from_config(
+            ChannelConfig {
+                name: "Line".into(),
+                kind: ChannelKind::Aux,
+                input_device_id: None,
+                color_accent: None,
+                source: Some(AudioSource::InputDevice {
+                    device_id: "line-2".into(),
+                }),
+            },
+            2,
+        );
+        let ch_vaio = ChannelState::from_config(
+            ChannelConfig {
+                name: "Game VAIO".into(),
+                kind: ChannelKind::Game,
+                input_device_id: None,
+                color_accent: None,
+                source: Some(AudioSource::LoopbackDevice {
+                    device_id: "vaio-1".into(),
+                }),
+            },
+            3,
+        );
+        let ch_sys = ChannelState::from_config(
+            ChannelConfig {
+                name: "System".into(),
+                kind: ChannelKind::System,
+                input_device_id: None,
+                color_accent: None,
+                source: Some(AudioSource::DefaultSystemLoopback),
+            },
+            4,
+        );
+
+        let app_id = ch_app.id;
+        let vaio_id = ch_vaio.id;
+        let sys_id = ch_sys.id;
+        state.channels = vec![ch_app, ch_mic, ch_line, ch_vaio, ch_sys];
+        let devices = vec![
+            hp.clone(),
+            cable.clone(),
+            vaio.clone(),
+            obs_mix.clone(),
+            mic_def.clone(),
+            mic_line.clone(),
+        ];
+
+        assert_eq!(
+            app_in_use_by(&state.channels, "spotify", None).as_deref(),
+            Some("Music")
+        );
+        assert_eq!(
+            app_in_use_by(&state.channels, "Spotify.exe", Some(app_id)),
+            None
+        );
+
+        assert_eq!(
+            input_device_in_use_by(&state.channels, &mic_def, None).as_deref(),
+            Some("Mic")
+        );
+        assert_eq!(
+            input_device_in_use_by(&state.channels, &mic_line, None).as_deref(),
+            Some("Line")
+        );
+
+        assert_eq!(
+            system_loopback_in_use_by(&state.channels, None).as_deref(),
+            Some("System")
+        );
+        assert_eq!(
+            system_loopback_in_use_by(&state.channels, Some(sys_id)),
+            None
+        );
+
+        // Implicit default A1 output triggers ActiveOutput("My Mix").
+        assert_eq!(
+            loopback_conflict(&state, &devices, &hp, None),
+            Some(LoopbackConflict::ActiveOutput("My Mix".into()))
+        );
+        // Explicit A1 overrides implicit default; System channel still flags default device InUseBy.
+        state.master.monitor.output_device_id = Some("other-dac".into());
+        assert_eq!(
+            loopback_conflict(&state, &devices, &hp, None),
+            Some(LoopbackConflict::InUseBy("System".into()))
+        );
+        assert_eq!(loopback_conflict(&state, &devices, &hp, Some(sys_id)), None);
+
+        assert_eq!(
+            loopback_conflict(&state, &devices, &cable, None),
+            Some(LoopbackConflict::ActiveOutput("Stream Mix".into()))
+        );
+        assert_eq!(
+            loopback_conflict(&state, &devices, &obs_mix, None),
+            Some(LoopbackConflict::ActiveOutput("OBS Bus".into()))
+        );
+        assert_eq!(
+            loopback_conflict(&state, &devices, &vaio, None),
+            Some(LoopbackConflict::InUseBy("Game VAIO".into()))
+        );
+        assert_eq!(
+            loopback_conflict(&state, &devices, &vaio, Some(vaio_id)),
+            None
+        );
     }
 }

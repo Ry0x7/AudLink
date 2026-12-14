@@ -12,14 +12,14 @@ use crate::audio::app_routing::detect_virtual_sink_summary;
 use crate::domain::models::{
     AudioDeviceInfo, AudioDirection, AudioSource, BananaBus, BusRoutingMatrix, ChannelConfig,
     ChannelKind, ChannelMixSend, ChannelState, CustomMixState, EqBandKind, HighPassFilterConfig,
-    InputChannelMode, IntellipanMode, MasterBusState, MixKind, ParametricEqBand, SimpleFxConfig,
-    VoicePreset, MAX_CHANNELS, MAX_COMP_ATTACK_MS, MAX_COMP_MAKEUP_DB, MAX_COMP_RATIO,
-    MAX_COMP_RELEASE_MS, MAX_COMP_THRESHOLD_DB, MAX_EQ_FREQ_HZ, MAX_EQ_GAIN_DB, MAX_EQ_Q,
-    MAX_GAIN_DB, MAX_GATE_ATTACK_MS, MAX_GATE_HOLD_MS, MAX_GATE_RELEASE_MS, MAX_GATE_THRESHOLD_DB,
-    MAX_LIMITER_CEILING_DB, MAX_NAME_LEN, MIN_COMP_ATTACK_MS, MIN_COMP_MAKEUP_DB, MIN_COMP_RATIO,
-    MIN_COMP_RELEASE_MS, MIN_COMP_THRESHOLD_DB, MIN_EQ_FREQ_HZ, MIN_EQ_GAIN_DB, MIN_EQ_Q,
-    MIN_GAIN_DB, MIN_GATE_ATTACK_MS, MIN_GATE_HOLD_MS, MIN_GATE_RELEASE_MS, MIN_GATE_THRESHOLD_DB,
-    MIN_LIMITER_CEILING_DB,
+    InputChannelMode, IntellipanMode, MasterBusState, MixColumnId, MixKind, ParametricEqBand,
+    SimpleFxConfig, VoicePreset, MAX_CHANNELS, MAX_COMP_ATTACK_MS, MAX_COMP_MAKEUP_DB,
+    MAX_COMP_RATIO, MAX_COMP_RELEASE_MS, MAX_COMP_THRESHOLD_DB, MAX_EQ_FREQ_HZ, MAX_EQ_GAIN_DB,
+    MAX_EQ_Q, MAX_GAIN_DB, MAX_GATE_ATTACK_MS, MAX_GATE_HOLD_MS, MAX_GATE_RELEASE_MS,
+    MAX_GATE_THRESHOLD_DB, MAX_LIMITER_CEILING_DB, MAX_NAME_LEN, MIN_COMP_ATTACK_MS,
+    MIN_COMP_MAKEUP_DB, MIN_COMP_RATIO, MIN_COMP_RELEASE_MS, MIN_COMP_THRESHOLD_DB, MIN_EQ_FREQ_HZ,
+    MIN_EQ_GAIN_DB, MIN_EQ_Q, MIN_GAIN_DB, MIN_GATE_ATTACK_MS, MIN_GATE_HOLD_MS,
+    MIN_GATE_RELEASE_MS, MIN_GATE_THRESHOLD_DB, MIN_LIMITER_CEILING_DB,
 };
 use crate::domain::presets::apply_simple_comp_gate;
 use crate::error::{AudLinkError, Result};
@@ -76,6 +76,7 @@ pub struct VoicemeeterImportResult {
     pub channels: Vec<ChannelState>,
     pub master: MasterBusState,
     pub custom_mixes: Vec<CustomMixState>,
+    pub mix_order: Vec<MixColumnId>,
     pub strips_imported: usize,
     pub buses_imported: usize,
     pub matched_devices: usize,
@@ -83,6 +84,37 @@ pub struct VoicemeeterImportResult {
     pub mic_dsp_imported: Vec<String>,
     pub auto_wired_mic_output: Option<String>,
     pub patch_insert_strips: Vec<String>,
+}
+
+/// Matches Voicemeeter virtual playback endpoints (`1` = VAIO, `2` = VAIO Aux, `3` = VAIO 3)
+/// excluding any endpoint id already assigned to an output bus or another strip.
+pub(crate) fn match_voicemeeter_vaio_output<'a>(
+    slot: usize,
+    devices: &'a [AudioDeviceInfo],
+    excluded_ids: &HashSet<String>,
+) -> Option<&'a AudioDeviceInfo> {
+    devices.iter().find(|d| {
+        if d.direction != AudioDirection::Output || excluded_ids.contains(&d.id) {
+            return false;
+        }
+        let lower = d.name.to_ascii_lowercase();
+        match slot {
+            1 => {
+                (lower.contains("voicemeeter input") || lower.contains("voicemeeter vaio"))
+                    && !lower.contains("aux")
+                    && !lower.contains("vaio3")
+                    && !lower.contains("vaio 3")
+            }
+            2 => {
+                (lower.contains("voicemeeter aux input")
+                    || (lower.contains("voicemeeter") && lower.contains("aux")))
+                    && !lower.contains("vaio3")
+                    && !lower.contains("vaio 3")
+            }
+            3 => lower.contains("vaio3") || lower.contains("vaio 3"),
+            _ => false,
+        }
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -165,6 +197,112 @@ pub fn parse_voicemeeter_xml(
     let mut matched_devices = 0usize;
     let mut unmatched_devices = Vec::new();
     let mut unmatched_seen = HashSet::new();
+
+    // Build MasterBusState (A1 = monitor, B1 = stream) and map active A2/A3/B2 (+ Potato A4/A5/B3)
+    // directly into Custom Mixes first so virtual VAIO strip binding never collides with output buses.
+    let mut master = MasterBusState {
+        voicemeeter_mode: true,
+        dual_output_mirror_audition: false,
+        monitor_label: Some("A1".to_owned()),
+        stream_label: Some("B1".to_owned()),
+        ..MasterBusState::default()
+    };
+
+    let mut unmatched_outputs = Vec::new();
+    for (out_idx, raw_name) in &doc.output_devs {
+        let target = if *out_idx == 1 {
+            Some(BusTarget::Builtin(BananaBus::A1))
+        } else {
+            active_extra_specs
+                .iter()
+                .position(|s| s.output_dev_idx == Some(*out_idx))
+                .map(BusTarget::Custom)
+        };
+        let Some(target) = target else {
+            continue;
+        };
+        if let Some(dev) = fuzzy_match_device(raw_name, AudioDirection::Output, devices) {
+            match target {
+                BusTarget::Builtin(bus) => {
+                    master.bus_mut(bus).output_device_id = Some(dev.id.clone())
+                }
+                BusTarget::Custom(idx) => custom_mixes[idx].output_device_id = Some(dev.id.clone()),
+            }
+            matched_devices += 1;
+        } else {
+            unmatched_outputs.push(raw_name.clone());
+        }
+    }
+
+    let mut buses_imported = 0usize;
+    let b1_bus_idx = if is_potato { 6 } else { 4 };
+    let max_bus_idx = if is_potato { 8 } else { 5 };
+    for (bus_idx, attrs) in doc.buses {
+        if !(1..=max_bus_idx).contains(&bus_idx) {
+            continue;
+        }
+        buses_imported += 1;
+        let db =
+            parse_f32_attr(&attrs, &["dblevel", "gain"]).map(|v| v.clamp(MIN_GAIN_DB, MAX_GAIN_DB));
+        let muted = parse_bool_attr(&attrs, "mute");
+        // `mono` is recognized and validated without error; bus state tracks gain/mute/device.
+        let _ = parse_bool_attr(&attrs, "mono");
+        let target = if bus_idx == 1 {
+            Some(BusTarget::Builtin(BananaBus::A1))
+        } else if bus_idx == b1_bus_idx {
+            Some(BusTarget::Builtin(BananaBus::B1))
+        } else {
+            active_extra_specs
+                .iter()
+                .position(|s| s.bus_idx == bus_idx)
+                .map(BusTarget::Custom)
+        };
+        match target {
+            Some(BusTarget::Builtin(bus)) => {
+                let slot = master.bus_mut(bus);
+                if let Some(db) = db {
+                    slot.gain_db = db;
+                }
+                if let Some(muted) = muted {
+                    slot.muted = muted;
+                }
+                slot.sync_linear_gain();
+            }
+            Some(BusTarget::Custom(idx)) => {
+                let mix = &mut custom_mixes[idx];
+                if let Some(db) = db {
+                    mix.gain_db = db;
+                }
+                if let Some(muted) = muted {
+                    mix.muted = muted;
+                }
+            }
+            None => {}
+        }
+    }
+
+    let mut used_output_ids: HashSet<String> = BananaBus::ALL
+        .into_iter()
+        .filter_map(|b| master.bus(b).output_device_id.clone())
+        .chain(
+            custom_mixes
+                .iter()
+                .filter_map(|m| m.output_device_id.clone()),
+        )
+        .collect();
+    let default_output_id = devices
+        .iter()
+        .find(|d| d.direction == AudioDirection::Output && d.is_default)
+        .map(|d| d.id.as_str());
+    let effective_a1 = master
+        .monitor
+        .output_device_id
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .or(default_output_id);
+    let system_isolated = default_output_id
+        .is_some_and(|def_id| effective_a1 != Some(def_id) && !used_output_ids.contains(def_id));
+
     let mut record_unmatched = |raw_name: &str| {
         let cleaned = strip_vm_driver_prefix(raw_name).trim();
         let display = if cleaned.is_empty() {
@@ -181,16 +319,25 @@ pub fn parse_voicemeeter_xml(
     let mut channels = Vec::with_capacity(doc.strips.len().min(MAX_CHANNELS));
     let mut mic_dsp_imported: Vec<String> = Vec::new();
     let mut patch_insert_strips = Vec::new();
+    let mut claimed_input_ids: HashSet<String> = HashSet::new();
+    let mut excluded_loopback_ids = used_output_ids.clone();
+    let mut claimed_loopback_ids: HashSet<String> = HashSet::new();
+    let mut claimed_default_system = false;
     for (order, (strip_idx, attrs)) in doc.strips.into_iter().take(MAX_CHANNELS).enumerate() {
         let raw_input_dev = doc.input_devs.get(&strip_idx).map(String::as_str);
         let matched_in = raw_input_dev.and_then(|name| {
             let found = fuzzy_match_device(name, AudioDirection::Input, devices);
-            if found.is_some() {
-                matched_devices += 1;
+            if let Some(dev) = found {
+                if claimed_input_ids.insert(dev.id.clone()) {
+                    matched_devices += 1;
+                    Some(dev)
+                } else {
+                    None
+                }
             } else {
                 record_unmatched(name);
+                None
             }
-            found
         });
 
         let raw_name = attrs
@@ -201,11 +348,34 @@ pub fn parse_voicemeeter_xml(
         let name = sanitize_strip_name(raw_name, strip_idx, is_potato);
         let kind = infer_strip_kind(strip_idx, &name, raw_input_dev, is_potato);
 
-        let source = match matched_in {
-            Some(dev) => AudioSource::InputDevice {
+        let vaio_slot = if is_potato {
+            (6..=8).contains(&strip_idx).then(|| strip_idx - 5)
+        } else {
+            (4..=5).contains(&strip_idx).then(|| strip_idx - 3)
+        };
+        let mut unisolated_system_fallback = false;
+        let source = if let Some(dev) = matched_in {
+            AudioSource::InputDevice {
                 device_id: dev.id.clone(),
-            },
-            None => AudioSource::None,
+            }
+        } else if let Some(slot) = vaio_slot {
+            if let Some(dev) = match_voicemeeter_vaio_output(slot, devices, &excluded_loopback_ids)
+            {
+                excluded_loopback_ids.insert(dev.id.clone());
+                claimed_loopback_ids.insert(dev.id.clone());
+                matched_devices += 1;
+                AudioSource::LoopbackDevice {
+                    device_id: dev.id.clone(),
+                }
+            } else if slot == 1 && !claimed_default_system {
+                claimed_default_system = true;
+                unisolated_system_fallback = !system_isolated;
+                AudioSource::DefaultSystemLoopback
+            } else {
+                AudioSource::None
+            }
+        } else {
+            AudioSource::None
         };
 
         let mut ch = ChannelState::from_config(
@@ -232,6 +402,9 @@ pub fn parse_voicemeeter_xml(
 
         let routes = parse_strip_routes(&attrs);
         ch.set_bus_routes(routes);
+        if unisolated_system_fallback {
+            ch.set_route(BananaBus::A1, false);
+        }
         ch.custom_sends = active_extra_specs
             .iter()
             .zip(&custom_mixes)
@@ -339,95 +512,25 @@ pub fn parse_voicemeeter_xml(
         channels.push(ch);
     }
 
-    // Build MasterBusState (A1 = monitor, B1 = stream) and map active A2/A3/B2 (+ Potato A4/A5/B3)
-    // directly into Custom Mixes so Dual Physical Output stays free and never clashes with A2.
-    let mut master = MasterBusState::default();
-
-    for (out_idx, raw_name) in &doc.output_devs {
-        let target = if *out_idx == 1 {
-            Some(BusTarget::Builtin(BananaBus::A1))
-        } else {
-            active_extra_specs
-                .iter()
-                .position(|s| s.output_dev_idx == Some(*out_idx))
-                .map(BusTarget::Custom)
-        };
-        let Some(target) = target else {
-            continue;
-        };
-        if let Some(dev) = fuzzy_match_device(raw_name, AudioDirection::Output, devices) {
-            match target {
-                BusTarget::Builtin(bus) => {
-                    master.bus_mut(bus).output_device_id = Some(dev.id.clone())
-                }
-                BusTarget::Custom(idx) => custom_mixes[idx].output_device_id = Some(dev.id.clone()),
-            }
-            matched_devices += 1;
-        } else {
-            record_unmatched(raw_name);
-        }
-    }
-
-    let mut buses_imported = 0usize;
-    let b1_bus_idx = if is_potato { 6 } else { 4 };
-    let max_bus_idx = if is_potato { 8 } else { 5 };
-    for (bus_idx, attrs) in doc.buses {
-        if !(1..=max_bus_idx).contains(&bus_idx) {
-            continue;
-        }
-        buses_imported += 1;
-        let db =
-            parse_f32_attr(&attrs, &["dblevel", "gain"]).map(|v| v.clamp(MIN_GAIN_DB, MAX_GAIN_DB));
-        let muted = parse_bool_attr(&attrs, "mute");
-        // `mono` is recognized and validated without error; bus state tracks gain/mute/device.
-        let _ = parse_bool_attr(&attrs, "mono");
-        let target = if bus_idx == 1 {
-            Some(BusTarget::Builtin(BananaBus::A1))
-        } else if bus_idx == b1_bus_idx {
-            Some(BusTarget::Builtin(BananaBus::B1))
-        } else {
-            active_extra_specs
-                .iter()
-                .position(|s| s.bus_idx == bus_idx)
-                .map(BusTarget::Custom)
-        };
-        match target {
-            Some(BusTarget::Builtin(bus)) => {
-                let slot = master.bus_mut(bus);
-                if let Some(db) = db {
-                    slot.gain_db = db;
-                }
-                if let Some(muted) = muted {
-                    slot.muted = muted;
-                }
-                slot.sync_linear_gain();
-            }
-            Some(BusTarget::Custom(idx)) => {
-                let mix = &mut custom_mixes[idx];
-                if let Some(db) = db {
-                    mix.gain_db = db;
-                }
-                if let Some(muted) = muted {
-                    mix.muted = muted;
-                }
-            }
-            None => {}
-        }
+    for raw_name in unmatched_outputs {
+        record_unmatched(&raw_name);
     }
 
     // Auto-wire the Mic's existing B1 (or B2/B3 Custom Mix) route into a two-way virtual cable
-    // for Discord/OBS. Unrouted mics stay untouched; never reuse the A1 device to avoid echo.
+    // for Discord/OBS. Unrouted mics stay untouched; never reuse A1 or a VAIO loopback endpoint.
     let mut auto_wired_mic_output = None;
     let sinks = detect_virtual_sink_summary(devices);
     if let (Some((sink, _)), Some(mic)) = (
         &sinks.recommended_discord_output,
         channels.iter().find(|c| c.kind == ChannelKind::Mic),
     ) {
-        let a1_is_sink = master.monitor.output_device_id.as_deref() == Some(sink.id.as_str());
-        if !a1_is_sink {
+        let collides =
+            used_output_ids.contains(&sink.id) || claimed_loopback_ids.contains(&sink.id);
+        if !collides {
             if mic.route_to_stream {
                 if master.stream.output_device_id.is_none() {
                     master.stream.output_device_id = Some(sink.id.clone());
+                    used_output_ids.insert(sink.id.clone());
                     matched_devices += 1;
                     let hint = sinks
                         .discord_capture_hint()
@@ -446,6 +549,7 @@ pub fn parse_voicemeeter_xml(
             }) {
                 if mix.output_device_id.is_none() {
                     mix.output_device_id = Some(sink.id.clone());
+                    used_output_ids.insert(sink.id.clone());
                     matched_devices += 1;
                     let hint = sinks
                         .discord_capture_hint()
@@ -459,11 +563,26 @@ pub fn parse_voicemeeter_xml(
         }
     }
 
+    let mut mix_order = Vec::with_capacity(custom_mixes.len() + 2);
+    mix_order.push(MixColumnId::Monitor);
+    for mix in &custom_mixes {
+        if mix.kind == MixKind::Hardware {
+            mix_order.push(MixColumnId::Custom { id: mix.id });
+        }
+    }
+    mix_order.push(MixColumnId::Stream);
+    for mix in &custom_mixes {
+        if mix.kind == MixKind::Virtual {
+            mix_order.push(MixColumnId::Custom { id: mix.id });
+        }
+    }
+
     let strips_imported = channels.len();
     Ok(VoicemeeterImportResult {
         channels,
         master,
         custom_mixes,
+        mix_order,
         strips_imported,
         buses_imported,
         matched_devices,
@@ -1549,8 +1668,20 @@ mod tests {
         assert_eq!(res.channels[3].monitor_gain_db, MAX_GAIN_DB);
         assert_eq!(res.channels[4].name, "VAIO Aux");
 
-        // Master buses A1/B1 + A2/B2 Custom Mixes; Dual Output mirroring stays enabled.
-        assert!(res.master.dual_output_mirror_audition);
+        // Master buses A1/B1 + A2/B2 Custom Mixes; Voicemeeter mode disables Dual Output mirroring.
+        assert!(res.master.voicemeeter_mode);
+        assert!(!res.master.dual_output_mirror_audition);
+        assert_eq!(res.master.monitor_label.as_deref(), Some("A1"));
+        assert_eq!(res.master.stream_label.as_deref(), Some("B1"));
+        assert_eq!(
+            res.mix_order,
+            vec![
+                MixColumnId::Monitor,
+                MixColumnId::Custom { id: a2_mix.id },
+                MixColumnId::Stream,
+                MixColumnId::Custom { id: b2_mix.id },
+            ]
+        );
         assert_eq!(
             res.master.monitor.output_device_id.as_deref(),
             Some("out-hp")
@@ -1724,7 +1855,10 @@ mod tests {
         assert_eq!(res.channels[5].kind, ChannelKind::System);
 
         // Built-in buses: 1->A1 (Monitor), 6->B1 (Stream); extra buses A2..A5, B2, B3 -> Custom Mixes.
-        assert!(res.master.dual_output_mirror_audition);
+        assert!(res.master.voicemeeter_mode);
+        assert!(!res.master.dual_output_mirror_audition);
+        assert_eq!(res.master.monitor_label.as_deref(), Some("A1"));
+        assert_eq!(res.master.stream_label.as_deref(), Some("B1"));
         assert_eq!(
             res.master.monitor.output_device_id.as_deref(),
             Some("out-hp")
@@ -1848,7 +1982,7 @@ mod tests {
             master: res.master.clone(),
             engine: crate::domain::models::AudioEngineConfig::default(),
             custom_mixes: res.custom_mixes.clone(),
-            mix_order: Vec::new(),
+            mix_order: res.mix_order.clone(),
         })
         .expect("imported snapshot must validate");
     }
@@ -2089,5 +2223,175 @@ mod tests {
             .output_device_id
             .is_none());
         assert!(!unrouted.channels[0].bus_routes.b1);
+    }
+
+    #[test]
+    fn potato_xml_binds_vaio_endpoints_canonical_order_dedupes_and_falls_back() {
+        let potato_xml = r#"<?xml version="1.0" encoding="utf-8"?>
+        <VBAudioVoicemeeterSettings>
+          <VoiceMeeterDeviceConfiguration>
+            <InputDev index='1' name="WDM: Microphone (Focusrite USB Audio)" />
+            <InputDev index='2' name="WDM: Microphone (Focusrite USB Audio)" />
+            <OutputDev index='1' name="WDM: Headphones (Realtek(R) Audio)" />
+            <OutputDev index='2' name="WDM: Speakers (Edifier)" />
+            <OutputDev index='3' name="WDM: Monitor Audio" />
+            <OutputDev index='4' name="WDM: DAC Aux" />
+            <OutputDev index='5' name="WDM: Studio Monitors" />
+          </VoiceMeeterDeviceConfiguration>
+          <VoiceMeeterParameters>
+            <Strip index='1' name="Mic 1" busa1='0' busb1='1' />
+            <Strip index='2' name="Duplicate Mic" busa1='0' busb1='1' />
+            <Strip index='3' name="HW Input 3" />
+            <Strip index='4' name="HW Input 4" />
+            <Strip index='5' name="HW Input 5" />
+            <Strip index='6' name="VAIO" busa1='1' busb1='1' />
+            <Strip index='7' name="VAIO Aux" busa1='1' busb2='1' />
+            <Strip index='8' name="VAIO 3" busa1='1' busb3='1' />
+            <Bus index='1' />
+            <Bus index='2' />
+            <Bus index='3' />
+            <Bus index='4' />
+            <Bus index='5' />
+            <Bus index='6' />
+            <Bus index='7' />
+            <Bus index='8' />
+          </VoiceMeeterParameters>
+        </VBAudioVoicemeeterSettings>"#;
+
+        let mut hp = dev(
+            "out-hp",
+            "Headphones (Realtek(R) Audio)",
+            AudioDirection::Output,
+        );
+        hp.is_default = true;
+        let devices = vec![
+            dev(
+                "in-focusrite",
+                "Microphone (Focusrite USB Audio)",
+                AudioDirection::Input,
+            ),
+            hp.clone(),
+            dev("out-spk", "Speakers (Edifier)", AudioDirection::Output),
+            dev("out-mon", "Monitor Audio", AudioDirection::Output),
+            dev("out-dac", "DAC Aux", AudioDirection::Output),
+            dev("out-studio", "Studio Monitors", AudioDirection::Output),
+            dev(
+                "vm-vaio",
+                "VoiceMeeter Input (VB-Audio VoiceMeeter VAIO)",
+                AudioDirection::Output,
+            ),
+            dev(
+                "vm-aux",
+                "VoiceMeeter Aux Input (VB-Audio VoiceMeeter AUX VAIO)",
+                AudioDirection::Output,
+            ),
+            dev(
+                "vm-vaio3",
+                "VoiceMeeter VAIO3 Input (VB-Audio VoiceMeeter VAIO3)",
+                AudioDirection::Output,
+            ),
+            dev(
+                "vb-cable",
+                "CABLE Input (VB-Audio Virtual Cable)",
+                AudioDirection::Output,
+            ),
+        ];
+
+        let res = parse_voicemeeter_xml(potato_xml, &devices).expect("potato parse");
+        assert_valid_snapshot(&res);
+        assert!(res.master.voicemeeter_mode);
+        assert!(!res.master.dual_output_mirror_audition);
+        assert_eq!(res.master.monitor_label.as_deref(), Some("A1"));
+        assert_eq!(res.master.stream_label.as_deref(), Some("B1"));
+
+        // Canonical mix order: A1, A2, A3, A4, A5, B1, B2, B3.
+        let by_name = |name: &str| res.custom_mixes.iter().find(|m| m.name == name).unwrap().id;
+        assert_eq!(
+            res.mix_order,
+            vec![
+                MixColumnId::Monitor,
+                MixColumnId::Custom { id: by_name("A2") },
+                MixColumnId::Custom { id: by_name("A3") },
+                MixColumnId::Custom { id: by_name("A4") },
+                MixColumnId::Custom { id: by_name("A5") },
+                MixColumnId::Stream,
+                MixColumnId::Custom { id: by_name("B2") },
+                MixColumnId::Custom { id: by_name("B3") },
+            ]
+        );
+
+        // Strip 2 repeats Strip 1's hardware input and is deduplicated to None.
+        assert_eq!(
+            res.channels[0].source,
+            AudioSource::InputDevice {
+                device_id: "in-focusrite".into()
+            }
+        );
+        assert_eq!(res.channels[1].source, AudioSource::None);
+
+        // VAIO / VAIO Aux / VAIO 3 bind to distinct Voicemeeter output endpoints.
+        assert_eq!(
+            res.channels[5].source,
+            AudioSource::LoopbackDevice {
+                device_id: "vm-vaio".into()
+            }
+        );
+        assert_eq!(
+            res.channels[6].source,
+            AudioSource::LoopbackDevice {
+                device_id: "vm-aux".into()
+            }
+        );
+        assert_eq!(
+            res.channels[7].source,
+            AudioSource::LoopbackDevice {
+                device_id: "vm-vaio3".into()
+            }
+        );
+        // Mic B1 wires to VB-Cable without colliding with A1 or VAIO loopbacks.
+        assert_eq!(
+            res.master.stream.output_device_id.as_deref(),
+            Some("vb-cable")
+        );
+
+        // If A1 already outputs to VoiceMeeter Input, Strip 6 must NOT loopback-capture A1.
+        let collision_xml = r#"<VBAudioVoicemeeterSettings>
+          <VoiceMeeterDeviceConfiguration>
+            <OutputDev index='1' name="WDM: VoiceMeeter Input (VB-Audio VoiceMeeter VAIO)" />
+          </VoiceMeeterDeviceConfiguration>
+          <VoiceMeeterParameters>
+            <Strip index='6' name="VAIO" busa1='1' busb1='1' />
+            <Strip index='7' name="VAIO Aux" busa1='1' busb1='1' />
+          </VoiceMeeterParameters>
+        </VBAudioVoicemeeterSettings>"#;
+        let collided = parse_voicemeeter_xml(collision_xml, &devices).expect("collision safe");
+        assert_ne!(
+            collided.channels[0].source,
+            AudioSource::LoopbackDevice {
+                device_id: "vm-vaio".into()
+            }
+        );
+
+        // Without Voicemeeter devices installed, VAIO falls back to DefaultSystemLoopback
+        // with A1 off (echo-safe when A1 is Windows default), and VAIO Aux / VAIO 3 stay None.
+        let no_vm_xml = r#"<VBAudioVoicemeeterSettings>
+          <VoiceMeeterDeviceConfiguration>
+            <OutputDev index='1' name="WDM: Headphones (Realtek(R) Audio)" />
+          </VoiceMeeterDeviceConfiguration>
+          <VoiceMeeterParameters>
+            <Strip index='6' name="VAIO" busa1='1' busb1='1' />
+            <Strip index='7' name="VAIO Aux" busa1='1' busb1='1' />
+            <Strip index='8' name="VAIO 3" busa1='1' busb1='1' />
+          </VoiceMeeterParameters>
+        </VBAudioVoicemeeterSettings>"#;
+        let fallback = parse_voicemeeter_xml(no_vm_xml, &[hp]).expect("fallback parse");
+        assert_eq!(
+            fallback.channels[0].source,
+            AudioSource::DefaultSystemLoopback
+        );
+        assert!(!fallback.channels[0].route_to_monitor);
+        assert!(fallback.channels[0].route_to_stream);
+        assert_eq!(fallback.channels[1].source, AudioSource::None);
+        assert_eq!(fallback.channels[2].source, AudioSource::None);
     }
 }

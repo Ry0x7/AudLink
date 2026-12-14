@@ -9,6 +9,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui::{
     canvas, div, prelude::*, px, Bounds, Context, ElementId, Entity, Hsla, IntoElement,
@@ -19,12 +20,13 @@ use crate::domain::models::{
     ChannelId, MeterReading, MeterSnapshot, MixColumnId, MixId, MixerState, OutputBus,
     RecordingSource, SpectrumData, MIN_GAIN_DB,
 };
+use crate::domain::service::MixerService;
 use crate::ui::components::capsule_fader::{
     paint_capsule, COMPACT_INSET, COMPACT_THUMB, COMPACT_TRACK_H, INSET, THUMB, TRACK_H,
 };
 use crate::ui::components::controls::{slider_gestures, SliderHandler, SliderInput};
 use crate::ui::components::meter_bar::{gr_bar, horizontal_meter, vertical_meter};
-use crate::ui::components::spectrum_view::paint_spectrum_bands;
+use crate::ui::components::spectrum_view::{paint_eco_spectrum_floor, paint_spectrum_bands};
 use crate::ui::design::theme::{alpha, Palette};
 use crate::ui::design::tokens::RADIUS_PILL;
 use crate::ui::design::typography::{tabular_nums, MONO_FONT_FAMILY};
@@ -41,6 +43,12 @@ pub(crate) enum MeterSource {
     Recording(RecordingSource),
 }
 
+struct TelemetryWake {
+    service: Arc<MixerService>,
+    window_hwnd: Rc<Cell<isize>>,
+    ui_hidden: Rc<Cell<bool>>,
+}
+
 /// Shared reactive store holding the latest `MeterSnapshot`, Pro peak-hold/clip counters,
 /// and current visual theme/accent tokens for all live meter & spectrum widgets.
 pub(crate) struct MeterStore {
@@ -50,6 +58,8 @@ pub(crate) struct MeterStore {
     pub palette: Palette,
     pub master_spectrum_accent: Hsla,
     pub eq_spectrum_accent: Hsla,
+    pub eco_mode: bool,
+    telemetry_wake: Option<TelemetryWake>,
 }
 
 impl MeterStore {
@@ -61,6 +71,38 @@ impl MeterStore {
             master_spectrum_accent: palette.accent,
             eq_spectrum_accent: palette.accent,
             palette,
+            eco_mode: false,
+            telemetry_wake: None,
+        }
+    }
+
+    pub fn set_eco_mode(&mut self, eco: bool) {
+        self.eco_mode = eco;
+    }
+
+    pub fn attach_telemetry_wake(
+        &mut self,
+        service: Arc<MixerService>,
+        window_hwnd: Rc<Cell<isize>>,
+        ui_hidden: Rc<Cell<bool>>,
+    ) {
+        self.telemetry_wake = Some(TelemetryWake {
+            service,
+            window_hwnd,
+            ui_hidden,
+        });
+    }
+
+    /// Re-enables backend telemetry immediately on the first painted meter frame after tray/taskbar restore.
+    pub fn wake_telemetry_if_visible(&self) {
+        if let Some(wake) = &self.telemetry_wake {
+            if wake.ui_hidden.get()
+                && crate::ui::window_render_tier(wake.window_hwnd.get())
+                    != crate::ui::WindowRenderTier::Hidden
+            {
+                wake.ui_hidden.set(false);
+                wake.service.set_telemetry_power_mode(self.eco_mode, false);
+            }
         }
     }
 
@@ -203,23 +245,40 @@ impl LiveSpectrumView {
 impl Render for LiveSpectrumView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let store = self.store.read(cx);
-        let data = store.spectrum(self.selected_channel);
+        store.wake_telemetry_if_visible();
         let palette = store.palette;
-        let accent = if self.selected_channel {
-            store.eq_spectrum_accent
-        } else {
-            store.master_spectrum_accent
-        };
         let compact = self.compact;
         let eq_backdrop = self.eq_backdrop;
 
-        let el = canvas(
-            |b, _, _| b,
-            move |b, _, window, _| {
-                paint_spectrum_bands(b, &data, accent, &palette, compact, eq_backdrop, window);
-            },
-        )
-        .size_full();
+        let el: gpui::AnyElement = if store.eco_mode {
+            if eq_backdrop {
+                div().size_full().into_any_element()
+            } else {
+                canvas(
+                    |b, _, _| b,
+                    move |b, _, window, _| {
+                        paint_eco_spectrum_floor(b, &palette, false, window);
+                    },
+                )
+                .size_full()
+                .into_any_element()
+            }
+        } else {
+            let data = store.spectrum(self.selected_channel);
+            let accent = if self.selected_channel {
+                store.eq_spectrum_accent
+            } else {
+                store.master_spectrum_accent
+            };
+            canvas(
+                |b, _, _| b,
+                move |b, _, window, _| {
+                    paint_spectrum_bands(b, &data, accent, &palette, compact, eq_backdrop, window);
+                },
+            )
+            .size_full()
+            .into_any_element()
+        };
 
         if let Some(h) = self.height_px {
             div().w_full().h(px(h)).child(el)
@@ -255,6 +314,7 @@ impl LiveMeterView {
 impl Render for LiveMeterView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let store = self.store.read(cx);
+        store.wake_telemetry_if_visible();
         let reading = store.reading_for(self.source.get());
         let p = store.palette;
         if self.vertical {
@@ -514,6 +574,7 @@ impl LiveCapsuleView {
 impl Render for LiveCapsuleView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let store = self.store.read(cx);
+        store.wake_telemetry_if_visible();
         let p = store.palette;
         let vis = self.visual.get();
         let meter = vis.source.map(|src| {
@@ -567,6 +628,7 @@ impl LiveRecorderMeterView {
 impl Render for LiveRecorderMeterView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let store = self.store.read(cx);
+        store.wake_telemetry_if_visible();
         let p = store.palette;
         let cfg = self.cfg.get();
         let meter = store.reading_for(MeterSource::Recording(cfg.source));
@@ -890,5 +952,24 @@ impl MeterViewCache {
         self.gate_badges
             .borrow_mut()
             .retain(|id, _| ch_ids.contains(id));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::system::settings::ThemeId;
+
+    #[test]
+    fn meter_store_eco_mode_defaults_false_and_toggles() {
+        let mut store = MeterStore::new(
+            MeterSnapshot::default(),
+            Palette::for_theme(ThemeId::ObsidianPro),
+        );
+        assert!(!store.eco_mode);
+        store.set_eco_mode(true);
+        assert!(store.eco_mode);
+        store.set_eco_mode(false);
+        assert!(!store.eco_mode);
     }
 }

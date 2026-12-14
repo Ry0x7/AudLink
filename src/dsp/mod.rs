@@ -96,6 +96,8 @@ pub struct ChannelDspProcessor {
     limiter: Limiter,
     meter: StereoMeter,
     last_reading: MeterReading,
+    silent_tail_frames: usize,
+    limiter_release_remaining: usize,
     config: DspChainConfig,
 }
 
@@ -134,6 +136,8 @@ impl ChannelDspProcessor {
             limiter: Limiter::new(sr),
             meter: StereoMeter::with_sample_rate(sr),
             last_reading: MeterReading::default(),
+            silent_tail_frames: 0,
+            limiter_release_remaining: 0,
             config: DspChainConfig::default(),
         };
         p.update_config(&DspChainConfig::default());
@@ -189,6 +193,9 @@ impl ChannelDspProcessor {
         self.compressor.set_config(&config.compressor, sr_u32);
         self.spatial.set_config(&config.spatial, sr_u32);
         self.limiter.set_config(&config.limiter, sr_u32);
+        if !self.limiter.is_enabled() {
+            self.limiter_release_remaining = 0;
+        }
     }
 
     /// Alias for `update_config`.
@@ -266,6 +273,82 @@ impl ChannelDspProcessor {
         &self.meter
     }
 
+    fn required_tail_frames(&self) -> usize {
+        if self.bypass {
+            return 0;
+        }
+        let mut tail = 0usize;
+        if self.anti_feedback.is_active() {
+            tail = tail.max(4096);
+        }
+        if self.spatial.is_active() {
+            tail = tail.max(2048);
+        }
+        if self.hpf_enabled
+            || self.bands.iter().any(|b| b.enabled)
+            || self.de_esser.is_enabled()
+            || self.gate.is_enabled()
+            || self.compressor.is_enabled()
+            || self.limiter.is_enabled()
+        {
+            tail = tail.max(1024);
+        }
+        if self.noise.is_active() {
+            tail = tail.max(960);
+        }
+        tail
+    }
+
+    /// True once active DSP tails, dynamics gain reduction, and meter ballistics have settled to silence.
+    pub fn is_settled_silent(&self) -> bool {
+        self.silent_tail_frames >= self.required_tail_frames()
+            && self.meter.is_settled_floor()
+            && (self.bypass
+                || ((!self.compressor.is_enabled() || self.compressor.gain_reduction_db() > -0.05)
+                    && (!self.de_esser.is_enabled() || self.de_esser.gain_reduction_db() > -0.05)
+                    && (!self.gate.is_enabled()
+                        || (!self.gate.is_open() && self.gate.current_gain() < 1e-4))
+                    && (!self.limiter.is_enabled() || self.limiter_release_remaining == 0)))
+    }
+
+    #[inline]
+    fn process_silence_settled(&mut self, frames: usize) {
+        if frames == 0 {
+            return;
+        }
+        self.silent_tail_frames = self.silent_tail_frames.saturating_add(frames);
+        self.limiter_release_remaining = 0;
+        self.meter.process_silence(frames);
+        self.meter.set_gate_open(false);
+        self.meter.set_gain_reduction_db(0.0);
+        self.last_reading = self.meter.reading();
+    }
+
+    /// Advances a silent block of `frames` samples, draining active DSP tails if still ringing
+    /// and skipping biquad/RNNoise/dynamics math once `is_settled_silent()`.
+    pub fn process_silence(&mut self, frames: usize) {
+        if frames == 0 {
+            return;
+        }
+        if self.is_settled_silent() {
+            self.process_silence_settled(frames);
+            return;
+        }
+        let mut rem = frames;
+        let mut zl = [0.0f32; 256];
+        let mut zr = [0.0f32; 256];
+        while rem > 0 && !self.is_settled_silent() {
+            let chunk = rem.min(256);
+            zl[..chunk].fill(0.0);
+            zr[..chunk].fill(0.0);
+            self.process_block_with_ref(&mut zl[..chunk], &mut zr[..chunk], None);
+            rem -= chunk;
+        }
+        if rem > 0 {
+            self.process_silence_settled(rem);
+        }
+    }
+
     pub fn reset(&mut self) {
         self.hpf_left.reset();
         self.hpf_right.reset();
@@ -282,6 +365,8 @@ impl ChannelDspProcessor {
         self.limiter.reset();
         self.meter.reset();
         self.last_reading = MeterReading::default();
+        self.silent_tail_frames = 0;
+        self.limiter_release_remaining = 0;
     }
 
     /// Processes one stereo block in place. Zero allocations; sanitizes non-finite/subnormal input.
@@ -298,24 +383,44 @@ impl ChannelDspProcessor {
         speaker_ref: Option<&[f32]>,
     ) {
         let n = left.len().min(right.len());
-        self.meter.begin_block();
+        if n == 0 {
+            return;
+        }
+        let input_silent = left[..n].iter().all(|&x| x == 0.0)
+            && right[..n].iter().all(|&x| x == 0.0)
+            && (!self.anti_feedback.is_active()
+                || speaker_ref.is_none_or(|r| r[..r.len().min(n)].iter().all(|&x| x == 0.0)));
+        if input_silent && self.is_settled_silent() {
+            self.process_silence_settled(n);
+            return;
+        }
         if self.bypass {
-            for i in 0..n {
-                left[i] = sanitize_sample(left[i]);
-                right[i] = sanitize_sample(right[i]);
-                self.meter.process_sample(left[i], right[i]);
+            if input_silent {
+                self.silent_tail_frames = self.silent_tail_frames.saturating_add(n);
+                self.meter.process_silence(n);
+            } else {
+                self.silent_tail_frames = 0;
+                self.meter.begin_block();
+                for i in 0..n {
+                    left[i] = sanitize_sample(left[i]);
+                    right[i] = sanitize_sample(right[i]);
+                    self.meter.process_sample(left[i], right[i]);
+                }
+                self.meter.finish_block();
             }
-            self.meter.finish_block();
             self.last_reading = self.meter.reading();
             return;
         }
+        self.meter.begin_block();
         if self.anti_feedback.is_active() {
             self.anti_feedback
                 .process_block(&mut left[..n], &mut right[..n], speaker_ref);
         }
-        for i in 0..n {
-            left[i] = sanitize_sample(left[i]);
-            right[i] = sanitize_sample(right[i]);
+        if !input_silent {
+            for i in 0..n {
+                left[i] = sanitize_sample(left[i]);
+                right[i] = sanitize_sample(right[i]);
+            }
         }
         if self.noise.is_active() {
             self.noise.process_block(&mut left[..n], &mut right[..n]);
@@ -341,7 +446,27 @@ impl ChannelDspProcessor {
         }
         self.spatial.process_block(&mut left[..n], &mut right[..n]);
         if self.limiter.is_enabled() {
+            let ceiling = self.limiter.ceiling_linear();
+            let over = left[..n]
+                .iter()
+                .chain(&right[..n])
+                .any(|&x| x.abs() > ceiling);
+            if over {
+                let rel_frames = ((self.config.limiter.release_ms.clamp(0.1, 2_000.0) * 6.0
+                    / 1_000.0)
+                    * self.sample_rate) as usize;
+                self.limiter_release_remaining = self.limiter_release_remaining.max(rel_frames);
+            } else {
+                self.limiter_release_remaining = self.limiter_release_remaining.saturating_sub(n);
+            }
             self.limiter.process_block(&mut left[..n], &mut right[..n]);
+        } else {
+            self.limiter_release_remaining = 0;
+        }
+        if input_silent {
+            self.silent_tail_frames = self.silent_tail_frames.saturating_add(n);
+        } else {
+            self.silent_tail_frames = 0;
         }
         self.meter.process_block(&left[..n], &right[..n]);
         self.meter.set_gate_open(self.gate.is_open());
@@ -459,5 +584,61 @@ mod tests {
         let m = p.meter_reading();
         assert!(m.gate_open);
         assert!(m.comp_gain_reduction_db < -1.0);
+    }
+
+    #[test]
+    fn is_settled_silent_waits_for_spatial_eq_compressor_tails_then_settles() {
+        let fresh = ChannelDspProcessor::new(48_000);
+        assert!(fresh.is_settled_silent());
+
+        let mut cfg = DspChainConfig::default();
+        cfg.eq.enabled = true;
+        cfg.eq.bands[2].enabled = true;
+        cfg.eq.bands[2].gain_db = 9.0;
+        cfg.compressor.enabled = true;
+        cfg.compressor.threshold_db = -24.0;
+        cfg.compressor.ratio = 4.0;
+        cfg.compressor.release_ms = 60.0;
+        cfg.spatial = crate::domain::models::SpatialPreset::ConcertHall3D.to_spatial_config();
+
+        let mut p = ChannelDspProcessor::with_config(48_000, &cfg);
+        let mut l = vec![0.6f32; 256];
+        let mut r = vec![0.6f32; 256];
+        p.process_block(&mut l, &mut r);
+        assert!(!p.is_settled_silent());
+
+        // Early reflection tap arrives around ~947 samples: silent input blocks stay active & emit tail.
+        let mut tail_energy = 0.0f32;
+        for _ in 0..8 {
+            let mut zl = vec![0.0f32; 256];
+            let mut zr = vec![0.0f32; 256];
+            p.process_block(&mut zl, &mut zr);
+            tail_energy += zl.iter().map(|x| x.abs()).sum::<f32>();
+        }
+        assert!(
+            tail_energy > 1e-3,
+            "spatial early reflections must not be cut off early"
+        );
+        assert!(
+            !p.is_settled_silent(),
+            "meter/compressor tail must keep channel active until settled"
+        );
+
+        // Drain ~7 seconds of silence until compressor GR and meter ballistics both hit floor.
+        for _ in 0..1_300 {
+            p.process_silence(256);
+        }
+        assert!(p.is_settled_silent());
+        assert_eq!(p.meter_reading().rms_left_db, -96.0);
+        assert_eq!(p.meter_reading().peak_left_db, -96.0);
+
+        // Reset clears tail counter & meter to zeroed baseline; settles after required tail window.
+        p.process_block(&mut vec![0.5; 256], &mut vec![0.5; 256]);
+        assert!(!p.is_settled_silent());
+        p.reset();
+        assert_eq!(p.silent_tail_frames, 0);
+        assert!(p.meter.is_settled_floor());
+        p.process_silence(2048);
+        assert!(p.is_settled_silent());
     }
 }

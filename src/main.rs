@@ -3,6 +3,7 @@
 // GUI subsystem: no console window on launch. `--headless` reattaches to the parent console.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::thread;
@@ -14,19 +15,20 @@ use tracing_subscriber::EnvFilter;
 use audlink::api::serve_http;
 use audlink::audio::create_audio_backend;
 use audlink::config::AppConfig;
-use audlink::domain::models::{AudioEngineConfig, MixerState};
+use audlink::domain::models::{AudioEngineConfig, AudioSource, MixerSnapshot, MixerState};
 use audlink::domain::ports::ProfileRepository;
 use audlink::domain::service::MixerService;
-use audlink::domain::validation::validate_engine_config;
+use audlink::domain::validation::{validate_engine_config, validate_mixer_snapshot};
 use audlink::storage::{
     create_profile_repository, seed_default_profiles, InMemoryProfileRepository,
 };
-use audlink::system::settings::{default_settings_path, load_settings, UserSettings};
+use audlink::system::settings::{default_settings_path, load_settings, MixerLayout, UserSettings};
 use audlink::system::single_instance::{SingleInstanceGuard, SingleInstanceStatus};
 use audlink::system::state_store::{
     default_profiles_dir, default_state_path, flush_mixer_state, load_mixer_state,
-    mark_plugin_restore_done, plugin_sentinel_path, prepare_plugin_startup,
-    restore_deferred_plugins, restore_service, spawn_autosave,
+    load_workspace_snapshot, mark_plugin_restore_done, plugin_sentinel_path,
+    prepare_plugin_startup, restore_deferred_plugins, restore_service, save_workspace_snapshot,
+    spawn_autosave, MixerWorkspace,
 };
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -81,6 +83,137 @@ fn resolve_engine_config(
     } else {
         base
     }
+}
+
+/// Applies `settings.json` engine & dual-output options without clobbering Voicemeeter independent buses.
+fn apply_startup_settings(
+    mut state: MixerState,
+    engine_cfg: AudioEngineConfig,
+    settings: &UserSettings,
+) -> MixerState {
+    state.engine = engine_cfg;
+    if state.master.voicemeeter_mode {
+        state.master.dual_output_mirror_audition = false;
+    } else {
+        state.master.dual_output_mirror_audition = true;
+        state.master.dual_output_mode = settings.dual_output_mode;
+        state.master.a2.output_device_id = settings
+            .secondary_speakers_device_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+    }
+    state
+}
+
+fn snapshot_to_startup_state(
+    mut snapshot: MixerSnapshot,
+    engine: AudioEngineConfig,
+    voicemeeter_mode: bool,
+) -> MixerState {
+    for ch in &mut snapshot.channels {
+        if let AudioSource::Application { pid, .. } = &mut ch.source {
+            *pid = None;
+        }
+    }
+    snapshot.master.voicemeeter_mode = voicemeeter_mode;
+    snapshot.master.dual_output_mirror_audition = !voicemeeter_mode;
+    MixerState {
+        channels: snapshot.channels,
+        master: snapshot.master,
+        engine,
+        active_profile: None,
+        revision: 0,
+        custom_mixes: snapshot.custom_mixes,
+        mix_order: snapshot.mix_order,
+        selected_spectrum_channel: None,
+    }
+}
+
+fn load_backup_profile_snapshot(
+    profiles: &dyn ProfileRepository,
+    candidates: &[&str],
+) -> Option<MixerSnapshot> {
+    let summaries = profiles.list_profiles().ok();
+    for target in candidates {
+        let profile = match profiles.get_profile(target) {
+            Ok(Some(p)) => Some(p),
+            Ok(None) => summaries
+                .as_ref()
+                .and_then(|list| list.iter().find(|s| s.name.eq_ignore_ascii_case(target)))
+                .and_then(|s| profiles.get_profile(&s.name).ok().flatten()),
+            Err(err) => {
+                warn!("could not read backup profile `{target}`: {err}");
+                continue;
+            }
+        };
+        if let Some(p) = profile {
+            match validate_mixer_snapshot(&p.snapshot) {
+                Ok(()) => return Some(p.snapshot),
+                Err(err) => warn!("ignoring invalid backup profile `{}`: {err}", p.name),
+            }
+        }
+    }
+    None
+}
+
+/// Aligns saved `state.json` with `settings.json` layout/mode so a cross-mode `state.json`
+/// never bleeds into Wave Link Matrix or Voicemeeter Console on startup.
+fn align_startup_workspace(
+    saved: MixerState,
+    settings: &UserSettings,
+    state_path: &Path,
+    profiles: &dyn ProfileRepository,
+) -> MixerState {
+    let layout = settings.effective_mixer_layout();
+    if layout == MixerLayout::Matrix && saved.master.voicemeeter_mode {
+        if let Err(err) = save_workspace_snapshot(
+            state_path,
+            MixerWorkspace::Voicemeeter,
+            &saved.to_snapshot(),
+        ) {
+            warn!("could not back up Voicemeeter state before startup auto-heal: {err}");
+        }
+        let restored_snap = match load_workspace_snapshot(state_path, MixerWorkspace::WaveLink) {
+            Ok(Some(snap)) => Some(snap),
+            Ok(None) => None,
+            Err(err) => {
+                warn!("ignoring unreadable Wave Link workspace snapshot: {err}");
+                None
+            }
+        }
+        .or_else(|| {
+            load_backup_profile_snapshot(
+                profiles,
+                &["Before Voicemeeter Potato", "Before Voicemeeter Import"],
+            )
+        })
+        .unwrap_or_else(|| MixerState::default_studio().to_snapshot());
+        info!("healed Voicemeeter state leaked into Wave Link Matrix layout");
+        return snapshot_to_startup_state(restored_snap, saved.engine, false);
+    }
+
+    if layout != MixerLayout::Matrix && settings.voicemeeter_mode && !saved.master.voicemeeter_mode
+    {
+        match load_workspace_snapshot(state_path, MixerWorkspace::Voicemeeter) {
+            Ok(Some(vm_snap)) => {
+                if let Err(err) = save_workspace_snapshot(
+                    state_path,
+                    MixerWorkspace::WaveLink,
+                    &saved.to_snapshot(),
+                ) {
+                    warn!("could not back up Wave Link state before Voicemeeter restore: {err}");
+                }
+                info!("aligned startup mixer state to saved Voicemeeter workspace");
+                return snapshot_to_startup_state(vm_snap, saved.engine, true);
+            }
+            Ok(None) => {}
+            Err(err) => warn!("ignoring unreadable Voicemeeter workspace snapshot: {err}"),
+        }
+    }
+
+    saved
 }
 
 fn main() -> ExitCode {
@@ -169,19 +302,9 @@ fn run() -> audlink::Result<()> {
         env_is_set("AUDLINK_BUFFER_FRAMES"),
     );
 
-    // Engine options and Dual Physical Output settings are owned by `settings.json`.
-    let sync_settings = |mut state: MixerState| {
-        state.engine = engine_cfg;
-        state.master.dual_output_mirror_audition = true;
-        state.master.dual_output_mode = settings.dual_output_mode;
-        state.master.a2.output_device_id = settings
-            .secondary_speakers_device_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        state
-    };
+    // Engine options and Dual Physical Output settings are owned by `settings.json`
+    // unless saved state is in Voicemeeter independent-bus mode.
+    let sync_settings = |state: MixerState| apply_startup_settings(state, engine_cfg, &settings);
     let fresh_state = || sync_settings(MixerState::default_studio());
 
     let state_path = default_state_path();
@@ -194,7 +317,9 @@ fn run() -> audlink::Result<()> {
     let mut deferred_plugins = Vec::new();
     let service = match saved {
         Some(saved) => {
-            let mut restored_mixer = sync_settings(saved.mixer);
+            let aligned =
+                align_startup_workspace(saved.mixer, &settings, &state_path, profiles.as_ref());
+            let mut restored_mixer = sync_settings(aligned);
             let plan = prepare_plugin_startup(&mut restored_mixer, &state_path);
             safe_mode_warning = plan.safe_mode_warning;
             deferred_plugins = plan.deferred_plugins;
@@ -216,6 +341,7 @@ fn run() -> audlink::Result<()> {
         }
     };
     let service = Arc::new(service);
+    service.set_telemetry_power_mode(settings.low_resource_mode, start_minimized);
     if !settings.vst_scan_paths.is_empty() {
         service.set_plugin_scan_dirs(settings.vst_scan_paths.clone());
     }
@@ -408,5 +534,125 @@ mod tests {
         let fallback = resolve_engine_config(&cfg, &invalid, false, false);
         assert_eq!(fallback.sample_rate, 96_000);
         assert_eq!(fallback.buffer_frames, 512);
+    }
+
+    #[test]
+    fn startup_settings_preserve_voicemeeter_independent_a2_without_bleed() {
+        let cfg = AudioEngineConfig::default();
+        let settings = UserSettings {
+            secondary_speakers_device_id: Some("spk-dual".into()),
+            dual_output_mode: audlink::domain::models::DualOutputMode::Both,
+            ..UserSettings::default()
+        };
+
+        let mut vm = MixerState::default_studio();
+        vm.master.voicemeeter_mode = true;
+        vm.master.dual_output_mirror_audition = false;
+        vm.master.a2.output_device_id = Some("vm-a2".into());
+
+        let restored_vm = apply_startup_settings(vm, cfg, &settings);
+        assert!(restored_vm.master.voicemeeter_mode);
+        assert!(!restored_vm.master.dual_output_mirror_audition);
+        assert_eq!(
+            restored_vm.master.a2.output_device_id.as_deref(),
+            Some("vm-a2")
+        );
+
+        let normal = apply_startup_settings(MixerState::default_studio(), cfg, &settings);
+        assert!(!normal.master.voicemeeter_mode);
+        assert!(normal.master.dual_output_mirror_audition);
+        assert_eq!(
+            normal.master.dual_output_mode,
+            audlink::domain::models::DualOutputMode::Both
+        );
+        assert_eq!(
+            normal.master.a2.output_device_id.as_deref(),
+            Some("spk-dual")
+        );
+    }
+
+    #[test]
+    fn startup_heals_potato_state_leaked_into_matrix_layout() {
+        use audlink::domain::models::Profile;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join("state.json");
+        let repo = InMemoryProfileRepository::new();
+
+        // User's original Wave Link mix stored in `"Before Voicemeeter Potato"` backup profile.
+        let mut original_wl = MixerState::default_studio();
+        original_wl.channels[0].name = "Custom Desktop".into();
+        original_wl.channels[0].monitor_gain_db = -5.5;
+        repo.save_profile(Profile {
+            name: "Before Voicemeeter Potato".into(),
+            updated_at_ms: 100,
+            snapshot: original_wl.to_snapshot(),
+        })
+        .unwrap();
+
+        // Potato state leaked into state.json while settings.json expects Wave Link Matrix.
+        let custom_engine = AudioEngineConfig {
+            sample_rate: 96_000,
+            buffer_frames: 128,
+            exclusive_mode: true,
+        };
+        let mut leaked_potato = MixerState::voicemeeter_potato_preset(&[]);
+        leaked_potato.engine = custom_engine;
+        leaked_potato.channels[0].monitor_gain_db = -3.0;
+        let potato_snap = leaked_potato.to_snapshot();
+
+        let matrix_settings = UserSettings {
+            mixer_layout: MixerLayout::Matrix,
+            ..UserSettings::default()
+        };
+        let healed = align_startup_workspace(leaked_potato, &matrix_settings, &state_path, &repo);
+        assert!(!healed.master.voicemeeter_mode);
+        assert!(healed.master.dual_output_mirror_audition);
+        assert_eq!(healed.engine, custom_engine);
+        assert_eq!(healed.channels[0].name, "Custom Desktop");
+        assert_eq!(healed.channels[0].monitor_gain_db, -5.5);
+
+        // Leaked Potato workspace was preserved into workspace_voicemeeter.json.
+        let saved_vm = load_workspace_snapshot(&state_path, MixerWorkspace::Voicemeeter)
+            .unwrap()
+            .expect("Voicemeeter workspace backed up");
+        assert_eq!(saved_vm, potato_snap);
+
+        // If workspace_wavelink.json exists, it takes precedence over backup profiles.
+        let mut slot_wl = MixerState::default_studio();
+        slot_wl.channels[0].name = "Workspace Slot WL".into();
+        save_workspace_snapshot(
+            &state_path,
+            MixerWorkspace::WaveLink,
+            &slot_wl.to_snapshot(),
+        )
+        .unwrap();
+        let mut leaked_again = MixerState::voicemeeter_potato_preset(&[]);
+        leaked_again.engine = custom_engine;
+        leaked_again.channels[0].monitor_gain_db = -7.5;
+        let healed_from_slot =
+            align_startup_workspace(leaked_again, &matrix_settings, &state_path, &repo);
+        assert_eq!(healed_from_slot.channels[0].name, "Workspace Slot WL");
+        assert!(!healed_from_slot.master.voicemeeter_mode);
+        assert!(healed_from_slot.master.dual_output_mirror_audition);
+
+        // Reverse alignment: Console layout + voicemeeter_mode=true with Wave Link state.json restores Voicemeeter slot.
+        let vm_settings = UserSettings {
+            mixer_layout: MixerLayout::Vertical,
+            voicemeeter_mode: true,
+            ..UserSettings::default()
+        };
+        let mut wl_saved = MixerState::default_studio();
+        wl_saved.channels[0].name = "Live WL".into();
+        wl_saved.engine = custom_engine;
+        let aligned_vm = align_startup_workspace(wl_saved, &vm_settings, &state_path, &repo);
+        assert!(aligned_vm.master.voicemeeter_mode);
+        assert!(!aligned_vm.master.dual_output_mirror_audition);
+        assert_eq!(aligned_vm.engine, custom_engine);
+        assert_eq!(aligned_vm.channels[0].monitor_gain_db, -7.5);
+        let backed_up_wl = load_workspace_snapshot(&state_path, MixerWorkspace::WaveLink)
+            .unwrap()
+            .expect("Wave Link workspace backed up");
+        assert_eq!(backed_up_wl.channels[0].name, "Live WL");
     }
 }

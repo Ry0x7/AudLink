@@ -6,7 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::domain::models::{AudioAppInfo, ChannelKind};
+use crate::domain::models::{AudioAppInfo, ChannelKind, EndpointAppSession};
 
 /// One row of a process snapshot.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -14,6 +14,16 @@ pub struct ProcessEntry {
     pub pid: u32,
     pub parent_pid: u32,
     pub exe_name: String,
+}
+
+/// Raw per-session volume/mute reading on a playback endpoint before process resolution/dedupe.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RawEndpointSession {
+    pub endpoint_id: String,
+    pub pid: u32,
+    pub volume: f32,
+    pub muted: bool,
+    pub active: bool,
 }
 
 /// OS plumbing that never makes sense as a mixer source (lowercase, no `.exe`).
@@ -179,6 +189,70 @@ pub fn build_app_list(
             })
     });
     apps
+}
+
+/// Resolves, deduplicates (per `(endpoint_id, process_stem)`), and deterministically sorts
+/// raw Windows endpoint audio sessions for inline per-app sub-mixers.
+pub fn build_endpoint_app_sessions(
+    raw: &[RawEndpointSession],
+    processes: &[ProcessEntry],
+    own_pid: u32,
+) -> Vec<EndpointAppSession> {
+    let by_pid: HashMap<u32, &ProcessEntry> = processes.iter().map(|p| (p.pid, p)).collect();
+    let mut best: HashMap<(String, String), EndpointAppSession> = HashMap::new();
+
+    for s in raw {
+        let endpoint_id = s.endpoint_id.trim();
+        if endpoint_id.is_empty()
+            || s.pid <= 4
+            || s.pid == own_pid
+            || is_self_or_ancestor(processes, s.pid, own_pid)
+        {
+            continue;
+        }
+        let Some(proc_entry) = by_pid.get(&s.pid) else {
+            continue;
+        };
+        let stem = process_stem(&proc_entry.exe_name);
+        if stem.is_empty() || SYSTEM_PROCESSES.contains(&stem.as_str()) {
+            continue;
+        }
+        let volume = if s.volume.is_finite() {
+            s.volume.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let candidate = EndpointAppSession {
+            endpoint_id: endpoint_id.to_owned(),
+            pid: s.pid,
+            process_name: proc_entry.exe_name.clone(),
+            display_name: display_name(&proc_entry.exe_name),
+            volume,
+            muted: s.muted,
+            active: s.active,
+        };
+        best.entry((endpoint_id.to_owned(), stem))
+            .and_modify(|cur| {
+                if (candidate.active, candidate.pid) > (cur.active, cur.pid) {
+                    *cur = candidate.clone();
+                }
+            })
+            .or_insert(candidate);
+    }
+
+    let mut out: Vec<EndpointAppSession> = best.into_values().collect();
+    out.sort_by(|a, b| {
+        a.endpoint_id
+            .cmp(&b.endpoint_id)
+            .then_with(|| b.active.cmp(&a.active))
+            .then_with(|| {
+                a.display_name
+                    .to_lowercase()
+                    .cmp(&b.display_name.to_lowercase())
+            })
+            .then_with(|| a.pid.cmp(&b.pid))
+    });
+    out
 }
 
 /// Picks the capture PID for an app: the `pid` hint if it is still that process,
@@ -437,6 +511,256 @@ pub fn list_audio_apps() -> Vec<AudioAppInfo> {
     }
 }
 
+#[cfg(windows)]
+enum SessionMutation {
+    Volume(f32),
+    Mute(bool),
+}
+
+/// Visits every non-expired Windows Core Audio session on `device` on the current MTA thread.
+#[cfg(windows)]
+fn for_each_live_session(
+    device: &wasapi::Device,
+    mut f: impl FnMut(u32, bool, &windows::Win32::Media::Audio::ISimpleAudioVolume),
+) -> std::result::Result<(), String> {
+    use windows::core::Interface;
+    use windows::Win32::Media::Audio::{
+        AudioSessionStateActive, AudioSessionStateExpired, IAudioSessionControl2,
+        IAudioSessionManager, IAudioSessionManager2, ISimpleAudioVolume,
+    };
+    use windows::Win32::System::Com::CLSCTX_ALL;
+
+    // SAFETY: Caller initializes COM MTA on this worker thread; COM interface pointers
+    // remain thread-local and ref-counted via `windows` smart wrappers.
+    unsafe {
+        let manager: IAudioSessionManager = device
+            .as_immdevice()
+            .Activate(CLSCTX_ALL, None)
+            .map_err(|e| format!("Activate IAudioSessionManager failed: {e}"))?;
+        let manager2: IAudioSessionManager2 = manager
+            .cast()
+            .map_err(|e| format!("cast IAudioSessionManager2 failed: {e}"))?;
+        let enumerator = manager2
+            .GetSessionEnumerator()
+            .map_err(|e| format!("GetSessionEnumerator failed: {e}"))?;
+        let count = enumerator
+            .GetCount()
+            .map_err(|e| format!("GetCount failed: {e}"))?;
+        for idx in 0..count {
+            let Ok(control) = enumerator.GetSession(idx) else {
+                continue;
+            };
+            let Ok(state) = control.GetState() else {
+                continue;
+            };
+            if state == AudioSessionStateExpired {
+                continue;
+            }
+            let Ok(control2) = control.cast::<IAudioSessionControl2>() else {
+                continue;
+            };
+            let Ok(pid) = control2.GetProcessId() else {
+                continue;
+            };
+            let Ok(vol) = control.cast::<ISimpleAudioVolume>() else {
+                continue;
+            };
+            f(pid, state == AudioSessionStateActive, &vol);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn raw_endpoint_sessions_in_mta() -> Vec<RawEndpointSession> {
+    use wasapi::{DeviceEnumerator, Direction};
+
+    let mut raw = Vec::new();
+    let Ok(enumerator) = DeviceEnumerator::new() else {
+        return raw;
+    };
+    let Ok(devices) = enumerator.get_device_collection(Direction::Render) else {
+        return raw;
+    };
+    for device in (&devices).into_iter().flatten() {
+        let Ok(endpoint_id) = device.get_id() else {
+            continue;
+        };
+        let _ = for_each_live_session(&device, |pid, active, vol| {
+            // SAFETY: `vol` is a valid `ISimpleAudioVolume` on the current MTA thread.
+            let volume = unsafe { vol.GetMasterVolume() }.unwrap_or(1.0);
+            let muted = unsafe { vol.GetMute() }.is_ok_and(|b| b.as_bool());
+            raw.push(RawEndpointSession {
+                endpoint_id: endpoint_id.clone(),
+                pid,
+                volume,
+                muted,
+                active,
+            });
+        });
+    }
+    raw
+}
+
+/// Enumerates live per-application render sessions grouped by playback endpoint.
+/// Core Audio probing runs on a dedicated MTA thread so caller STA apartments are untouched.
+pub fn list_endpoint_app_sessions() -> Vec<EndpointAppSession> {
+    #[cfg(windows)]
+    {
+        let raw = super::wasapi_backend::run_in_mta_thread(raw_endpoint_sessions_in_mta)
+            .unwrap_or_default();
+        build_endpoint_app_sessions(&raw, &snapshot_processes(), std::process::id())
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
+
+#[cfg(windows)]
+fn find_render_device(
+    enumerator: &wasapi::DeviceEnumerator,
+    endpoint_id: &str,
+) -> Option<wasapi::Device> {
+    if let Ok(device) = enumerator.get_device(endpoint_id) {
+        return Some(device);
+    }
+    let devices = enumerator
+        .get_device_collection(wasapi::Direction::Render)
+        .ok()?;
+    (&devices)
+        .into_iter()
+        .flatten()
+        .find(|d| d.get_id().ok().as_deref() == Some(endpoint_id))
+}
+
+#[cfg(windows)]
+fn mutate_app_sessions(
+    endpoint_id: &str,
+    process_name: &str,
+    pid: Option<u32>,
+    op: SessionMutation,
+) -> crate::Result<()> {
+    let endpoint_owned = endpoint_id.trim().to_owned();
+    if endpoint_owned.is_empty() {
+        return Err(crate::error::AudLinkError::validation(
+            "endpoint_id",
+            "must not be empty",
+        ));
+    }
+    let target_stem = process_stem(process_name);
+    if target_stem.is_empty() && pid.is_none() {
+        return Err(crate::error::AudLinkError::validation(
+            "process_name",
+            "must not be empty",
+        ));
+    }
+    let pid_stems: HashMap<u32, String> = snapshot_processes()
+        .into_iter()
+        .map(|p| (p.pid, process_stem(&p.exe_name)))
+        .collect();
+
+    super::wasapi_backend::run_in_mta_thread(move || -> crate::Result<()> {
+        let enumerator = wasapi::DeviceEnumerator::new().map_err(|e| {
+            crate::error::AudLinkError::AudioBackend(format!("WASAPI DeviceEnumerator failed: {e}"))
+        })?;
+        let device = find_render_device(&enumerator, &endpoint_owned).ok_or_else(|| {
+            crate::error::AudLinkError::AudioBackend(format!(
+                "render endpoint `{endpoint_owned}` unavailable"
+            ))
+        })?;
+
+        let mut applied = 0usize;
+        let mut last_err: Option<String> = None;
+        for_each_live_session(&device, |session_pid, _active, vol| {
+            if session_pid <= 4 {
+                return;
+            }
+            let matches_stem = !target_stem.is_empty()
+                && pid_stems
+                    .get(&session_pid)
+                    .is_some_and(|s| s == &target_stem);
+            let matches_pid = pid.is_some_and(|p| p == session_pid)
+                && pid_stems
+                    .get(&session_pid)
+                    .is_none_or(|s| target_stem.is_empty() || s == &target_stem);
+            if !(matches_stem || matches_pid) {
+                return;
+            }
+            // SAFETY: `vol` is a live `ISimpleAudioVolume` on this MTA thread; null event context
+            // uses Windows' default session notification context.
+            let res = match op {
+                SessionMutation::Volume(v) => unsafe {
+                    vol.SetMasterVolume(v.clamp(0.0, 1.0), std::ptr::null())
+                },
+                SessionMutation::Mute(m) => unsafe { vol.SetMute(m, std::ptr::null()) },
+            };
+            match res {
+                Ok(()) => applied += 1,
+                Err(e) => last_err = Some(e.to_string()),
+            }
+        })
+        .map_err(crate::error::AudLinkError::AudioBackend)?;
+
+        if applied == 0 {
+            if let Some(err) = last_err {
+                return Err(crate::error::AudLinkError::AudioBackend(format!(
+                    "failed to update audio session on `{endpoint_owned}`: {err}"
+                )));
+            }
+        }
+        Ok(())
+    })
+    .unwrap_or_else(|| {
+        Err(crate::error::AudLinkError::AudioBackend(
+            "failed to spawn WASAPI MTA session thread".to_owned(),
+        ))
+    })
+}
+
+/// Sets Windows `ISimpleAudioVolume` master level (`0.0..=1.0`) for every live session
+/// belonging to `process_name` (or `pid`) on playback endpoint `endpoint_id`.
+pub fn set_app_session_volume(
+    endpoint_id: &str,
+    process_name: &str,
+    pid: Option<u32>,
+    volume: f32,
+) -> crate::Result<()> {
+    #[cfg(windows)]
+    {
+        mutate_app_sessions(
+            endpoint_id,
+            process_name,
+            pid,
+            SessionMutation::Volume(volume),
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (endpoint_id, process_name, pid, volume);
+        Ok(())
+    }
+}
+
+/// Sets Windows `ISimpleAudioVolume` mute state for every live session
+/// belonging to `process_name` (or `pid`) on playback endpoint `endpoint_id`.
+pub fn set_app_session_mute(
+    endpoint_id: &str,
+    process_name: &str,
+    pid: Option<u32>,
+    muted: bool,
+) -> crate::Result<()> {
+    #[cfg(windows)]
+    {
+        mutate_app_sessions(endpoint_id, process_name, pid, SessionMutation::Mute(muted))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (endpoint_id, process_name, pid, muted);
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -564,5 +888,146 @@ mod tests {
         // Never isolates self or ancestors.
         assert!(collect_app_tree_policy_pids(&procs, 30, 30).is_empty());
         assert!(collect_app_tree_policy_pids(&procs, 10, 30).is_empty());
+    }
+
+    #[test]
+    fn build_endpoint_app_sessions_dedupes_filters_clamps_and_sorts() {
+        let procs = [
+            p(4, 0, "System"),
+            p(10, 4, "explorer.exe"),
+            p(30, 10, "audlink.exe"),
+            p(40, 10, "audiorist.exe"),
+            p(50, 10, "svchost.exe"),
+            p(200, 10, "chrome.exe"),
+            p(201, 200, "chrome.exe"),
+            p(202, 200, "chrome.exe"),
+            p(300, 10, "Spotify.exe"),
+            p(400, 10, "Discord.exe"),
+        ];
+        let raw = [
+            // Filtered: system / self / ancestor / unknown / blank endpoint
+            RawEndpointSession {
+                endpoint_id: "ep-a".into(),
+                pid: 4,
+                volume: 1.0,
+                muted: false,
+                active: true,
+            },
+            RawEndpointSession {
+                endpoint_id: "ep-a".into(),
+                pid: 10,
+                volume: 1.0,
+                muted: false,
+                active: true,
+            },
+            RawEndpointSession {
+                endpoint_id: "ep-a".into(),
+                pid: 30,
+                volume: 1.0,
+                muted: false,
+                active: true,
+            },
+            RawEndpointSession {
+                endpoint_id: "ep-a".into(),
+                pid: 40,
+                volume: 1.0,
+                muted: false,
+                active: true,
+            },
+            RawEndpointSession {
+                endpoint_id: "ep-a".into(),
+                pid: 50,
+                volume: 1.0,
+                muted: false,
+                active: true,
+            },
+            RawEndpointSession {
+                endpoint_id: "ep-a".into(),
+                pid: 9999,
+                volume: 1.0,
+                muted: false,
+                active: true,
+            },
+            RawEndpointSession {
+                endpoint_id: "   ".into(),
+                pid: 300,
+                volume: 1.0,
+                muted: false,
+                active: true,
+            },
+            // Chrome has multiple subprocesses on ep-a: active + highest PID wins, NaN clamps to 1.0.
+            RawEndpointSession {
+                endpoint_id: "ep-a".into(),
+                pid: 200,
+                volume: 0.2,
+                muted: true,
+                active: false,
+            },
+            RawEndpointSession {
+                endpoint_id: "ep-a".into(),
+                pid: 201,
+                volume: 0.5,
+                muted: false,
+                active: true,
+            },
+            RawEndpointSession {
+                endpoint_id: "ep-a".into(),
+                pid: 202,
+                volume: f32::NAN,
+                muted: false,
+                active: true,
+            },
+            // Inactive Spotify on ep-a with out-of-range volume clamps to 0.0.
+            RawEndpointSession {
+                endpoint_id: "ep-a".into(),
+                pid: 300,
+                volume: -0.5,
+                muted: true,
+                active: false,
+            },
+            // Active Discord on ep-a with > 1.0 volume clamps to 1.0.
+            RawEndpointSession {
+                endpoint_id: "ep-a".into(),
+                pid: 400,
+                volume: 1.8,
+                muted: false,
+                active: true,
+            },
+            // Distinct endpoint keeps its own Chrome entry.
+            RawEndpointSession {
+                endpoint_id: "ep-b".into(),
+                pid: 201,
+                volume: 0.4,
+                muted: true,
+                active: true,
+            },
+        ];
+
+        let out = build_endpoint_app_sessions(&raw, &procs, 30);
+        assert_eq!(out.len(), 4);
+
+        // ep-a: active (Chrome, Discord alphabetical) then inactive (Spotify)
+        assert_eq!(out[0].endpoint_id, "ep-a");
+        assert_eq!(out[0].display_name, "Chrome");
+        assert_eq!(out[0].pid, 202);
+        assert!((out[0].volume - 1.0).abs() < 1e-6);
+        assert!(out[0].active);
+
+        assert_eq!(out[1].endpoint_id, "ep-a");
+        assert_eq!(out[1].display_name, "Discord");
+        assert!((out[1].volume - 1.0).abs() < 1e-6);
+        assert!(out[1].active);
+
+        assert_eq!(out[2].endpoint_id, "ep-a");
+        assert_eq!(out[2].display_name, "Spotify");
+        assert!((out[2].volume - 0.0).abs() < 1e-6);
+        assert!(out[2].muted);
+        assert!(!out[2].active);
+
+        // ep-b keeps Chrome separately
+        assert_eq!(out[3].endpoint_id, "ep-b");
+        assert_eq!(out[3].display_name, "Chrome");
+        assert!((out[3].volume - 0.4).abs() < 1e-6);
+        assert!(out[3].muted);
     }
 }

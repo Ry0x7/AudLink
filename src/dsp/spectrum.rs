@@ -59,6 +59,7 @@ pub struct SpectrumAnalyzer {
     ring: [f32; FFT_SIZE],
     write_pos: usize,
     samples_since_fft: usize,
+    quiet_samples: usize,
     window: [f32; FFT_SIZE],
     cos_twiddle: [f32; FFT_HALF],
     sin_twiddle: [f32; FFT_HALF],
@@ -97,6 +98,7 @@ impl SpectrumAnalyzer {
             ring: [0.0; FFT_SIZE],
             write_pos: 0,
             samples_since_fft: 0,
+            quiet_samples: FFT_SIZE,
             window,
             cos_twiddle,
             sin_twiddle,
@@ -122,10 +124,18 @@ impl SpectrumAnalyzer {
         self.ring.fill(0.0);
         self.write_pos = 0;
         self.samples_since_fft = 0;
+        self.quiet_samples = FFT_SIZE;
         self.bands_db.fill(SPECTRUM_FLOOR_DB);
         self.peaks_db.fill(SPECTRUM_FLOOR_DB);
         self.peak_hold_sec.fill(0.0);
         self.peak_vel_db_s.fill(0.0);
+    }
+
+    /// True when the input ring and all spectrum bars/peaks have settled at the noise floor.
+    pub fn is_settled_floor(&self) -> bool {
+        self.quiet_samples >= FFT_SIZE
+            && self.bands_db.iter().all(|&b| b <= SPECTRUM_FLOOR_DB)
+            && self.peaks_db.iter().all(|&p| p <= SPECTRUM_FLOOR_DB)
     }
 
     /// Appends one stereo sample (mono-summed and sanitized) into the ring buffer.
@@ -135,6 +145,11 @@ impl SpectrumAnalyzer {
         self.ring[self.write_pos] = m;
         self.write_pos = (self.write_pos + 1) & (FFT_SIZE - 1);
         self.samples_since_fft = self.samples_since_fft.saturating_add(1);
+        if m == 0.0 {
+            self.quiet_samples = self.quiet_samples.saturating_add(1).min(FFT_SIZE);
+        } else {
+            self.quiet_samples = 0;
+        }
     }
 
     /// Appends a stereo block into the ring buffer.
@@ -148,6 +163,10 @@ impl SpectrumAnalyzer {
     /// Runs a hop-gated FFT update (every >= `hop` samples) so tiny buffers stay cheap.
     pub fn update_if_ready(&mut self, hop: usize) {
         if self.samples_since_fft >= hop.max(1) {
+            if self.is_settled_floor() {
+                self.samples_since_fft = 0;
+                return;
+            }
             let mut tmp = [SPECTRUM_FLOOR_DB; SPECTRUM_BANDS];
             self.compute_bands(&mut tmp);
         }
@@ -455,5 +474,47 @@ mod tests {
         let settled = analyzer.snapshot();
         assert!(settled.bands_db.iter().all(|&v| v == SPECTRUM_FLOOR_DB));
         assert!(settled.peaks_db.iter().all(|&v| v == SPECTRUM_FLOOR_DB));
+    }
+
+    #[test]
+    fn is_settled_floor_tracks_ring_and_peak_decay() {
+        let sr = 48_000u32;
+        let mut analyzer = SpectrumAnalyzer::new(sr);
+        assert!(analyzer.is_settled_floor());
+
+        for i in 0..512 {
+            let s = (2.0 * PI * 1_000.0 * i as f32 / sr as f32).sin() * 0.5;
+            analyzer.push_stereo(s, s);
+        }
+        analyzer.update_if_ready(512);
+        assert!(!analyzer.is_settled_floor());
+
+        // Still decaying after a short silence window (< dwell + gravity fall).
+        for _ in 0..4 {
+            for _ in 0..512 {
+                analyzer.push_stereo(0.0, 0.0);
+            }
+            analyzer.update_if_ready(512);
+        }
+        assert!(!analyzer.is_settled_floor());
+
+        // After ~3 seconds of silence, bars and peaks settle cleanly to floor.
+        for _ in 0..280 {
+            for _ in 0..512 {
+                analyzer.push_stereo(0.0, 0.0);
+            }
+            analyzer.update_if_ready(512);
+        }
+        assert!(analyzer.is_settled_floor());
+        let snap = analyzer.snapshot();
+        assert!(snap.bands_db.iter().all(|&v| v == SPECTRUM_FLOOR_DB));
+        assert!(snap.peaks_db.iter().all(|&v| v == SPECTRUM_FLOOR_DB));
+
+        // Subsequent silent hops stay settled without perturbing output.
+        for _ in 0..512 {
+            analyzer.push_stereo(0.0, 0.0);
+        }
+        analyzer.update_if_ready(512);
+        assert!(analyzer.is_settled_floor());
     }
 }
