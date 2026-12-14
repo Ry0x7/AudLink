@@ -650,7 +650,11 @@ impl MixerView {
                 menu_item(
                     "pop-reset",
                     Some(SLIDERS),
-                    "Reset to Studio Defaults",
+                    if self.state.master.voicemeeter_mode {
+                        "Reset Potato Workspace"
+                    } else {
+                        "Reset Wave Link Defaults"
+                    },
                     false,
                     p.danger,
                     p,

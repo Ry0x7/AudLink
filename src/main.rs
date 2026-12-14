@@ -158,6 +158,19 @@ fn load_backup_profile_snapshot(
     None
 }
 
+/// Synchronizes in-memory `UserSettings` mode/layout/pro flags with the resolved startup `MixerState`
+/// so Wave Link Matrix never boots with Potato flags (or vice versa).
+fn sync_startup_settings_to_state(settings: &mut UserSettings, state: &MixerState) {
+    let vm = state.master.voicemeeter_mode;
+    settings.voicemeeter_mode = vm;
+    if vm {
+        settings.set_mixer_layout(MixerLayout::Vertical);
+    } else if settings.effective_mixer_layout() != MixerLayout::Matrix {
+        settings.set_mixer_layout(MixerLayout::Matrix);
+    }
+    settings.pro_mode = settings.effective_pro_mode(vm);
+}
+
 /// Aligns saved `state.json` with `settings.json` layout/mode so a cross-mode `state.json`
 /// never bleeds into Wave Link Matrix or Voicemeeter Console on startup.
 fn align_startup_workspace(
@@ -266,7 +279,7 @@ fn run() -> audlink::Result<()> {
             (None, None)
         };
 
-    let settings = match load_settings(&default_settings_path()) {
+    let mut settings = match load_settings(&default_settings_path()) {
         Ok(s) => s,
         Err(err) => {
             warn!("could not load UserSettings, using defaults: {err}");
@@ -304,9 +317,6 @@ fn run() -> audlink::Result<()> {
 
     // Engine options and Dual Physical Output settings are owned by `settings.json`
     // unless saved state is in Voicemeeter independent-bus mode.
-    let sync_settings = |state: MixerState| apply_startup_settings(state, engine_cfg, &settings);
-    let fresh_state = || sync_settings(MixerState::default_studio());
-
     let state_path = default_state_path();
     let sentinel_path = plugin_sentinel_path(&state_path);
     let saved = load_mixer_state(&state_path).unwrap_or_else(|err| {
@@ -319,7 +329,7 @@ fn run() -> audlink::Result<()> {
         Some(saved) => {
             let aligned =
                 align_startup_workspace(saved.mixer, &settings, &state_path, profiles.as_ref());
-            let mut restored_mixer = sync_settings(aligned);
+            let mut restored_mixer = apply_startup_settings(aligned, engine_cfg, &settings);
             let plan = prepare_plugin_startup(&mut restored_mixer, &state_path);
             safe_mode_warning = plan.safe_mode_warning;
             deferred_plugins = plan.deferred_plugins;
@@ -327,7 +337,11 @@ fn run() -> audlink::Result<()> {
                 .or_else(|err| {
                     warn!("discarding saved mixer state: {err}");
                     deferred_plugins.clear();
-                    MixerService::new(fresh_state(), audio.clone(), profiles.clone())
+                    MixerService::new(
+                        apply_startup_settings(MixerState::default_studio(), engine_cfg, &settings),
+                        audio.clone(),
+                        profiles.clone(),
+                    )
                 })?;
             if let Err(err) = service.set_sound_pads(saved.sound_pads) {
                 warn!("could not restore soundboard pads: {err}");
@@ -337,9 +351,27 @@ fn run() -> audlink::Result<()> {
         }
         None => {
             mark_plugin_restore_done(&sentinel_path);
-            MixerService::new(fresh_state(), audio.clone(), profiles)?
+            let want_vm = settings.voicemeeter_mode
+                && settings.effective_mixer_layout() != MixerLayout::Matrix;
+            let initial = if want_vm {
+                match load_workspace_snapshot(&state_path, MixerWorkspace::Voicemeeter) {
+                    Ok(Some(vm_snap)) => snapshot_to_startup_state(vm_snap, engine_cfg, true),
+                    _ => {
+                        let devs = audio.list_devices().unwrap_or_default();
+                        MixerState::voicemeeter_potato_preset(&devs)
+                    }
+                }
+            } else {
+                match load_workspace_snapshot(&state_path, MixerWorkspace::WaveLink) {
+                    Ok(Some(wl_snap)) => snapshot_to_startup_state(wl_snap, engine_cfg, false),
+                    _ => MixerState::default_studio(),
+                }
+            };
+            let initial = apply_startup_settings(initial, engine_cfg, &settings);
+            MixerService::new(initial, audio.clone(), profiles)?
         }
     };
+    sync_startup_settings_to_state(&mut settings, &service.state_snapshot());
     let service = Arc::new(service);
     service.set_telemetry_power_mode(settings.low_resource_mode, start_minimized);
     if !settings.vst_scan_paths.is_empty() {
@@ -654,5 +686,28 @@ mod tests {
             .unwrap()
             .expect("Wave Link workspace backed up");
         assert_eq!(backed_up_wl.channels[0].name, "Live WL");
+    }
+
+    #[test]
+    fn sync_startup_settings_to_state_prevents_mode_and_pro_bleed() {
+        let mut settings = UserSettings {
+            voicemeeter_mode: true,
+            mixer_layout: MixerLayout::Vertical,
+            pro_mode: true,
+            wavelink_pro_mode: Some(false),
+            voicemeeter_pro_mode: Some(true),
+            ..UserSettings::default()
+        };
+        let wl_state = MixerState::default_studio();
+        sync_startup_settings_to_state(&mut settings, &wl_state);
+        assert!(!settings.voicemeeter_mode);
+        assert_eq!(settings.mixer_layout, MixerLayout::Matrix);
+        assert!(!settings.pro_mode);
+
+        let vm_state = MixerState::voicemeeter_potato_preset(&[]);
+        sync_startup_settings_to_state(&mut settings, &vm_state);
+        assert!(settings.voicemeeter_mode);
+        assert_eq!(settings.mixer_layout, MixerLayout::Vertical);
+        assert!(settings.pro_mode);
     }
 }

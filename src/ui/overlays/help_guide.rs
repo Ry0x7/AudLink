@@ -48,10 +48,10 @@ const fn card(icon: IconName, title: &'static str, body: &'static str) -> HelpCa
 const QUICK_START: [HelpCard; 8] = [
     card(WAVE, "Run the Setup Wizard", "Coming from Wave Link, Voicemeeter or starting fresh? Pick your path, outputs, mic and Discord MicFX in four steps. Reopen it anytime with Setup Wizard below."),
     card(SLIDERS, "My Mix vs Stream Mix", "Every channel has two faders: My Mix is what you hear, Stream Mix is what your audience and recordings hear. Link them to move both together."),
-    card(LAYOUT_MATRIX, "Wave Link & Console", "Switch between the Wave Link routing matrix and tactile Console strips (Vertical or Horizontal) right from the Mixer header."),
+    card(LAYOUT_MATRIX, "Wave Link & Potato", "Switch between the calm Wave Link routing matrix and the Voicemeeter Potato studio console right from the Mixer header. Each workspace keeps its own strips, routing and settings."),
     card(HEADPHONES, "Hearing", "The Hearing switch picks what reaches your ears: My Mix, Stream, or Both. Press Space to cycle from anywhere in the console."),
     card(PLUS, "Add a channel", "+ Add Channel captures a running app, a microphone or a device loopback. Real app logos show which program is which."),
-    card(MIXER, "Simple & Pro", "Simple is a clean everyday mixer. Pro adds dB readouts, Solo, Mono, phase invert, input trim, pan and full DSP."),
+    card(MIXER, "Per-App Sub-Mixer", "Virtual strips in Potato show live per-app sliders inline or as a compact Apps pill. Click Open to manage all routed apps in the roomy Apps Modal."),
     card(SUN, "17 Themes", "From Obsidian Pro and Wave Charcoal to Catppuccin, Nord and Dracula, plus custom accent colors. Pick one under Settings."),
     card(SHIELD_CHECK, "Saved State & Updates", "Channels, routing and FX are saved atomically and restored on launch. Update checks stay off until you opt in under Settings."),
 ];
@@ -60,7 +60,7 @@ const MIXER_AUDIO: [HelpCard; 6] = [
     card(SPEAKERS_DUAL, "Dual Output", "Play My Mix on a headset or IEMs and desktop speakers at once. Switch between IEM, Speakers or Both with Ctrl+Shift+O or in Settings."),
     card(AUDIOPHILE_WAVE, "Audiophile Mode", "Bit-transparent 0 dB listening: skips coloration on music channels and prefers 48/96 kHz low-jitter playback with optional Exclusive WASAPI."),
     card(ROUTING, "Custom Output Mixes", "Create up to 8 independent hardware or virtual mixes (e.g. MicFX, OBS VOD, Headphones), each with its own output device, fader, mute and per-channel trims."),
-    card(FOLDER, "Voicemeeter Import", "Banana and Potato .xml settings import in one click from the Setup Wizard, Routing or Settings, mapping extra buses into Custom Mixes while backing up your current mix first."),
+    card(FOLDER, "Voicemeeter Import", "Banana and Potato .xml settings import in one click from the Setup Wizard or Settings, mapping extra buses into Custom Mixes while backing up your current mix first."),
     card(PAD_GRID, "Soundboard", "Trigger clips from pads, send each one to My Mix, Stream or both, and fire them with global hotkeys."),
     card(TAPE_REEL, "Recorder", "Record any mix straight to WAV, then play takes back or open their folder from the Recorder page."),
 ];

@@ -590,8 +590,8 @@ impl MixerView {
         let rec_pill = div()
             .id("rack-rec-toggle")
             .flex_none()
-            .h(px(24.0))
-            .px(px(8.0))
+            .h(px(26.0))
+            .px(px(9.0))
             .flex()
             .items_center()
             .gap(px(5.0))
@@ -608,11 +608,9 @@ impl MixerView {
                         .child(icon(STOP_SQUARE, 11.0, p.white))
                         .child(format_duration_ms(self.recorder.elapsed_ms))
                 } else {
-                    d.bg(p.bg_elevated)
-                        .border_1()
-                        .border_color(p.border_subtle)
-                        .text_color(p.text_primary)
-                        .hover(|s| s.bg(p.bg_hover))
+                    d.bg(p.bg_surface)
+                        .text_color(p.text_secondary)
+                        .hover(|s| s.bg(p.bg_hover).text_color(p.text_primary))
                         .child(icon(RECORD_DOT, 11.5, p.danger))
                         .child("Rec")
                 }
@@ -622,10 +620,8 @@ impl MixerView {
 
         let add_mix_btn = Self::popover_opener(
             icon_button_raw("rack-add-mix", PLUS, p.text_secondary, p)
-                .size(px(24.0))
-                .bg(p.bg_elevated)
-                .border_1()
-                .border_color(p.border_subtle),
+                .size(px(26.0))
+                .bg(p.bg_surface),
             PopoverKind::AddMix,
             cx,
         );
@@ -662,9 +658,9 @@ impl MixerView {
             (p.success, p.success)
         };
         let fader_fill = if meta.muted {
-            alpha(p.danger, 0.55)
+            alpha(p.danger, 0.50)
         } else {
-            accent
+            alpha(accent, 0.78)
         };
         let live_v_meter =
             self.meter_cache
@@ -673,14 +669,15 @@ impl MixerView {
         let top_label = Self::popover_opener(
             div()
                 .id(ElementId::Name(format!("potato-bus-hdr-{tag}").into()))
+                .flex_none()
                 .w_full()
-                .h(px(20.0))
-                .px(px(2.0))
+                .h(px(24.0))
+                .px(px(3.0))
                 .flex()
                 .items_center()
                 .justify_center()
                 .gap(px(3.0))
-                .rounded(px(4.0))
+                .rounded(px(RADIUS_CONTROL - 1.0))
                 .bg(alpha(accent, 0.12))
                 .cursor_pointer()
                 .hover(move |s| s.bg(alpha(accent, 0.22)))
@@ -688,7 +685,7 @@ impl MixerView {
                     div()
                         .min_w(px(0.0))
                         .truncate()
-                        .text_size(px(10.0))
+                        .text_size(px(10.5))
                         .font_family(MONO_FONT_FAMILY)
                         .font_features(tabular_nums())
                         .font_weight(FontWeight::BOLD)
@@ -712,37 +709,41 @@ impl MixerView {
             .flex_1()
             .min_h(px(140.0))
             .w_full()
-            .py(px(4.0))
-            .rounded(px(4.0))
-            .bg(p.bg_inset)
-            .border_1()
-            .border_color(p.border_subtle)
+            .py(px(6.0))
+            .rounded(px(RADIUS_CONTROL - 1.0))
+            .bg(alpha(p.bg_inset, 0.45))
             .flex()
             .flex_row()
             .items_stretch()
             .justify_center()
             .gap(px(2.0))
-            .child(div().h_full().child(slider(
-                ElementId::Name(format!("potato-bus-fdr-{tag}").into()),
-                true,
-                gain_db_to_ratio(meta.gain_db),
-                fader_fill,
-                p,
-                cx,
-                move |view, input, cx| view.mix_header_slider_input(col, input, cx),
-            )))
+            .child(
+                div().h_full().child(
+                    slider(
+                        ElementId::Name(format!("potato-bus-fdr-{tag}").into()),
+                        true,
+                        gain_db_to_ratio(meta.gain_db),
+                        fader_fill,
+                        p,
+                        cx,
+                        move |view, input, cx| view.mix_header_slider_input(col, input, cx),
+                    )
+                    .w(px(18.0)),
+                ),
+            )
             .child(div().flex_none().h_full().py(px(4.0)).child(live_v_meter));
 
         let readout = div()
             .id(ElementId::Name(format!("potato-bus-val-{tag}").into()))
+            .flex_none()
             .w_full()
-            .h(px(16.0))
+            .h(px(22.0))
             .flex()
             .items_center()
             .justify_center()
-            .rounded(px(3.0))
-            .bg(p.bg_inset)
-            .text_size(px(9.5))
+            .rounded(px(4.0))
+            .bg(alpha(p.bg_inset, 0.55))
+            .text_size(px(10.0))
             .font_family(MONO_FONT_FAMILY)
             .font_features(tabular_nums())
             .font_weight(FontWeight::SEMIBOLD)
@@ -761,24 +762,19 @@ impl MixerView {
 
         let mute_btn = div()
             .id(ElementId::Name(format!("potato-bus-mute-{tag}").into()))
+            .flex_none()
             .w_full()
-            .h(px(22.0))
+            .h(px(28.0))
             .flex()
             .items_center()
             .justify_center()
-            .rounded(px(RADIUS_CONTROL - 1.0))
+            .rounded(px(RADIUS_CONTROL))
             .bg(if meta.muted {
-                p.muted_surface
+                alpha(p.danger, 0.22)
             } else {
                 p.bg_elevated
             })
-            .border_1()
-            .border_color(if meta.muted {
-                p.muted_border
-            } else {
-                p.border_subtle
-            })
-            .text_size(px(10.0))
+            .text_size(px(10.5))
             .font_family(MONO_FONT_FAMILY)
             .font_weight(FontWeight::BOLD)
             .text_color(if meta.muted {
@@ -789,7 +785,7 @@ impl MixerView {
             .cursor_pointer()
             .hover(|s| {
                 s.bg(if meta.muted {
-                    alpha(p.danger, 0.24)
+                    alpha(p.danger, 0.30)
                 } else {
                     p.bg_hover
                 })
@@ -799,36 +795,28 @@ impl MixerView {
             .child("M");
 
         div()
-            .when(scroll_fixed_width, |d| d.flex_none().w(px(44.0)))
-            .when(!scroll_fixed_width, |d| d.flex_1().min_w(px(40.0)))
+            .when(scroll_fixed_width, |d| d.flex_none().w(px(46.0)))
+            .when(!scroll_fixed_width, |d| d.flex_1().min_w(px(36.0)))
             .h_full()
-            .px(px(1.0))
-            .py(px(4.0))
-            .rounded(px(RADIUS_CONTROL))
-            .bg(p.bg_surface)
-            .border_1()
-            .border_color(if meta.muted {
-                p.muted_border
-            } else {
-                p.border_subtle
-            })
+            .px(px(1.5))
             .overflow_hidden()
             .flex()
             .flex_col()
             .items_center()
-            .gap(px(4.0))
+            .gap(px(6.0))
             .child(top_label)
             .child(fader_well)
             .child(readout)
             .child(mute_btn)
     }
 
-    /// True 1-screen Voicemeeter Potato Master Section: `HARDWARE OUT · A1–A5` slots above
-    /// all 8 slim bus faders (`A1–A5 | B1–B3`) with zero horizontal scrolling.
+    /// True 1-screen Voicemeeter Potato Master Section: uniform 3-column `HARDWARE OUT`
+    /// grid above a single unified calm tray holding all 8 bus faders (`A1–A5 | B1–B3`).
     pub(crate) fn render_potato_master_section(
         &self,
         visible_mixes: &[MixColumnId],
         rack_width: f32,
+        show_mini_spectrum: bool,
         cx: &mut Context<Self>,
     ) -> Div {
         let p = self.palette();
@@ -854,9 +842,9 @@ impl MixerView {
             )
             .child(self.render_rack_header_actions(&p, cx));
 
-        let mut hw_slots = div().flex_none().flex().flex_col().gap(px(4.0));
+        let mut hw_slots = div().flex_none().flex().flex_col().gap(px(6.0));
         for chunk in hw_buses.chunks(3) {
-            let mut row = div().w_full().flex().items_center().gap(px(4.0));
+            let mut row = div().w_full().flex().items_center().gap(px(6.0));
             for &col in chunk {
                 let meta = self.resolve_mix_output_meta(
                     col,
@@ -881,26 +869,21 @@ impl MixerView {
                         ))
                         .flex_1()
                         .min_w(px(0.0))
-                        .h(px(26.0))
-                        .px(px(5.0))
+                        .h(px(30.0))
+                        .px(px(6.0))
+                        .overflow_hidden()
                         .flex()
                         .items_center()
                         .gap(px(4.0))
-                        .rounded(px(RADIUS_CONTROL - 1.0))
+                        .rounded(px(RADIUS_CONTROL))
                         .bg(p.bg_surface)
-                        .border_1()
-                        .border_color(if meta.device_assigned || is_monitor {
-                            alpha(badge_tint, 0.32)
-                        } else {
-                            p.border_subtle
-                        })
                         .cursor_pointer()
-                        .hover(|s| s.bg(p.bg_hover).border_color(p.border_default))
+                        .hover(|s| s.bg(p.bg_hover))
                         .child(
                             div()
                                 .flex_none()
-                                .h(px(16.0))
-                                .px(px(4.0))
+                                .h(px(18.0))
+                                .px(px(5.0))
                                 .flex()
                                 .items_center()
                                 .justify_center()
@@ -919,7 +902,7 @@ impl MixerView {
                                 .flex_1()
                                 .min_w(px(0.0))
                                 .truncate()
-                                .text_size(px(9.5))
+                                .text_size(px(10.0))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(if !is_monitor && !meta.device_assigned {
                                     p.text_muted
@@ -934,6 +917,10 @@ impl MixerView {
                 );
                 row = row.child(slot);
             }
+            // Pad incomplete rows to 3 columns so A4 aligns cleanly under A1 and A5 under A2.
+            for _ in chunk.len()..3 {
+                row = row.child(div().flex_1().min_w(px(0.0)));
+            }
             hw_slots = hw_slots.child(row);
         }
 
@@ -946,7 +933,7 @@ impl MixerView {
             .pt(px(2.0))
             .child(
                 div()
-                    .text_size(px(9.5))
+                    .text_size(px(10.0))
                     .font_family(MONO_FONT_FAMILY)
                     .font_weight(FontWeight::BOLD)
                     .text_color(p.text_muted)
@@ -954,9 +941,9 @@ impl MixerView {
             )
             .child(
                 div()
-                    .text_size(px(9.5))
+                    .text_size(px(10.0))
                     .font_family(MONO_FONT_FAMILY)
-                    .font_weight(FontWeight::BOLD)
+                    .font_weight(FontWeight::SEMIBOLD)
                     .text_color(p.text_muted)
                     .child("A1–A5 · B1–B3"),
             );
@@ -967,43 +954,52 @@ impl MixerView {
             .flex_1()
             .min_h(px(0.0))
             .w_full()
+            .p(px(6.0))
+            .rounded(px(RADIUS_CONTROL + 2.0))
+            .bg(p.bg_surface)
             .flex()
             .flex_row()
             .items_stretch()
-            .gap(px(4.0))
+            .gap(px(2.5))
             .when(scroll_buses, |d| d.overflow_x_scroll());
         for &col in &hw_buses {
             buses_row =
                 buses_row.child(self.render_potato_bus_column(col, &outputs, scroll_buses, &p, cx));
         }
         if !hw_buses.is_empty() && !virt_buses.is_empty() {
-            buses_row =
-                buses_row.child(div().flex_none().w(px(1.0)).my(px(4.0)).bg(p.border_subtle));
+            buses_row = buses_row.child(
+                div()
+                    .flex_none()
+                    .w(px(1.0))
+                    .mx(px(1.0))
+                    .my(px(4.0))
+                    .bg(p.border_subtle),
+            );
         }
         for &col in &virt_buses {
             buses_row =
                 buses_row.child(self.render_potato_bus_column(col, &outputs, scroll_buses, &p, cx));
         }
 
-        let spectrum_box = div()
-            .w_full()
-            .h(px(24.0))
-            .px(px(6.0))
-            .rounded(px(RADIUS_CONTROL - 1.0))
-            .bg(p.bg_inset)
-            .border_1()
-            .border_color(p.border_subtle)
-            .overflow_hidden()
-            .flex()
-            .items_end()
-            .child(self.meter_cache.master_spectrum_matrix.clone());
+        let spectrum_box = show_mini_spectrum.then(|| {
+            div()
+                .w_full()
+                .h(px(22.0))
+                .px(px(6.0))
+                .rounded(px(RADIUS_CONTROL - 1.0))
+                .bg(alpha(p.bg_inset, 0.65))
+                .overflow_hidden()
+                .flex()
+                .items_end()
+                .child(self.meter_cache.master_spectrum_matrix.clone())
+        });
 
         let status_row = div()
             .w_full()
             .px(px(2.0))
             .flex()
             .items_center()
-            .gap(px(5.0))
+            .gap(px(6.0))
             .child(
                 div()
                     .size(px(5.0))
@@ -1019,32 +1015,32 @@ impl MixerView {
                     .text_size(px(9.5))
                     .font_family(MONO_FONT_FAMILY)
                     .text_color(p.text_muted)
-                    .child("Independent Buses · B1–B3 Virtual Out for OBS / Discord"),
+                    .child("Independent Buses · B1–B3 Virtual Out"),
             );
 
         let footer = div()
             .flex_none()
             .flex()
             .flex_col()
-            .gap(px(5.0))
-            .pt(px(5.0))
+            .gap(px(6.0))
+            .pt(px(6.0))
             .border_t_1()
             .border_color(p.border_subtle)
-            .child(spectrum_box)
+            .children(spectrum_box)
             .child(status_row);
 
         div()
             .flex_none()
             .w(px(rack_width))
             .h_full()
-            .p(px(8.0))
+            .p(px(10.0))
             .rounded(px(RADIUS_CARD))
             .bg(p.bg_sidebar)
             .border_1()
-            .border_color(p.border_default)
+            .border_color(p.border_subtle)
             .flex()
             .flex_col()
-            .gap(px(6.0))
+            .gap(px(8.0))
             .child(hw_header)
             .when(!hw_buses.is_empty(), |d| d.child(hw_slots))
             .child(master_subheader)
@@ -1057,10 +1053,16 @@ impl MixerView {
         &self,
         visible_mixes: &[MixColumnId],
         rack_width: f32,
+        show_mini_spectrum: bool,
         cx: &mut Context<Self>,
     ) -> Div {
         if self.state.master.voicemeeter_mode {
-            return self.render_potato_master_section(visible_mixes, rack_width, cx);
+            return self.render_potato_master_section(
+                visible_mixes,
+                rack_width,
+                show_mini_spectrum,
+                cx,
+            );
         }
 
         let p = self.palette();

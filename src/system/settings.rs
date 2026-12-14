@@ -205,6 +205,39 @@ pub enum MixerLayout {
     Horizontal,
 }
 
+/// How Voicemeeter Potato Virtual Input strips present live per-app Windows audio sessions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PotatoAppsDisplay {
+    /// Scrollable inline sub-mixer inside the strip's fixed-height upper bay.
+    #[default]
+    InlineBay,
+    /// Ultra-clean single-row `Apps (N)` pill that opens the dedicated Apps modal.
+    CompactPill,
+}
+
+/// Visual renderer for the Studio Dock real-time 32-band FFT spectrum analyzer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpectrumStyle {
+    /// Crisp 32-band logarithmic gradient RTA bars with ballistic peak-hold ticks.
+    #[default]
+    Bars,
+    /// Smooth filled frequency contour curve (Pro-Q style) with peak trace.
+    Curve,
+    /// Symmetrical dual-axis spectrum mirror centered on the midline.
+    Mirror,
+}
+
+/// Signal tapped by the Potato Studio Dock live spectrum analyzer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpectrumSource {
+    #[default]
+    Master,
+    Selected,
+}
+
 /// Global hotkey actions dispatched by [`crate::system::hotkeys::GlobalHotkeyManager`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -312,6 +345,13 @@ pub struct UserSettings {
     pub wavelink_pro_mode: Option<bool>,
     #[serde(default)]
     pub voicemeeter_pro_mode: Option<bool>,
+    #[serde(default)]
+    pub potato_apps_display: PotatoAppsDisplay,
+    pub potato_studio_dock: bool,
+    #[serde(default)]
+    pub potato_spectrum_style: SpectrumStyle,
+    #[serde(default)]
+    pub potato_spectrum_source: SpectrumSource,
 }
 
 impl UserSettings {
@@ -346,6 +386,21 @@ impl UserSettings {
             MixerLayout::Horizontal
         } else {
             MixerLayout::Vertical
+        }
+    }
+
+    /// Resolves workspace-scoped Pro mode so Potato's console state never bleeds into Wave Link.
+    pub const fn effective_pro_mode(&self, voicemeeter_mode: bool) -> bool {
+        if voicemeeter_mode {
+            match self.voicemeeter_pro_mode {
+                Some(v) => v,
+                None => true,
+            }
+        } else {
+            match self.wavelink_pro_mode {
+                Some(v) => v,
+                None => false,
+            }
         }
     }
 
@@ -392,6 +447,10 @@ impl Default for UserSettings {
             low_resource_mode: false,
             wavelink_pro_mode: None,
             voicemeeter_pro_mode: None,
+            potato_apps_display: PotatoAppsDisplay::InlineBay,
+            potato_studio_dock: true,
+            potato_spectrum_style: SpectrumStyle::Bars,
+            potato_spectrum_source: SpectrumSource::Master,
         }
     }
 }
@@ -458,6 +517,9 @@ mod tests {
         assert!(!empty.low_resource_mode);
         assert_eq!(empty.wavelink_pro_mode, None);
         assert_eq!(empty.voicemeeter_pro_mode, None);
+        assert!(empty.potato_studio_dock);
+        assert_eq!(empty.potato_spectrum_style, SpectrumStyle::Bars);
+        assert_eq!(empty.potato_spectrum_source, SpectrumSource::Master);
 
         let legacy: UserSettings =
             serde_json::from_str(r#"{"voicemeeter_mode": true}"#).expect("legacy json");
@@ -487,12 +549,18 @@ mod tests {
             low_resource_mode: true,
             wavelink_pro_mode: Some(false),
             voicemeeter_pro_mode: Some(true),
+            potato_studio_dock: false,
+            potato_spectrum_style: SpectrumStyle::Curve,
+            potato_spectrum_source: SpectrumSource::Selected,
             ..UserSettings::default()
         };
         save_settings(&path, &custom).expect("save");
         let loaded = load_settings(&path).expect("load");
         assert_eq!(loaded.wavelink_pro_mode, Some(false));
         assert_eq!(loaded.voicemeeter_pro_mode, Some(true));
+        assert!(!loaded.potato_studio_dock);
+        assert_eq!(loaded.potato_spectrum_style, SpectrumStyle::Curve);
+        assert_eq!(loaded.potato_spectrum_source, SpectrumSource::Selected);
         assert_eq!(loaded, custom);
     }
 
@@ -671,5 +739,32 @@ mod tests {
             assert_eq!(decoded.accent_color, accent);
             assert!(!accent.display_name().is_empty());
         }
+    }
+
+    #[test]
+    fn potato_apps_display_and_workspace_pro_mode_stay_isolated() {
+        let legacy: UserSettings = serde_json::from_str("{}").expect("legacy settings");
+        assert_eq!(legacy.potato_apps_display, PotatoAppsDisplay::InlineBay);
+        assert!(!legacy.effective_pro_mode(false));
+        assert!(legacy.effective_pro_mode(true));
+
+        let mut s = UserSettings {
+            pro_mode: true,
+            wavelink_pro_mode: Some(false),
+            voicemeeter_pro_mode: Some(true),
+            potato_apps_display: PotatoAppsDisplay::CompactPill,
+            ..UserSettings::default()
+        };
+        assert!(!s.effective_pro_mode(false));
+        assert!(s.effective_pro_mode(true));
+
+        let json = serde_json::to_string(&s).expect("serialize");
+        let decoded: UserSettings = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(decoded.potato_apps_display, PotatoAppsDisplay::CompactPill);
+        assert!(!decoded.effective_pro_mode(false));
+        assert!(decoded.effective_pro_mode(true));
+
+        s.wavelink_pro_mode = None;
+        assert!(!s.effective_pro_mode(false));
     }
 }

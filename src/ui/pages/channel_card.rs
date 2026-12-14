@@ -18,6 +18,7 @@ use crate::domain::models::{
     AudioDeviceInfo, AudioDirection, AudioSource, ChannelKind, ChannelState, CustomMixState,
     EndpointAppSession, InputChannelMode, MasterBusState, MixColumnId, MixKind, SpatialMode,
 };
+use crate::system::settings::PotatoAppsDisplay;
 use crate::ui::components::app_avatar::{channel_avatar, render_image_for_process};
 use crate::ui::components::controls::{
     console_fader, drag_badge_view, icon_button, icon_button_raw, slider_gestures, text_input,
@@ -25,9 +26,9 @@ use crate::ui::components::controls::{
 };
 use crate::ui::components::live_meters::{MeterKey, MeterSource, PeakBadgeVariant};
 use crate::ui::design::icons::{
-    icon, BROADCAST, CHEVRON_DOWN, GAMEPAD, GLOBE, GRIP_VERTICAL, HEADPHONES, IEM_EARPHONE, LINK,
-    MICROPHONE, MORE, MUSIC, SHIELD_CHECK, SLIDERS, SPARKLES, SPEAKER, UNLINK, VOLUME,
-    VOLUME_MUTED,
+    icon, BROADCAST, CHEVRON_DOWN, CHEVRON_RIGHT, GAMEPAD, GLOBE, GRIP_VERTICAL, HEADPHONES,
+    IEM_EARPHONE, LINK, MICROPHONE, MORE, MUSIC, SHIELD_CHECK, SLIDERS, SPARKLES, SPEAKER, UNLINK,
+    VOLUME, VOLUME_MUTED,
 };
 use crate::ui::design::theme::{alpha, parse_hex_color, Palette};
 use crate::ui::design::tokens::{RADIUS_CARD, RADIUS_CONTROL, RADIUS_PILL};
@@ -35,6 +36,7 @@ use crate::ui::design::typography::{
     tabular_nums, MONO_FONT_FAMILY, TEXT_BODY, TEXT_CAPTION, TEXT_CONTROL,
 };
 use crate::ui::model::{format_db, format_percent, gain_db_to_ratio, source_display_name};
+use crate::ui::overlays::apps_modal::session_clean_display_name;
 use crate::ui::overlays::popovers::PopoverKind;
 use crate::ui::pages::effects::is_hardware_input_channel;
 use crate::ui::state::MixerView;
@@ -215,6 +217,32 @@ pub(crate) fn potato_source_placeholder(is_hardware: bool) -> &'static str {
     } else {
         "+ Assign App / Sink"
     }
+}
+
+/// Returns a crisp, readable Potato strip title when narrow (`< 156px`) so default Potato
+/// strips (`HW Input 2/3`, `VAIO · System`, `VAIO Aux · Voice`, `VAIO 3 · Music`) never
+/// collapse into identical `HW In...` / `VAIO...` labels at `1280px`, while preserving the
+/// full title at wider widths and keeping custom user names intact.
+pub(crate) fn potato_strip_display_name(name: &str, compact: bool) -> String {
+    let trimmed = name.trim();
+    if !compact {
+        return trimmed.to_owned();
+    }
+    if let Some(rest) = trimmed.strip_prefix("HW ") {
+        let rest = rest.trim();
+        if !rest.is_empty() {
+            return rest.to_owned();
+        }
+    }
+    if trimmed.to_ascii_uppercase().starts_with("VAIO") {
+        if let Some((_, role)) = trimmed.split_once('·') {
+            let role = role.trim();
+            if !role.is_empty() {
+                return role.to_owned();
+            }
+        }
+    }
+    trimmed.to_owned()
 }
 
 /// Resolves live per-app Windows audio sessions belonging to a channel strip.
@@ -522,6 +550,25 @@ pub(crate) fn compact_bus_label_for(
         }
     }
     raw.chars().take(4).collect()
+}
+
+/// Locked vertical band metrics for Voicemeeter Potato strips so all 6 strips
+/// (3 Hardware + 3 Virtual) share identical ruler-straight Y coordinates across every row.
+pub(crate) const POTATO_STRIP_HEADER_H: f32 = 26.0;
+pub(crate) const POTATO_STRIP_SOURCE_H: f32 = 28.0;
+pub(crate) const POTATO_UPPER_BAY_INLINE_H: f32 = 112.0;
+pub(crate) const POTATO_UPPER_BAY_COMPACT_H: f32 = 34.0;
+pub(crate) const POTATO_BUS_ROW_H: f32 = 26.0;
+pub(crate) const POTATO_BUS_ROW_GAP: f32 = 4.0;
+pub(crate) const POTATO_BUS_BAND_H: f32 = POTATO_BUS_ROW_H * 2.0 + POTATO_BUS_ROW_GAP;
+pub(crate) const POTATO_READOUT_H: f32 = 24.0;
+pub(crate) const POTATO_FOOTER_H: f32 = 30.0;
+
+pub(crate) const fn potato_upper_bay_height(display: PotatoAppsDisplay) -> f32 {
+    match display {
+        PotatoAppsDisplay::InlineBay => POTATO_UPPER_BAY_INLINE_H,
+        PotatoAppsDisplay::CompactPill => POTATO_UPPER_BAY_COMPACT_H,
+    }
 }
 
 impl MixerView {
@@ -1318,7 +1365,8 @@ impl MixerView {
             .child(footer)
     }
 
-    /// Authentic slim 1-screen Voicemeeter Potato input strip (`108px..150px` wide).
+    /// Calm hairline 1-screen Voicemeeter Potato input strip with ruler-straight horizontal
+    /// alignment across all Hardware and Virtual strips.
     pub(crate) fn render_potato_channel_strip(
         &self,
         ch: &ChannelState,
@@ -1335,11 +1383,11 @@ impl MixerView {
         let master_gain = ch.master_fader_gain_db(visible_mixes);
         let ch_accent = parse_hex_color(&ch.color_accent, p.accent);
         let fader_fill = if !has_routes {
-            alpha(p.text_muted, 0.35)
+            alpha(p.text_muted, 0.30)
         } else if all_muted {
-            alpha(p.danger, 0.55)
+            alpha(p.danger, 0.50)
         } else {
-            ch_accent
+            alpha(ch_accent, 0.82)
         };
         let notch_color = if !has_routes {
             p.text_muted
@@ -1351,8 +1399,10 @@ impl MixerView {
 
         let renaming = self.focused_field == Some(TextFieldId::ChannelRename(id))
             && !matches!(self.popover, Some((PopoverKind::ChannelMenu(_), _)));
+        let compact = card_w < 156.0;
         let ch_name = ch.name.clone();
         let drag_name = ch_name.clone();
+        let display_name = potato_strip_display_name(&ch_name, compact);
 
         let name_slot: gpui::AnyElement = if renaming {
             div()
@@ -1369,9 +1419,9 @@ impl MixerView {
                         &p,
                         cx,
                     )
-                    .h(px(22.0))
-                    .px(px(5.0))
-                    .text_size(px(11.0)),
+                    .h(px(24.0))
+                    .px(px(6.0))
+                    .text_size(px(11.5)),
                 )
                 .into_any_element()
         } else {
@@ -1381,7 +1431,7 @@ impl MixerView {
                 .flex_1()
                 .min_w(px(0.0))
                 .truncate()
-                .text_size(px(11.5))
+                .text_size(px(if compact { 11.5 } else { 12.0 }))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(p.text_primary)
                 .on_mouse_down(
@@ -1394,21 +1444,22 @@ impl MixerView {
                         }
                     }),
                 )
-                .child(ch_name)
+                .child(display_name)
                 .into_any_element()
         };
 
         let header = div()
-            .h(px(22.0))
+            .flex_none()
+            .h(px(POTATO_STRIP_HEADER_H))
             .flex()
             .items_center()
-            .gap(px(4.0))
+            .gap(px(if compact { 4.0 } else { 5.0 }))
             .cursor_grab()
-            .child(channel_avatar(ch, 18.0, &p))
+            .child(channel_avatar(ch, if compact { 18.0 } else { 20.0 }, &p))
             .child(name_slot)
             .child(Self::popover_opener(
-                icon_button_raw(eid("potato-ch-more", ch), MORE, p.text_secondary, &p)
-                    .size(px(20.0)),
+                icon_button_raw(eid("potato-ch-more", ch), MORE, p.text_muted, &p)
+                    .size(px(if compact { 18.0 } else { 22.0 })),
                 PopoverKind::ChannelMenu(id),
                 cx,
             ));
@@ -1416,26 +1467,28 @@ impl MixerView {
         let is_unassigned = matches!(ch.source, AudioSource::None);
         let is_app_bound = matches!(ch.source, AudioSource::Application { .. });
         let source_text = if is_unassigned {
-            potato_source_placeholder(is_hardware).to_owned()
+            if compact && !is_hardware {
+                "+ Assign App".to_owned()
+            } else {
+                potato_source_placeholder(is_hardware).to_owned()
+            }
         } else {
             source_display_name(&ch.source, &self.devices)
         };
         let compact_badge: Option<gpui::AnyElement> = match channel_source_badge(ch, &self.devices)
         {
             ChannelSourceBadge::IsolatedApp => {
-                Some(icon(SHIELD_CHECK, 9.5, p.success).into_any_element())
+                Some(icon(SHIELD_CHECK, 10.0, p.success).into_any_element())
             }
             ChannelSourceBadge::EchoSafeApp => Some(
                 div()
                     .flex_none()
-                    .h(px(14.0))
-                    .px(px(3.5))
+                    .h(px(16.0))
+                    .px(px(4.5))
                     .flex()
                     .items_center()
                     .rounded(px(RADIUS_PILL))
                     .bg(p.bg_elevated)
-                    .border_1()
-                    .border_color(p.border_subtle)
                     .text_size(px(8.5))
                     .font_family(MONO_FONT_FAMILY)
                     .font_weight(FontWeight::MEDIUM)
@@ -1447,8 +1500,8 @@ impl MixerView {
             ChannelSourceBadge::VirtualLoopback { is_vaio } => Some(
                 div()
                     .flex_none()
-                    .h(px(14.0))
-                    .px(px(3.0))
+                    .h(px(16.0))
+                    .px(px(4.5))
                     .flex()
                     .items_center()
                     .rounded(px(RADIUS_PILL))
@@ -1464,246 +1517,769 @@ impl MixerView {
             ChannelSourceBadge::None | ChannelSourceBadge::HardwareInput => None,
         };
 
-        let source_pill = Self::popover_opener(
-            div()
-                .id(eid("potato-ch-source", ch))
-                .flex_1()
-                .min_w(px(0.0))
-                .h(px(22.0))
-                .px(px(5.0))
-                .flex()
-                .items_center()
-                .gap(px(3.0))
-                .rounded(px(RADIUS_CONTROL - 1.0))
-                .bg(p.bg_inset)
-                .border_1()
-                .border_color(if is_app_bound {
-                    alpha(p.success, 0.30)
-                } else {
-                    p.border_subtle
-                })
-                .cursor_pointer()
-                .hover(|s| s.bg(p.bg_hover))
-                .when(is_app_bound, |d| {
-                    d.child(
-                        div()
-                            .size(px(4.0))
-                            .flex_none()
-                            .rounded(px(RADIUS_PILL))
-                            .bg(p.success),
-                    )
-                })
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .truncate()
-                        .text_size(px(9.5))
-                        .text_color(if is_unassigned {
-                            p.text_muted
-                        } else {
-                            p.text_secondary
-                        })
-                        .child(source_text),
-                )
-                .children(compact_badge)
-                .child(icon(CHEVRON_DOWN, 9.0, p.text_muted)),
-            PopoverKind::ChannelSource(id),
-            cx,
-        );
-
-        let cur_mode = ch.input_mode;
-        let show_hw_mode = is_hardware && !is_unassigned && is_hardware_input_channel(ch);
+        // Full-width borderless source selector (input mode badge lives in the fixed upper bay
+        // below so long device names never clip adjacent controls).
         let source_row = div()
-            .h(px(22.0))
+            .flex_none()
+            .h(px(POTATO_STRIP_SOURCE_H))
+            .w_full()
+            .overflow_hidden()
             .flex()
             .items_center()
-            .gap(px(3.0))
-            .child(source_pill)
-            .when(show_hw_mode, |d| {
-                d.child(
-                    toggle_pill(
-                        eid("potato-ch-inmode", ch),
-                        input_mode_label(cur_mode),
-                        cur_mode == InputChannelMode::MonoLeft,
-                        p.accent,
-                        &p,
+            .child(Self::popover_opener(
+                div()
+                    .id(eid("potato-ch-source", ch))
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .h(px(POTATO_STRIP_SOURCE_H))
+                    .px(px(if compact { 6.0 } else { 7.0 }))
+                    .overflow_hidden()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .rounded(px(RADIUS_CONTROL))
+                    .bg(alpha(p.bg_inset, 0.88))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(p.bg_hover))
+                    .when(is_app_bound, |d| {
+                        d.child(
+                            div()
+                                .size(px(5.0))
+                                .flex_none()
+                                .rounded(px(RADIUS_PILL))
+                                .bg(p.success),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .text_size(px(if compact { 10.0 } else { 10.5 }))
+                            .text_color(if is_unassigned {
+                                p.text_muted
+                            } else {
+                                p.text_secondary
+                            })
+                            .child(source_text),
                     )
-                    .h(px(22.0))
-                    .px(px(4.0))
-                    .rounded(px(RADIUS_CONTROL - 1.0))
-                    .text_size(px(8.5))
-                    .font_family(MONO_FONT_FAMILY)
-                    .whitespace_nowrap()
-                    .on_click(cx.listener(move |view, _, _, cx| {
-                        view.set_channel_input_mode(id, next_input_mode(cur_mode), cx);
-                    })),
-                )
-            });
+                    .children(compact_badge)
+                    .child(icon(CHEVRON_DOWN, 10.0, p.text_muted)),
+                PopoverKind::ChannelSource(id),
+                cx,
+            ));
 
-        let apps_panel = (!is_hardware)
-            .then(|| {
-                let strip_sessions = sessions_for_channel(
-                    ch,
-                    &self.state.channels,
-                    &self.devices,
-                    &self.endpoint_sessions,
-                );
-                (!strip_sessions.is_empty()).then(|| {
-                    let mut panel = div()
-                        .id(eid("potato-apps", ch))
+        let apps_display = self.settings.potato_apps_display;
+        let bay_h = potato_upper_bay_height(apps_display);
+        let cur_mode = ch.input_mode;
+        let show_hw_mode = is_hardware && !is_unassigned && is_hardware_input_channel(ch);
+
+        let upper_bay: Div = if !is_hardware {
+            let strip_sessions = sessions_for_channel(
+                ch,
+                &self.state.channels,
+                &self.devices,
+                &self.endpoint_sessions,
+            );
+            let app_count = strip_sessions.len();
+            match apps_display {
+                PotatoAppsDisplay::CompactPill => {
+                    let pill_label = if app_count == 0 {
+                        "No active apps".to_owned()
+                    } else if app_count == 1 {
+                        "1 active app".to_owned()
+                    } else {
+                        format!("Apps ({app_count})")
+                    };
+                    div()
                         .flex_none()
-                        .min_h(px(0.0))
-                        .max_h(px(136.0))
+                        .h(px(bay_h))
                         .w_full()
-                        .rounded(px(6.0))
-                        .bg(p.bg_inset)
-                        .border_1()
-                        .border_color(p.border_subtle)
-                        .px(px(5.0))
-                        .py(px(4.0))
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .id(eid("potato-apps-pill", ch))
+                                .size_full()
+                                .px(px(8.0))
+                                .rounded(px(RADIUS_CONTROL))
+                                .bg(alpha(p.bg_inset, 0.68))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(6.0))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(p.bg_hover))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(move |view, _, _, cx| {
+                                    view.open_apps_modal(id, cx);
+                                }))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .flex_none()
+                                                .size(px(6.0))
+                                                .rounded(px(RADIUS_PILL))
+                                                .bg(if app_count > 0 {
+                                                    p.success
+                                                } else {
+                                                    alpha(p.text_muted, 0.45)
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w(px(0.0))
+                                                .truncate()
+                                                .text_size(px(10.5))
+                                                .font_features(tabular_nums())
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(if app_count > 0 {
+                                                    p.text_primary
+                                                } else {
+                                                    p.text_muted
+                                                })
+                                                .child(pill_label),
+                                        ),
+                                )
+                                .child(icon(CHEVRON_RIGHT, 11.0, p.text_muted)),
+                        )
+                }
+                PotatoAppsDisplay::InlineBay => {
+                    let bay_header = div()
+                        .flex_none()
+                        .h(px(20.0))
+                        .w_full()
                         .flex()
-                        .flex_col()
-                        .gap(px(5.0))
-                        .overflow_y_scroll();
-                    for (idx, sess) in strip_sessions.into_iter().enumerate() {
-                        let cur_vol = sess.volume.clamp(0.0, 1.0);
-                        let muted = sess.muted;
-                        let ep_vol = sess.endpoint_id.clone();
-                        let proc_vol = sess.process_name.clone();
-                        let pid_vol = sess.pid;
-                        let ep_mute = sess.endpoint_id.clone();
-                        let proc_mute = sess.process_name.clone();
-                        let pid_mute = sess.pid;
-                        let pct = format!("{}%", (cur_vol * 100.0).round() as u32);
-                        let row = div()
-                            .w_full()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .child(
-                                div()
-                                    .w_full()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(4.0))
-                                    .child(compact_app_icon(sess, &p))
-                                    .child(
+                        .items_center()
+                        .justify_between()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .text_size(px(9.0))
+                                        .font_family(MONO_FONT_FAMILY)
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(p.text_muted)
+                                        .child("APPS"),
+                                )
+                                .when(app_count > 0, |d| {
+                                    d.child(
                                         div()
-                                            .flex_1()
-                                            .min_w(px(0.0))
-                                            .truncate()
-                                            .whitespace_nowrap()
-                                            .text_size(px(9.5))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(if muted {
-                                                p.text_muted
-                                            } else {
-                                                p.text_primary
-                                            })
-                                            .child(sess.display_name.clone()),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_none()
+                                            .px(px(4.0))
+                                            .rounded(px(RADIUS_PILL))
+                                            .bg(alpha(p.accent, 0.14))
                                             .text_size(px(8.5))
                                             .font_family(MONO_FONT_FAMILY)
                                             .font_features(tabular_nums())
-                                            .text_color(p.text_muted)
-                                            .child(pct),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .w_full()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(4.0))
-                                    .child(hairline_app_slider(
-                                        ElementId::Name(
-                                            format!("potato-app-vol-{}-{}-{}", id.0, sess.pid, idx)
-                                                .into(),
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(p.text_accent)
+                                            .child(format!("{app_count}")),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .id(eid("potato-apps-open", ch))
+                                .flex_none()
+                                .h(px(18.0))
+                                .px(px(5.0))
+                                .rounded(px(4.0))
+                                .flex()
+                                .items_center()
+                                .gap(px(2.0))
+                                .text_size(px(9.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.text_muted)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(p.bg_hover).text_color(p.text_primary))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(move |view, _, _, cx| {
+                                    view.open_apps_modal(id, cx);
+                                }))
+                                .child("Open")
+                                .child(icon(CHEVRON_RIGHT, 9.5, p.text_muted)),
+                        );
+
+                    let body: gpui::AnyElement = if strip_sessions.is_empty() {
+                        div()
+                            .flex_1()
+                            .min_h(px(0.0))
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(10.0))
+                            .text_color(p.text_muted)
+                            .child("No active apps")
+                            .into_any_element()
+                    } else {
+                        let mut list = div()
+                            .id(eid("potato-apps", ch))
+                            .flex_1()
+                            .min_h(px(0.0))
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .gap(px(5.0))
+                            .overflow_y_scroll();
+                        for (idx, sess) in strip_sessions.into_iter().enumerate() {
+                            let cur_vol = sess.volume.clamp(0.0, 1.0);
+                            let muted = sess.muted;
+                            let ep_vol = sess.endpoint_id.clone();
+                            let proc_vol = sess.process_name.clone();
+                            let pid_vol = sess.pid;
+                            let ep_mute = sess.endpoint_id.clone();
+                            let proc_mute = sess.process_name.clone();
+                            let pid_mute = sess.pid;
+                            let clean_name = session_clean_display_name(sess);
+                            let pct = format!("{}%", (cur_vol * 100.0).round() as u32);
+                            let row = div()
+                                .w_full()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .child(compact_app_icon(sess, &p))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w(px(0.0))
+                                                .truncate()
+                                                .whitespace_nowrap()
+                                                .text_size(px(10.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(if muted {
+                                                    p.text_muted
+                                                } else {
+                                                    p.text_primary
+                                                })
+                                                .child(clean_name),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_none()
+                                                .text_size(px(8.5))
+                                                .font_family(MONO_FONT_FAMILY)
+                                                .font_features(tabular_nums())
+                                                .text_color(p.text_muted)
+                                                .child(pct),
                                         ),
-                                        cur_vol,
-                                        if muted { p.text_muted } else { p.accent },
-                                        &p,
-                                        cx,
-                                        move |view, input, cx| {
-                                            let next = match input {
-                                                SliderInput::Set(v) => v.clamp(0.0, 1.0),
-                                                SliderInput::Step(d) => {
-                                                    (cur_vol + d * 0.05).clamp(0.0, 1.0)
-                                                }
-                                                SliderInput::Reset => 1.0,
-                                            };
-                                            view.set_app_session_volume(
-                                                ep_vol.clone(),
-                                                proc_vol.clone(),
-                                                Some(pid_vol),
-                                                next,
-                                                cx,
-                                            );
-                                        },
-                                    ))
-                                    .child(
-                                        div()
-                                            .id(ElementId::Name(
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .child(hairline_app_slider(
+                                            ElementId::Name(
                                                 format!(
-                                                    "potato-app-mute-{}-{}-{}",
+                                                    "potato-app-vol-{}-{}-{}",
                                                     id.0, sess.pid, idx
                                                 )
                                                 .into(),
-                                            ))
-                                            .flex_none()
-                                            .w(px(18.0))
-                                            .h(px(15.0))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .rounded(px(3.5))
-                                            .bg(if muted {
-                                                alpha(p.danger, 0.20)
+                                            ),
+                                            cur_vol,
+                                            if muted {
+                                                alpha(p.text_muted, 0.55)
                                             } else {
-                                                p.bg_elevated
-                                            })
-                                            .border_1()
-                                            .border_color(if muted {
-                                                alpha(p.danger, 0.55)
-                                            } else {
-                                                p.border_subtle
-                                            })
-                                            .text_size(px(8.5))
-                                            .font_family(MONO_FONT_FAMILY)
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(if muted { p.danger } else { p.text_muted })
-                                            .cursor_pointer()
-                                            .hover(move |s| {
-                                                s.bg(if muted {
-                                                    alpha(p.danger, 0.28)
+                                                alpha(p.accent, 0.80)
+                                            },
+                                            &p,
+                                            cx,
+                                            move |view, input, cx| {
+                                                let next = match input {
+                                                    SliderInput::Set(v) => v.clamp(0.0, 1.0),
+                                                    SliderInput::Step(d) => {
+                                                        (cur_vol + d * 0.05).clamp(0.0, 1.0)
+                                                    }
+                                                    SliderInput::Reset => 1.0,
+                                                };
+                                                view.set_app_session_volume(
+                                                    ep_vol.clone(),
+                                                    proc_vol.clone(),
+                                                    Some(pid_vol),
+                                                    next,
+                                                    cx,
+                                                );
+                                            },
+                                        ))
+                                        .child(
+                                            div()
+                                                .id(ElementId::Name(
+                                                    format!(
+                                                        "potato-app-mute-{}-{}-{}",
+                                                        id.0, sess.pid, idx
+                                                    )
+                                                    .into(),
+                                                ))
+                                                .flex_none()
+                                                .size(px(18.0))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .rounded(px(4.0))
+                                                .bg(if muted {
+                                                    alpha(p.danger, 0.16)
                                                 } else {
-                                                    p.bg_hover
+                                                    alpha(p.bg_elevated, 0.0)
                                                 })
+                                                .cursor_pointer()
+                                                .hover(move |s| {
+                                                    s.bg(if muted {
+                                                        alpha(p.danger, 0.24)
+                                                    } else {
+                                                        p.bg_hover
+                                                    })
+                                                })
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                    cx.stop_propagation()
+                                                })
+                                                .on_click(cx.listener(move |view, _, _, cx| {
+                                                    view.toggle_app_session_mute(
+                                                        ep_mute.clone(),
+                                                        proc_mute.clone(),
+                                                        Some(pid_mute),
+                                                        cx,
+                                                    );
+                                                }))
+                                                .child(icon(
+                                                    if muted { VOLUME_MUTED } else { VOLUME },
+                                                    10.5,
+                                                    if muted { p.danger } else { p.text_muted },
+                                                )),
+                                        ),
+                                );
+                            list = list.child(row);
+                        }
+                        list.into_any_element()
+                    };
+
+                    div()
+                        .flex_none()
+                        .h(px(bay_h))
+                        .w_full()
+                        .overflow_hidden()
+                        .rounded(px(RADIUS_CONTROL))
+                        .bg(alpha(p.bg_inset, 0.60))
+                        .px(px(if compact { 6.0 } else { 7.0 }))
+                        .py(px(5.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(bay_header)
+                        .child(body)
+                }
+            }
+        } else {
+            // Hardware input upper bay: locked to identical height as Virtual strips for
+            // ruler-straight alignment. Holds input channel mode (Ch 1/Ch 2/St/Mono), Trim & Pan.
+            let cur_trim = ch.input_gain_db;
+            let cur_pan = ch.pan;
+            let pan_label = if cur_pan.abs() < 0.04 {
+                "C".to_owned()
+            } else if cur_pan < 0.0 {
+                format!("L{}", (-cur_pan * 100.0).round() as i32)
+            } else {
+                format!("R{}", (cur_pan * 100.0).round() as i32)
+            };
+            let mode_badge = show_hw_mode.then(|| {
+                let is_active = cur_mode == InputChannelMode::MonoLeft;
+                div()
+                    .id(eid("potato-ch-inmode", ch))
+                    .flex_none()
+                    .h(px(20.0))
+                    .px(px(6.0))
+                    .rounded(px(4.0))
+                    .bg(if is_active {
+                        alpha(p.accent, 0.20)
+                    } else {
+                        p.bg_elevated
+                    })
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(9.5))
+                    .font_family(MONO_FONT_FAMILY)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(if is_active {
+                        p.text_accent
+                    } else {
+                        p.text_secondary
+                    })
+                    .whitespace_nowrap()
+                    .cursor_pointer()
+                    .hover(move |s| {
+                        s.bg(if is_active {
+                            alpha(p.accent, 0.28)
+                        } else {
+                            p.bg_hover
+                        })
+                    })
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.set_channel_input_mode(id, next_input_mode(cur_mode), cx);
+                    }))
+                    .child(input_mode_label(cur_mode))
+            });
+
+            match apps_display {
+                PotatoAppsDisplay::CompactPill => div()
+                    .flex_none()
+                    .h(px(bay_h))
+                    .w_full()
+                    .overflow_hidden()
+                    .rounded(px(RADIUS_CONTROL))
+                    .bg(alpha(p.bg_inset, 0.60))
+                    .px(px(7.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(5.0))
+                    .map(|d| {
+                        if is_unassigned {
+                            d.justify_center().child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .text_color(p.text_muted)
+                                    .child("No input"),
+                            )
+                        } else {
+                            d.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .children(mode_badge)
+                                    .when(ch.phase_invert, |d| {
+                                        d.child(
+                                            div()
+                                                .px(px(4.0))
+                                                .h(px(18.0))
+                                                .rounded(px(4.0))
+                                                .bg(alpha(p.danger, 0.16))
+                                                .flex()
+                                                .items_center()
+                                                .text_size(px(9.0))
+                                                .font_family(MONO_FONT_FAMILY)
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(p.danger)
+                                                .child("Ø"),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .id(eid("potato-hw-trim-compact", ch))
+                                    .px(px(5.0))
+                                    .h(px(20.0))
+                                    .rounded(px(4.0))
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(9.5))
+                                    .font_family(MONO_FONT_FAMILY)
+                                    .font_features(tabular_nums())
+                                    .text_color(if cur_trim.abs() > 0.05 {
+                                        p.text_accent
+                                    } else {
+                                        p.text_muted
+                                    })
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(p.bg_hover))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .on_click(cx.listener(move |view, _, _, cx| {
+                                        view.set_channel_input_trim(id, 0.0, cx);
+                                    }))
+                                    .child(format!("{cur_trim:+.0} dB")),
+                            )
+                        }
+                    }),
+                PotatoAppsDisplay::InlineBay => {
+                    let hw_header = div()
+                        .flex_none()
+                        .h(px(20.0))
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .text_size(px(9.0))
+                                .font_family(MONO_FONT_FAMILY)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.text_muted)
+                                .child("INPUT"),
+                        )
+                        .children(mode_badge);
+
+                    let hw_body: gpui::AnyElement = if is_unassigned {
+                        Self::popover_opener(
+                            div()
+                                .id(eid("potato-hw-empty", ch))
+                                .flex_1()
+                                .min_h(px(0.0))
+                                .w_full()
+                                .rounded(px(4.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(10.0))
+                                .text_color(p.text_muted)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(p.bg_hover).text_color(p.text_secondary))
+                                .child("No input selected"),
+                            PopoverKind::ChannelSource(id),
+                            cx,
+                        )
+                        .into_any_element()
+                    } else {
+                        let trim_text = if compact {
+                            format!("{cur_trim:+.0}dB")
+                        } else {
+                            format!("{cur_trim:+.0} dB")
+                        };
+                        let trim_row = div()
+                            .w_full()
+                            .h(px(22.0))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(if compact { 2.0 } else { 4.0 }))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_size(px(if compact { 9.5 } else { 10.0 }))
+                                    .text_color(p.text_muted)
+                                    .child("Trim"),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .h(px(if compact { 20.0 } else { 22.0 }))
+                                    .px(px(if compact { 2.0 } else { 3.0 }))
+                                    .rounded(px(4.0))
+                                    .bg(p.bg_surface)
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(if compact { 1.0 } else { 2.0 }))
+                                    .font_family(MONO_FONT_FAMILY)
+                                    .font_features(tabular_nums())
+                                    .text_size(px(if compact { 9.0 } else { 9.5 }))
+                                    .child(
+                                        div()
+                                            .id(eid("potato-trim-dn", ch))
+                                            .px(px(if compact { 3.5 } else { 4.0 }))
+                                            .cursor_pointer()
+                                            .text_color(p.text_muted)
+                                            .hover(|s| s.text_color(p.text_primary))
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation()
+                                            })
+                                            .on_click(cx.listener(move |view, _, _, cx| {
+                                                view.set_channel_input_trim(id, cur_trim - 2.0, cx);
+                                            }))
+                                            .child("-"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(eid("potato-trim-val", ch))
+                                            .px(px(1.5))
+                                            .whitespace_nowrap()
+                                            .cursor_pointer()
+                                            .text_color(if cur_trim.abs() > 0.05 {
+                                                p.text_accent
+                                            } else {
+                                                p.text_secondary
                                             })
                                             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                                 cx.stop_propagation()
                                             })
                                             .on_click(cx.listener(move |view, _, _, cx| {
-                                                view.toggle_app_session_mute(
-                                                    ep_mute.clone(),
-                                                    proc_mute.clone(),
-                                                    Some(pid_mute),
-                                                    cx,
-                                                );
+                                                view.set_channel_input_trim(id, 0.0, cx);
                                             }))
-                                            .child("M"),
+                                            .child(trim_text),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(eid("potato-trim-up", ch))
+                                            .px(px(if compact { 3.5 } else { 4.0 }))
+                                            .cursor_pointer()
+                                            .text_color(p.text_muted)
+                                            .hover(|s| s.text_color(p.text_primary))
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation()
+                                            })
+                                            .on_click(cx.listener(move |view, _, _, cx| {
+                                                view.set_channel_input_trim(id, cur_trim + 2.0, cx);
+                                            }))
+                                            .child("+"),
                                     ),
                             );
-                        panel = panel.child(row);
-                    }
-                    panel
-                })
-            })
-            .flatten();
+
+                        let pan_row = div()
+                            .w_full()
+                            .h(px(22.0))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(if compact { 2.0 } else { 4.0 }))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_size(px(if compact { 9.5 } else { 10.0 }))
+                                    .text_color(p.text_muted)
+                                    .child("Pan"),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(if compact { 3.0 } else { 4.0 }))
+                                    .child(
+                                        div()
+                                            .h(px(if compact { 20.0 } else { 22.0 }))
+                                            .px(px(if compact { 2.0 } else { 3.0 }))
+                                            .rounded(px(4.0))
+                                            .bg(p.bg_surface)
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(if compact { 1.0 } else { 2.0 }))
+                                            .font_family(MONO_FONT_FAMILY)
+                                            .font_features(tabular_nums())
+                                            .text_size(px(if compact { 9.0 } else { 9.5 }))
+                                            .child(
+                                                div()
+                                                    .id(eid("potato-pan-l", ch))
+                                                    .px(px(3.0))
+                                                    .cursor_pointer()
+                                                    .text_color(p.text_muted)
+                                                    .hover(|s| s.text_color(p.text_primary))
+                                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                        cx.stop_propagation()
+                                                    })
+                                                    .on_click(cx.listener(move |view, _, _, cx| {
+                                                        view.set_channel_pan(id, cur_pan - 0.2, cx);
+                                                    }))
+                                                    .child("‹"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id(eid("potato-pan-val", ch))
+                                                    .px(px(1.5))
+                                                    .whitespace_nowrap()
+                                                    .cursor_pointer()
+                                                    .text_color(if cur_pan.abs() > 0.04 {
+                                                        p.text_accent
+                                                    } else {
+                                                        p.text_secondary
+                                                    })
+                                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                        cx.stop_propagation()
+                                                    })
+                                                    .on_click(cx.listener(move |view, _, _, cx| {
+                                                        view.set_channel_pan(id, 0.0, cx);
+                                                    }))
+                                                    .child(pan_label),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id(eid("potato-pan-r", ch))
+                                                    .px(px(3.0))
+                                                    .cursor_pointer()
+                                                    .text_color(p.text_muted)
+                                                    .hover(|s| s.text_color(p.text_primary))
+                                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                        cx.stop_propagation()
+                                                    })
+                                                    .on_click(cx.listener(move |view, _, _, cx| {
+                                                        view.set_channel_pan(id, cur_pan + 0.2, cx);
+                                                    }))
+                                                    .child("›"),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(eid("potato-phase", ch))
+                                            .flex_none()
+                                            .size(px(if compact { 20.0 } else { 22.0 }))
+                                            .rounded(px(4.0))
+                                            .bg(if ch.phase_invert {
+                                                alpha(p.danger, 0.18)
+                                            } else {
+                                                p.bg_surface
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_size(px(9.5))
+                                            .font_family(MONO_FONT_FAMILY)
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(if ch.phase_invert {
+                                                p.danger
+                                            } else {
+                                                p.text_muted
+                                            })
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(p.bg_hover))
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation()
+                                            })
+                                            .on_click(cx.listener(move |view, _, _, cx| {
+                                                view.toggle_channel_phase(id, cx);
+                                            }))
+                                            .child("Ø"),
+                                    ),
+                            );
+
+                        div()
+                            .flex_1()
+                            .min_h(px(0.0))
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .justify_center()
+                            .gap(px(8.0))
+                            .child(trim_row)
+                            .child(pan_row)
+                            .into_any_element()
+                    };
+
+                    div()
+                        .flex_none()
+                        .h(px(bay_h))
+                        .w_full()
+                        .overflow_hidden()
+                        .rounded(px(RADIUS_CONTROL))
+                        .bg(alpha(p.bg_inset, 0.60))
+                        .px(px(if compact { 6.0 } else { 7.0 }))
+                        .py(px(5.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(hw_header)
+                        .child(hw_body)
+                }
+            }
+        };
 
         let mut hw_cols = Vec::new();
         let mut virt_cols = Vec::new();
@@ -1727,28 +2303,27 @@ impl MixerView {
 
         let make_bus_row = |cols: &[MixColumnId], is_hw_row: bool, cx: &mut Context<Self>| {
             let row_accent = if is_hw_row { p.accent } else { p.success };
-            let mut row = div().flex().items_center().gap(px(3.0));
+            let mut row = div()
+                .flex_none()
+                .h(px(POTATO_BUS_ROW_H))
+                .flex()
+                .items_center()
+                .gap(px(if compact { 2.5 } else { 4.0 }));
             for &col in cols {
                 let (_, _, _, tag) = self.mix_column_meta(col, &p);
                 let lbl = self.compact_bus_chip_label(col);
                 let routed = ch.is_routed_to_mix(col);
                 let muted = ch.is_muted_in_mix(col);
-                let (bg, border, text_col, hover_bg) = if routed && muted {
-                    (
-                        alpha(p.danger, 0.16),
-                        alpha(p.danger, 0.50),
-                        p.danger,
-                        alpha(p.danger, 0.24),
-                    )
+                let (bg, text_col, hover_bg) = if routed && muted {
+                    (alpha(p.danger, 0.18), p.danger, alpha(p.danger, 0.26))
                 } else if routed {
                     (
                         alpha(row_accent, 0.22),
-                        alpha(row_accent, 0.55),
                         p.text_primary,
-                        alpha(row_accent, 0.30),
+                        alpha(row_accent, 0.32),
                     )
                 } else {
-                    (p.bg_inset, p.border_subtle, p.text_muted, p.bg_hover)
+                    (alpha(p.bg_inset, 0.85), p.text_muted, p.bg_hover)
                 };
                 row = row.child(
                     div()
@@ -1757,17 +2332,15 @@ impl MixerView {
                         ))
                         .flex_1()
                         .min_w(px(0.0))
-                        .h(px(19.0))
-                        .px(px(1.0))
+                        .h(px(POTATO_BUS_ROW_H))
+                        .px(px(if compact { 1.0 } else { 2.0 }))
                         .overflow_hidden()
                         .flex()
                         .items_center()
                         .justify_center()
-                        .rounded(px(RADIUS_CONTROL - 2.0))
+                        .rounded(px(RADIUS_CONTROL - 1.0))
                         .bg(bg)
-                        .border_1()
-                        .border_color(border)
-                        .text_size(px(9.5))
+                        .text_size(px(if compact { 9.5 } else { 10.5 }))
                         .font_family(MONO_FONT_FAMILY)
                         .font_features(tabular_nums())
                         .font_weight(FontWeight::SEMIBOLD)
@@ -1796,7 +2369,13 @@ impl MixerView {
             row
         };
 
-        let mut bus_matrix = div().flex().flex_col().gap(px(3.0));
+        let mut bus_matrix = div()
+            .flex_none()
+            .h(px(POTATO_BUS_BAND_H))
+            .flex()
+            .flex_col()
+            .justify_center()
+            .gap(px(POTATO_BUS_ROW_GAP));
         if !hw_cols.is_empty() {
             bus_matrix = bus_matrix.child(make_bus_row(&hw_cols, true, cx));
         }
@@ -1818,36 +2397,32 @@ impl MixerView {
                 ("-24", -24.0_f32, false),
                 ("-48", -48.0_f32, false),
             ],
-            19.0,
-            8.0,
+            22.0,
+            8.5,
             &p,
         );
-        let meter_bezel = div()
+        let meter_lane = div()
             .flex_none()
             .h_full()
             .px(px(2.0))
             .py(px(4.0))
             .rounded(px(4.0))
-            .bg(p.bg_canvas)
-            .border_1()
-            .border_color(p.border_subtle)
+            .bg(alpha(p.bg_canvas, 0.72))
             .child(live_v_meter);
 
         let fader_well = div()
             .flex_1()
-            .min_h(px(108.0))
+            .min_h(px(156.0))
             .w_full()
-            .px(px(4.0))
-            .py(px(8.0))
+            .px(px(6.0))
+            .py(px(10.0))
             .rounded(px(RADIUS_CONTROL + 1.0))
-            .bg(p.bg_inset)
-            .border_1()
-            .border_color(p.border_subtle)
+            .bg(alpha(p.bg_inset, 0.52))
             .flex()
             .flex_row()
             .items_stretch()
             .justify_center()
-            .gap(px(5.0))
+            .gap(px(8.0))
             .child(scale_ticks)
             .child(div().h_full().child(console_fader(
                 eid("potato-ch-fdr", ch),
@@ -1860,7 +2435,7 @@ impl MixerView {
                 cx,
                 move |view, input, cx| view.channel_master_slider_input(id, input, cx),
             )))
-            .child(meter_bezel);
+            .child(meter_lane);
 
         let readout = if !has_routes {
             "—".to_owned()
@@ -1869,16 +2444,15 @@ impl MixerView {
         };
         let readout_pill = div()
             .id(eid("potato-ch-val", ch))
+            .flex_none()
             .w_full()
-            .h(px(20.0))
+            .h(px(POTATO_READOUT_H))
             .flex()
             .items_center()
             .justify_center()
-            .rounded(px(4.0))
-            .bg(p.bg_inset)
-            .border_1()
-            .border_color(p.border_subtle)
-            .text_size(px(10.0))
+            .rounded(px(RADIUS_CONTROL - 1.0))
+            .bg(alpha(p.bg_inset, 0.72))
+            .text_size(px(10.5))
             .font_family(MONO_FONT_FAMILY)
             .font_features(tabular_nums())
             .font_weight(FontWeight::SEMIBOLD)
@@ -1900,23 +2474,17 @@ impl MixerView {
             .id(eid("potato-ch-mute", ch))
             .flex_1()
             .min_w(px(0.0))
-            .h(px(22.0))
+            .h(px(POTATO_FOOTER_H))
             .flex()
             .items_center()
             .justify_center()
-            .rounded(px(RADIUS_CONTROL - 1.0))
+            .rounded(px(RADIUS_CONTROL))
             .bg(if all_muted {
-                p.muted_surface
+                alpha(p.danger, 0.20)
             } else {
                 p.bg_elevated
             })
-            .border_1()
-            .border_color(if all_muted {
-                p.muted_border
-            } else {
-                p.border_subtle
-            })
-            .text_size(px(9.5))
+            .text_size(px(if compact { 10.0 } else { 10.5 }))
             .font_family(MONO_FONT_FAMILY)
             .font_weight(FontWeight::BOLD)
             .text_color(if all_muted {
@@ -1928,7 +2496,7 @@ impl MixerView {
             .cursor_pointer()
             .hover(|s| {
                 s.bg(if all_muted {
-                    alpha(p.danger, 0.24)
+                    alpha(p.danger, 0.28)
                 } else {
                     p.bg_hover
                 })
@@ -1947,30 +2515,24 @@ impl MixerView {
             .id(eid("potato-ch-solo", ch))
             .flex_1()
             .min_w(px(0.0))
-            .h(px(22.0))
+            .h(px(POTATO_FOOTER_H))
             .flex()
             .items_center()
             .justify_center()
-            .rounded(px(RADIUS_CONTROL - 1.0))
+            .rounded(px(RADIUS_CONTROL))
             .bg(if ch.solo {
-                alpha(p.warn, 0.20)
+                alpha(p.warn, 0.22)
             } else {
                 p.bg_elevated
             })
-            .border_1()
-            .border_color(if ch.solo {
-                alpha(p.warn, 0.55)
-            } else {
-                p.border_subtle
-            })
-            .text_size(px(9.5))
+            .text_size(px(if compact { 10.0 } else { 10.5 }))
             .font_family(MONO_FONT_FAMILY)
             .font_weight(FontWeight::BOLD)
             .text_color(if ch.solo { p.warn } else { p.text_secondary })
             .cursor_pointer()
             .hover(|s| {
                 s.bg(if ch.solo {
-                    alpha(p.warn, 0.28)
+                    alpha(p.warn, 0.30)
                 } else {
                     p.bg_hover
                 })
@@ -1983,24 +2545,18 @@ impl MixerView {
             div()
                 .id(eid("potato-ch-mono", ch))
                 .flex_none()
-                .h(px(22.0))
-                .px(px(3.5))
+                .h(px(POTATO_FOOTER_H))
+                .px(px(if compact { 5.0 } else { 6.0 }))
                 .flex()
                 .items_center()
                 .justify_center()
-                .rounded(px(RADIUS_CONTROL - 1.0))
+                .rounded(px(RADIUS_CONTROL))
                 .bg(if ch.mono {
-                    alpha(p.accent, 0.20)
+                    alpha(p.accent, 0.22)
                 } else {
                     p.bg_elevated
                 })
-                .border_1()
-                .border_color(if ch.mono {
-                    alpha(p.accent, 0.55)
-                } else {
-                    p.border_subtle
-                })
-                .text_size(px(8.5))
+                .text_size(px(9.0))
                 .font_family(MONO_FONT_FAMILY)
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(if ch.mono {
@@ -2012,7 +2568,7 @@ impl MixerView {
                 .cursor_pointer()
                 .hover(|s| {
                     s.bg(if ch.mono {
-                        alpha(p.accent, 0.28)
+                        alpha(p.accent, 0.30)
                     } else {
                         p.bg_hover
                     })
@@ -2027,23 +2583,17 @@ impl MixerView {
             .id(eid("potato-ch-fx", ch))
             .flex_1()
             .min_w(px(0.0))
-            .h(px(22.0))
+            .h(px(POTATO_FOOTER_H))
             .flex()
             .items_center()
             .justify_center()
-            .rounded(px(RADIUS_CONTROL - 1.0))
+            .rounded(px(RADIUS_CONTROL))
             .bg(if fx_on {
-                alpha(p.accent, 0.20)
+                alpha(p.accent, 0.22)
             } else {
                 p.bg_elevated
             })
-            .border_1()
-            .border_color(if fx_on {
-                alpha(p.accent, 0.55)
-            } else {
-                p.border_subtle
-            })
-            .text_size(px(9.5))
+            .text_size(px(if compact { 10.0 } else { 10.5 }))
             .font_family(MONO_FONT_FAMILY)
             .font_weight(FontWeight::BOLD)
             .text_color(if fx_on {
@@ -2054,7 +2604,7 @@ impl MixerView {
             .cursor_pointer()
             .hover(|s| {
                 s.bg(if fx_on {
-                    alpha(p.accent, 0.28)
+                    alpha(p.accent, 0.30)
                 } else {
                     p.bg_hover
                 })
@@ -2064,9 +2614,11 @@ impl MixerView {
             .child("FX");
 
         let btn_row = div()
+            .flex_none()
+            .h(px(POTATO_FOOTER_H))
             .flex()
             .items_center()
-            .gap(px(if is_hardware { 2.0 } else { 3.0 }))
+            .gap(px(if compact { 3.0 } else { 4.0 }))
             .child(mute_btn)
             .child(solo_btn)
             .children(mono_btn)
@@ -2076,7 +2628,7 @@ impl MixerView {
             .flex_none()
             .flex()
             .flex_col()
-            .gap(px(4.0))
+            .gap(px(6.0))
             .child(readout_pill)
             .child(btn_row);
 
@@ -2086,23 +2638,36 @@ impl MixerView {
 
         div()
             .id(eid("potato-ch-card", ch))
+            .relative()
             .flex_none()
             .w(px(card_w))
             .h_full()
             .min_h(px(0.0))
-            .p(px(6.0))
+            .p(px(if compact { 7.0 } else { 8.0 }))
+            .overflow_hidden()
             .flex()
             .flex_col()
-            .gap(px(5.0))
+            .gap(px(6.0))
             .rounded(px(RADIUS_CARD - 2.0))
             .bg(p.bg_surface)
             .border_1()
             .border_color(if selected {
-                p.accent
+                alpha(p.accent, 0.45)
             } else if all_muted {
-                p.muted_border
+                alpha(p.danger, 0.32)
             } else {
-                p.border_default
+                p.border_subtle
+            })
+            .when(selected, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .h(px(2.0))
+                        .bg(p.accent),
+                )
             })
             .on_mouse_down(
                 MouseButton::Left,
@@ -2127,7 +2692,7 @@ impl MixerView {
             }))
             .child(header)
             .child(source_row)
-            .children(apps_panel)
+            .child(upper_bay)
             .child(bus_matrix)
             .child(fader_well)
             .child(bottom_footer)
@@ -3153,5 +3718,41 @@ mod tests {
         // Hardware inputs and unassigned channels never show app sessions.
         assert!(sessions_for_channel(&ch_mic, &all_channels, &devices, &sessions).is_empty());
         assert!(sessions_for_channel(&ch_none, &all_channels, &devices, &sessions).is_empty());
+    }
+
+    #[test]
+    fn potato_strip_bands_stay_locked_and_consistent_across_apps_modes() {
+        let inline_h = potato_upper_bay_height(PotatoAppsDisplay::InlineBay);
+        let compact_h = potato_upper_bay_height(PotatoAppsDisplay::CompactPill);
+        assert_eq!(inline_h, POTATO_UPPER_BAY_INLINE_H);
+        assert_eq!(compact_h, POTATO_UPPER_BAY_COMPACT_H);
+        assert!(inline_h > compact_h);
+        // Bus buttons & footer keys are enlarged past 24px for comfortable clicking.
+        const {
+            assert!(POTATO_BUS_ROW_H >= 24.0);
+            assert!(POTATO_FOOTER_H >= 28.0);
+        }
+        assert_eq!(
+            POTATO_BUS_BAND_H,
+            POTATO_BUS_ROW_H * 2.0 + POTATO_BUS_ROW_GAP
+        );
+    }
+
+    #[test]
+    fn potato_strip_display_name_stays_distinct_when_compact_and_full_when_wide() {
+        assert_eq!(potato_strip_display_name("Mic 1", true), "Mic 1");
+        assert_eq!(potato_strip_display_name("HW Input 2", true), "Input 2");
+        assert_eq!(potato_strip_display_name("HW Input 3", true), "Input 3");
+        assert_eq!(potato_strip_display_name("VAIO · System", true), "System");
+        assert_eq!(potato_strip_display_name("VAIO Aux · Voice", true), "Voice");
+        assert_eq!(potato_strip_display_name("VAIO 3 · Music", true), "Music");
+        // Custom user labels are left untouched even in compact strips.
+        assert_eq!(potato_strip_display_name("Discord", true), "Discord");
+        // Wide strips always display full titles verbatim.
+        assert_eq!(potato_strip_display_name("HW Input 2", false), "HW Input 2");
+        assert_eq!(
+            potato_strip_display_name("VAIO Aux · Voice", false),
+            "VAIO Aux · Voice"
+        );
     }
 }

@@ -282,6 +282,8 @@ impl OnboardingState {
             TransitionPath::Voicemeeter => {
                 self.mixer_layout = MixerLayout::Vertical;
                 self.ui_mode = UiMode::Pro;
+                self.dual_output = false;
+                self.setup_micfx = false;
                 self.load_voicemeeter_potato = true;
             }
             TransitionPath::Fresh => {
@@ -347,11 +349,13 @@ impl MixerView {
         self.settings.onboarding_completed = true;
 
         let state_path = default_state_path();
-        let enable_vm_mode = wiz.path == TransitionPath::Voicemeeter || wiz.load_voicemeeter_potato;
-        let target_layout = if enable_vm_mode && wiz.mixer_layout == MixerLayout::Matrix {
+        let enable_vm_mode = wiz.path == TransitionPath::Voicemeeter
+            || wiz.load_voicemeeter_potato
+            || wiz.mixer_layout != MixerLayout::Matrix;
+        let target_layout = if enable_vm_mode {
             MixerLayout::Vertical
         } else {
-            wiz.mixer_layout
+            MixerLayout::Matrix
         };
 
         if enable_vm_mode {
@@ -371,7 +375,14 @@ impl MixerView {
         if self.commit(vm_res, cx).is_some() {
             self.settings.voicemeeter_mode = enable_vm_mode;
         }
-        self.set_ui_mode(wiz.ui_mode, cx);
+        self.set_ui_mode(
+            if enable_vm_mode {
+                UiMode::Pro
+            } else {
+                UiMode::Simple
+            },
+            cx,
+        );
 
         self.set_bus_device(BananaBus::A1, wiz.output_device_id.clone(), cx);
         if !enable_vm_mode {
@@ -404,8 +415,11 @@ impl MixerView {
                 self.apply_voice_preset(id, wiz.voice_preset, cx);
             }
             let summary = detect_virtual_sink_summary(&self.devices);
-            if let (true, Some((sink, _))) = (wiz.setup_micfx, &summary.recommended_discord_output)
-            {
+            if let (false, true, Some((sink, _))) = (
+                enable_vm_mode,
+                wiz.setup_micfx,
+                &summary.recommended_discord_output,
+            ) {
                 let res = setup_micfx_mix(&self.service, id, &sink.id);
                 if self.commit(res, cx).is_some() {
                     micfx_hint = summary.discord_capture_hint();
@@ -418,17 +432,8 @@ impl MixerView {
         } else {
             self.save_user_settings();
         }
-        if enable_vm_mode && self.state.master.voicemeeter_mode {
-            if let Err(err) = save_workspace_snapshot(
-                &state_path,
-                MixerWorkspace::Voicemeeter,
-                &self.state.to_snapshot(),
-            ) {
-                warn!("could not save onboarding Voicemeeter workspace snapshot: {err}");
-            }
-        }
         flush_mixer_state(&self.service, &state_path);
-        if wiz.auto_separate_apps {
+        if !enable_vm_mode && wiz.auto_separate_apps {
             self.auto_separate_running_apps(cx);
         }
         let msg = match micfx_hint {
@@ -667,11 +672,29 @@ impl MixerView {
         let mut options = div().flex_none().flex().flex_col().gap(px(10.0));
         match wiz.path {
             TransitionPath::WaveLink => {
-                options = options.child(note(
-                    SPARKLES,
-                    "Familiar on day one: Matrix mixer + Wave Charcoal theme, and your mic is auto-wired to Discord / OBS when a loopback cable is present.",
-                    p,
-                ));
+                options = options
+                    .child(note(
+                        SPARKLES,
+                        "Familiar on day one: Matrix mixer + Wave Charcoal theme, and your mic is auto-wired to Discord / OBS when a loopback cable is present.",
+                        p,
+                    ))
+                    .child(labeled_row(
+                        "Auto-separate running apps on finish",
+                        Some("Assigns active apps (Discord, Spotify, Browser, Games) to separate channels."),
+                        switch(
+                            "wiz-auto-sep-sw",
+                            wiz.auto_separate_apps,
+                            p.accent,
+                            p,
+                            cx,
+                            |v, cx| {
+                                v.update_wizard(cx, |w| {
+                                    w.auto_separate_apps = !w.auto_separate_apps;
+                                });
+                            },
+                        ),
+                        p,
+                    ));
             }
             TransitionPath::Voicemeeter => {
                 let mut imports = div().flex().flex_wrap().gap(px(8.0));
@@ -701,12 +724,12 @@ impl MixerView {
                 options = options
                     .child(note(
                         SLIDERS,
-                        "Console strips with full DSP. Load Potato's A1-A5 / B1-B3 layout directly or import your .xml (your current mix is backed up first).",
+                        "1-screen Potato console with 3 Hardware + 3 Virtual strips and A1–A5 / B1–B3 buses. Load Potato directly or import your .xml.",
                         p,
                     ))
                     .child(labeled_row(
                         "Load Voicemeeter Potato Layout (A1-A5 / B1-B3)",
-                        Some("7 console strips with independent A1-A5 & B1-B3 buses; keeps your chosen A1 & Mic."),
+                        Some("6 console strips (3 Hardware + 3 Virtual) with independent A1-A5 & B1-B3 buses."),
                         switch(
                             "wiz-vm-potato-sw",
                             wiz.load_voicemeeter_potato,
@@ -721,23 +744,6 @@ impl MixerView {
                         ),
                         p,
                     ))
-                    .child(labeled_row(
-                        "Auto-separate running apps on finish",
-                        Some("Assigns active apps (Discord, Spotify, Browser, Games) to separate channels."),
-                        switch(
-                            "wiz-auto-sep-sw",
-                            wiz.auto_separate_apps,
-                            p.accent,
-                            p,
-                            cx,
-                            |v, cx| {
-                                v.update_wizard(cx, |w| {
-                                    w.auto_separate_apps = !w.auto_separate_apps;
-                                });
-                            },
-                        ),
-                        p,
-                    ))
                     .child(imports);
             }
             TransitionPath::Fresh => {
@@ -745,8 +751,8 @@ impl MixerView {
                     Rc::new(move |v, cx| v.update_wizard(cx, |w| w.mixer_layout = layout))
                 };
                 options = options.child(labeled_row(
-                    "Mixer Look",
-                    Some("Wave Link shows every channel against every mix; Console uses tactile studio strips."),
+                    "Workspace Mode",
+                    Some("Wave Link shows every channel against every mix; Potato uses a 1-screen 8-bus console."),
                     segmented(
                         "wiz-layout",
                         vec![
@@ -756,7 +762,7 @@ impl MixerView {
                                 layout_act(MixerLayout::Matrix),
                             ),
                             (
-                                "Console".into(),
+                                "Potato".into(),
                                 wiz.mixer_layout != MixerLayout::Matrix,
                                 layout_act(MixerLayout::Vertical),
                             ),
@@ -1401,14 +1407,17 @@ impl MixerView {
         let inputs = self.devices_in(AudioDirection::Input);
 
         let path = match wiz.path {
-            TransitionPath::WaveLink => "Wave Link · Wave Charcoal theme".to_owned(),
-            TransitionPath::Voicemeeter => {
-                let mut summary = "Voicemeeter · Console".to_owned();
-                if wiz.load_voicemeeter_potato {
-                    summary.push_str(" · Potato (A1-A5 / B1-B3)");
-                }
+            TransitionPath::WaveLink => {
+                let mut summary = "Wave Link · Wave Charcoal theme".to_owned();
                 if wiz.auto_separate_apps {
                     summary.push_str(" · Auto-Separate Apps");
+                }
+                summary
+            }
+            TransitionPath::Voicemeeter => {
+                let mut summary = "Voicemeeter Potato · 1-screen Console".to_owned();
+                if wiz.load_voicemeeter_potato {
+                    summary.push_str(" · A1-A5 / B1-B3");
                 }
                 summary
             }
@@ -1417,7 +1426,7 @@ impl MixerView {
                 if wiz.mixer_layout == MixerLayout::Matrix {
                     "Wave Link"
                 } else {
-                    "Console"
+                    "Potato"
                 }
             ),
         };
@@ -1975,5 +1984,30 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(preserved.channels[0].monitor_gain_db, -9.5);
+    }
+
+    #[test]
+    fn onboarding_voicemeeter_path_never_enables_wavelink_micfx_or_dual_output() {
+        let mut wiz = OnboardingState::new(
+            &[],
+            &MixerState::default_studio(),
+            UiMode::Simple,
+            &UserSettings::default(),
+        );
+        wiz.select_path(TransitionPath::WaveLink);
+        assert!(wiz.setup_micfx);
+        assert!(!wiz.load_voicemeeter_potato);
+        assert_eq!(wiz.mixer_layout, MixerLayout::Matrix);
+
+        wiz.dual_output = true;
+        wiz.select_path(TransitionPath::Voicemeeter);
+        assert!(wiz.load_voicemeeter_potato);
+        assert_eq!(wiz.mixer_layout, MixerLayout::Vertical);
+        assert!(
+            !wiz.setup_micfx,
+            "Voicemeeter must not inject a 9th MicFX mix"
+        );
+        assert!(!wiz.dual_output, "Voicemeeter uses independent A1-A5 buses");
+        assert!(!wiz.auto_separate_apps);
     }
 }

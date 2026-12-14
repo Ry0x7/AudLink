@@ -85,7 +85,7 @@ AudLink/
 │       ├── model.rs              # Pure view-model helpers: NavPage (6 pages), UiPrefs, fader/meter taper, formatters, shortcuts
 │       ├── state.rs              # MixerView state & controller: event/meter bridge (zero idle polling), actions, persistence, keyboard
 │       ├── design/               # Design system
-│       │   ├── theme.rs          # 60-30-10 color roles for 16 themes + 9 accents, WCAG-checked ink_on, elevation shadows
+│       │   ├── theme.rs          # 60-30-10 color roles for 17 themes + 9 accents, WCAG-checked ink_on, elevation shadows
 │       │   ├── tokens.rs         # Spacing grid, radii, control heights, window sizes derived from a gpui-design DesignSystem
 │       │   ├── typography.rs     # UI / numeric-readout font families and the 5-step type scale
 │       │   └── icons.rs          # Embedded Lucide stroke icons from the gpui-kit asset bundle (only listed glyphs ship)
@@ -93,26 +93,29 @@ AudLink/
 │       │   ├── controls.rs       # Pill sliders, switches, segmented controls, buttons, menu rows
 │       │   ├── app_avatar.rs     # Cached gpui::RenderImage .exe app logos + fallback studio badges
 │       │   ├── meter_bar.rs      # Anti-aliased canvas stereo peak/RMS meters & compressor GR bar
-│       │   └── spectrum_view.rs  # Event-driven 32-band logarithmic FFT spectrum (Master Dock & EQ backdrop)
+│       │   └── spectrum_view.rs  # Event-driven 32-band logarithmic FFT spectrum (Bars/Curve/Mirror dock, Master & EQ backdrop)
 │       ├── layout/               # Root studio shell
-│       │   ├── mod.rs            # Titlebar + sidebar + active page, overlays, toasts, Mini Mode routing
-│       │   ├── titlebar.rs       # 50px frameless header: brand mark, live engine status pill (no Simple/Pro toggle), actions, window controls
-│       │   ├── sidebar.rs        # Collapsible sidebar (224px / 68px rail) across 6 pages + profile selector
-│       │   └── master_dock.rs    # Single-row Master Dock (Hearing / Out switches, Stream fader, mini FFT)
+│       │   ├── mod.rs            # Titlebar + sidebar + active page, overlays (incl. Apps Modal), toasts, Mini Mode routing
+│       │   ├── titlebar.rs       # 50px frameless header: brand mark, live engine status pill, actions, window controls
+│       │   ├── sidebar.rs        # Collapsible sidebar (224px / 56px rail) across 6 pages + borderless Profiles menu
+│       │   ├── master_dock.rs    # Uniform 3-col HARDWARE OUT + unified 8-bus Potato Master Section & Console Master Rack
+│       │   └── studio_dock.rs    # Auto-showing Potato Bottom Studio Dock (3-mode FFT spectrum, Quick FX, Soundboard, Recorder)
 │       ├── pages/                # The six sidebar pages
-│       │   ├── mixer.rs          # Wave Link | Potato switcher, pinned Matrix headers & 1-screen Potato Console (inline app sub-mixer in Virtual strips)
-│       │   ├── channel_card.rs   # Channel strips/cards: app logos, source picker, dual faders & meters, Pro controls
+│       │   ├── mixer.rs          # Wave Link | Potato switcher, Apps Inline|Compact toggle, responsive Potato desk
+│       │   ├── matrix_mixer.rs   # Ultra-calm minimalist Wave Link routing matrix with pinned mix headers & source captions
+│       │   ├── channel_card.rs   # Ruler-aligned Potato strips (locked header/source/upper-bay/bus/fader/footer bands) & Console cards
 │       │   ├── effects.rs        # 8-band EQ (live response curve + FFT backdrop), voice & dynamics chain, VST/CLAP rack
 │       │   ├── soundboard.rs     # Soundboard pad grid & live bus trigger controls
 │       │   ├── recorder.rs       # WAV Tape Recorder deck, wrapping Source Mix selector, live bus meters & recording library
-│       │   ├── routing.rs        # Custom Mixes (up to 8), Channel x Mix matrix, virtual driver status
-│       │   └── settings.rs       # Engine config, themes & accents, VST paths, tray/startup (UserSettings)
+│       │   ├── routing.rs        # Mode-scoped Custom Mixes / Bus Routing (up to 8), Channel x Mix matrix, virtual driver status
+│       │   └── settings.rs       # Engine config, themes & accents, workspace-scoped audio & Potato Apps Display (UserSettings)
 │       └── overlays/             # Modal and floating layers
+│           ├── apps_modal.rs     # Priority-3 per-app volume/mute modal for Potato Virtual strips (Reset 100%, Unmute All, icons)
 │           ├── help_guide.rs     # ? / F1 Guide: feature cards + keyboard map
-│           ├── onboarding.rs     # 3-step Setup Wizard (Dual-Output, Audiophile Mode, XLR Ch 1, Workspace Mode)
+│           ├── onboarding.rs     # 4-step Setup Wizard (Wave Link / Voicemeeter / Fresh, Dual-Output, Audiophile Mode, XLR Ch 1)
 │           ├── fx_sheet.rs       # Floating Sound FX sheet (Voice Presets, Easy FX / Advanced DSP, 2D Intellipan)
 │           ├── popovers.rs       # Anchored dropdowns, smart hardware/app tabbed source pickers & Sonner-style toasts
-│           └── mini_mode.rs      # 1-click compact 400x560 Mini Mode
+│           └── mini_mode.rs      # 1-click compact 400x560 hairline Mini Mode (hidden-by-default empty placeholders + reveal toggle)
 └── tests/
     ├── api_integration.rs        # End-to-end Axum HTTP, JSON persistence, apps/mixes & live WebSocket tests
     ├── adversarial_invariants.rs # DSP extreme abuse/determinism, endpoint parity, multi-thread & storage resilience tests

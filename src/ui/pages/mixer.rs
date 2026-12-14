@@ -2,24 +2,29 @@
 //! (tactile Voicemeeter-inspired strips with a Vertical/Horizontal orientation toggle,
 //! right-side Master Bus Rack in Vertical, and slim bottom Master Bar in Horizontal).
 
+use std::rc::Rc;
+
 use gpui::{
     div, prelude::*, px, Context, Div, ElementId, FontWeight, IntoElement, MouseButton,
     ScrollEvent, Window,
 };
 
 use crate::domain::models::{AudioSource, ChannelKind, ChannelState};
-use crate::system::settings::MixerLayout;
-use crate::ui::components::controls::{button, button_raw, icon_button};
+use crate::system::settings::{MixerLayout, PotatoAppsDisplay};
+use crate::ui::components::controls::{
+    button, button_raw, icon_button, segmented_compact, ViewAction,
+};
 use crate::ui::design::icons::{
-    icon, ALERT_TRIANGLE, AUDIOPHILE_WAVE, CHEVRON_LEFT, CHEVRON_RIGHT, EYE, LAYOUT_MATRIX, MIXER,
-    PLUS, ROUTING, WIN_CLOSE,
+    icon, ALERT_TRIANGLE, CHEVRON_LEFT, CHEVRON_RIGHT, EYE, LAYOUT_MATRIX, MIXER, PLUS, ROUTING,
+    SPECTRUM_BARS, WIN_CLOSE,
 };
 use crate::ui::design::theme::{alpha, Palette};
-use crate::ui::design::tokens::{
-    CARD_WIDTH_PRO_PX, CARD_WIDTH_SIMPLE_PX, RADIUS_CONTROL, RADIUS_PILL,
-};
+use crate::ui::design::tokens::{CARD_WIDTH_PRO_PX, CARD_WIDTH_SIMPLE_PX, RADIUS_CONTROL};
 use crate::ui::design::typography::{
     MONO_FONT_FAMILY, TEXT_CAPTION, TEXT_CONTROL, TEXT_PAGE_TITLE,
+};
+use crate::ui::layout::studio_dock::{
+    should_show_potato_studio_dock, POTATO_STUDIO_DOCK_MIN_VIEWPORT_H,
 };
 use crate::ui::overlays::popovers::PopoverKind;
 use crate::ui::pages::effects::is_hardware_input_channel;
@@ -30,15 +35,26 @@ const DECK_PAD_X_PX: f32 = 32.0;
 const POTATO_DECK_GAP_PX: f32 = 6.0;
 const POTATO_DECK_PAD_X_PX: f32 = 24.0;
 const POTATO_CARD_MIN_PX: f32 = 108.0;
-const POTATO_CARD_MAX_PX: f32 = 156.0;
+const POTATO_CARD_MAX_PX: f32 = 216.0;
+const POTATO_MAX_CONSOLE_W_PX: f32 = 1920.0;
+const POTATO_RACK_GAP_PX: f32 = 12.0;
 const RACK_GAP_PX: f32 = 10.0;
 const VERTICAL_STRIP_MAX_PX: f32 = 216.0;
-pub(crate) const VM_SECTION_DIVIDER_PX: f32 = 17.0;
+pub(crate) const VM_SECTION_DIVIDER_PX: f32 = 13.0;
 const RACK_STRIP_W_PX: f32 = 102.0;
 const RACK_STRIP_GAP_PX: f32 = 6.0;
 const RACK_PAD_X_PX: f32 = 16.0;
 const RACK_MIN_W_PX: f32 = 248.0;
 const RACK_MAX_W_PX: f32 = 420.0;
+
+/// Balanced maximum desk height for the 1-screen Potato console so fader travel stays
+/// studio-proportioned (~260–300px) on 1080p/1440p maximized monitors instead of stretching 600px+.
+pub(crate) const fn potato_console_max_height(apps_display: PotatoAppsDisplay) -> f32 {
+    match apps_display {
+        PotatoAppsDisplay::InlineBay => 708.0,
+        PotatoAppsDisplay::CompactPill => 630.0,
+    }
+}
 
 pub(crate) fn is_potato_hardware_strip(ch: &ChannelState) -> bool {
     is_hardware_input_channel(ch)
@@ -61,17 +77,19 @@ pub(crate) fn partition_voicemeeter_strips<'a>(
 }
 
 /// Computes right-side Potato Master Section width so all 8 slim master bus faders
-/// (`A1-A5 | B1-B3`) and the top `A1-A5` Hardware Out grid fit with zero horizontal scrolling.
+/// (`A1-A5 | B1-B3`) and the top `A1-A5` Hardware Out grid scale cleanly from 1280px to 1920px+
+/// with zero horizontal scrolling and zero dead void.
 pub(crate) fn potato_master_rack_width(viewport_width_px: f32, sidebar_width_px: f32) -> f32 {
     if !viewport_width_px.is_finite() || !sidebar_width_px.is_finite() {
-        return 432.0;
+        return 396.0;
     }
-    let avail = (viewport_width_px - sidebar_width_px - POTATO_DECK_PAD_X_PX).max(420.0);
-    (avail * 0.36).clamp(420.0, 480.0).floor()
+    let avail = (viewport_width_px - sidebar_width_px - POTATO_DECK_PAD_X_PX)
+        .clamp(372.0, POTATO_MAX_CONSOLE_W_PX);
+    (avail * 0.31).clamp(372.0, 520.0).floor()
 }
 
-/// Computes slim Potato strip width (`108..156px`) so all 6 Potato strips (`3 HW + 3 Virtual`)
-/// fit cleanly side-by-side at `1280px` width with zero overflow and scroll only when 7+ strips exist.
+/// Computes Potato strip width (`108..216px`) so all 6 Potato strips (`3 HW + 3 Virtual`)
+/// fit cleanly side-by-side at `1280px` and fill maximized `1920px` screens with zero dead gap.
 pub(crate) fn potato_card_width(
     viewport_width_px: f32,
     sidebar_width_px: f32,
@@ -87,12 +105,9 @@ pub(crate) fn potato_card_width(
         return POTATO_CARD_MIN_PX;
     }
     let count = visible_count.max(1);
-    let avail_w = (viewport_width_px
-        - sidebar_width_px
-        - POTATO_DECK_PAD_X_PX
-        - reserved_right_px
-        - divider_extra_px.max(0.0))
-    .max(0.0);
+    let console_w = (viewport_width_px - sidebar_width_px - POTATO_DECK_PAD_X_PX)
+        .clamp(0.0, POTATO_MAX_CONSOLE_W_PX);
+    let avail_w = (console_w - reserved_right_px - divider_extra_px.max(0.0)).max(0.0);
     let gaps = count.saturating_sub(1) as f32 * POTATO_DECK_GAP_PX;
     (((avail_w - gaps) / count as f32).floor()).clamp(POTATO_CARD_MIN_PX, POTATO_CARD_MAX_PX)
 }
@@ -401,13 +416,27 @@ impl MixerView {
         };
 
         let viewport_w = f32::from(window.viewport_size().width);
+        let viewport_h = f32::from(window.viewport_size().height);
         let sidebar_w = self.sidebar_width(window);
+        let can_show_studio_dock = potato_one_screen
+            && viewport_h.is_finite()
+            && viewport_h >= POTATO_STUDIO_DOCK_MIN_VIEWPORT_H;
+        let show_studio_dock = should_show_potato_studio_dock(
+            potato_one_screen,
+            self.settings.potato_studio_dock,
+            viewport_h,
+        );
+        let rack_gap = if potato_one_screen {
+            POTATO_RACK_GAP_PX
+        } else {
+            RACK_GAP_PX
+        };
         let rack_w = if potato_one_screen {
             potato_master_rack_width(viewport_w, sidebar_w)
         } else {
             vertical_master_rack_width(viewport_w, sidebar_w, visible_mixes.len())
         };
-        let reserved_right = rack_w + RACK_GAP_PX;
+        let reserved_right = rack_w + rack_gap;
         let base_card_w = if self.is_pro() {
             CARD_WIDTH_PRO_PX
         } else {
@@ -431,12 +460,47 @@ impl MixerView {
                 divider_extra_px,
             )
         };
-        let avail_strips_w = (viewport_w - sidebar_w - deck_pad_x - reserved_right).max(0.0);
+        let console_w = (viewport_w - sidebar_w - deck_pad_x).clamp(0.0, POTATO_MAX_CONSOLE_W_PX);
+        let avail_strips_w = (console_w - reserved_right).max(0.0);
         let total_cards_w = visible.len() as f32 * card_w
             + visible.len().saturating_sub(1) as f32 * deck_gap
             + divider_extra_px;
 
         let layout_toggle = self.render_layout_switcher(layout, cx);
+        let apps_display = self.settings.potato_apps_display;
+        let apps_mode_toggle = potato_one_screen.then(|| {
+            let inline_act: ViewAction =
+                Rc::new(|v, cx| v.set_potato_apps_display(PotatoAppsDisplay::InlineBay, cx));
+            let pill_act: ViewAction =
+                Rc::new(|v, cx| v.set_potato_apps_display(PotatoAppsDisplay::CompactPill, cx));
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .text_size(px(TEXT_CAPTION))
+                        .text_color(p.text_muted)
+                        .child("Apps"),
+                )
+                .child(segmented_compact(
+                    "potato-apps-mode",
+                    vec![
+                        (
+                            "Inline".into(),
+                            apps_display == PotatoAppsDisplay::InlineBay,
+                            inline_act,
+                        ),
+                        (
+                            "Compact".into(),
+                            apps_display == PotatoAppsDisplay::CompactPill,
+                            pill_act,
+                        ),
+                    ],
+                    &p,
+                    cx,
+                ))
+        });
 
         let show_deck_scroll_btns = !horizontal && total_cards_w > avail_strips_w + 1.0;
         let scroll_btns = show_deck_scroll_btns.then(|| {
@@ -493,10 +557,48 @@ impl MixerView {
                 )
         });
 
+        let dock_toggle = can_show_studio_dock.then(|| {
+            let open = self.settings.potato_studio_dock;
+            div()
+                .id("potato-dock-toggle")
+                .h(px(28.0))
+                .px(px(9.0))
+                .rounded(px(RADIUS_CONTROL))
+                .bg(if open { p.bg_elevated } else { p.bg_surface })
+                .border_1()
+                .border_color(p.border_subtle)
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .text_size(px(TEXT_CAPTION))
+                .font_weight(if open {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::MEDIUM
+                })
+                .text_color(if open {
+                    p.text_primary
+                } else {
+                    p.text_secondary
+                })
+                .cursor_pointer()
+                .hover(|s| s.bg(p.bg_hover).text_color(p.text_primary))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(|view, _, _, cx| view.toggle_potato_studio_dock(cx)))
+                .child(icon(
+                    SPECTRUM_BARS,
+                    12.5,
+                    if open { p.text_accent } else { p.text_muted },
+                ))
+                .child("Dock")
+        });
+
         let header_controls = div()
             .flex()
             .items_center()
-            .gap(px(8.0))
+            .gap(px(10.0))
+            .children(apps_mode_toggle)
+            .children(dock_toggle)
             .children(scroll_btns)
             .child(layout_toggle);
 
@@ -504,8 +606,8 @@ impl MixerView {
             .flex_none()
             .w_full()
             .px(px(16.0))
-            .pt(px(12.0))
-            .pb(px(4.0))
+            .pt(px(14.0))
+            .pb(px(6.0))
             .flex()
             .items_center()
             .justify_between()
@@ -532,24 +634,7 @@ impl MixerView {
                                 visible.len(),
                                 visible_mixes.len()
                             )),
-                    )
-                    .when(self.settings.audiophile_mode, |d| {
-                        d.child(
-                            div()
-                                .h(px(20.0))
-                                .px(px(8.0))
-                                .flex()
-                                .items_center()
-                                .gap(px(4.0))
-                                .rounded(px(RADIUS_PILL))
-                                .bg(alpha(p.success, 0.14))
-                                .text_size(px(10.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(p.success)
-                                .child(icon(AUDIOPHILE_WAVE, 11.0, p.success))
-                                .child("Audiophile"),
-                        )
-                    }),
+                    ),
             )
             .child(header_controls);
 
@@ -612,13 +697,13 @@ impl MixerView {
                 let section_caption = |label: &'static str| {
                     div()
                         .flex_none()
-                        .h(px(14.0))
+                        .h(px(16.0))
                         .pl(px(2.0))
                         .flex()
                         .items_center()
                         .text_size(px(10.0))
                         .font_family(MONO_FONT_FAMILY)
-                        .font_weight(FontWeight::BOLD)
+                        .font_weight(FontWeight::SEMIBOLD)
                         .text_color(p.text_muted)
                         .child(label)
                 };
@@ -669,13 +754,12 @@ impl MixerView {
                     .child(
                         div()
                             .flex_none()
-                            .w(px(9.0))
+                            .w(px(1.0))
                             .h_full()
-                            .pt(px(18.0))
-                            .pb(px(2.0))
-                            .flex()
-                            .justify_center()
-                            .child(div().w(px(1.0)).h_full().bg(p.border_subtle)),
+                            .pt(px(22.0))
+                            .pb(px(4.0))
+                            .mx(px(3.0))
+                            .child(div().w_full().h_full().bg(p.border_subtle)),
                     )
                     .child(
                         div()
@@ -729,7 +813,25 @@ impl MixerView {
                 .into_any_element()
         };
 
-        let master_rack = self.render_vertical_master_rack(&visible_mixes, rack_w, cx);
+        let master_rack =
+            self.render_vertical_master_rack(&visible_mixes, rack_w, !show_studio_dock, cx);
+        let console_desk = div()
+            .flex_1()
+            .w_full()
+            .max_w(px(POTATO_MAX_CONSOLE_W_PX))
+            .mx_auto()
+            .when(potato_one_screen, |d| {
+                d.max_h(px(potato_console_max_height(apps_display)))
+            })
+            .min_h(px(0.0))
+            .flex()
+            .flex_row()
+            .items_stretch()
+            .gap(px(rack_gap))
+            .child(inputs_area)
+            .child(master_rack);
+
+        let studio_dock = show_studio_dock.then(|| self.render_potato_studio_dock(console_w, cx));
 
         div()
             .flex_1()
@@ -745,14 +847,13 @@ impl MixerView {
                     .min_h(px(0.0))
                     .w_full()
                     .px(px(deck_pad_x * 0.5))
-                    .pt(px(8.0))
-                    .pb(px(14.0))
+                    .pt(px(12.0))
+                    .pb(px(16.0))
                     .flex()
-                    .flex_row()
-                    .items_stretch()
-                    .gap(px(RACK_GAP_PX))
-                    .child(inputs_area)
-                    .child(master_rack),
+                    .flex_col()
+                    .gap(px(12.0))
+                    .child(console_desk)
+                    .children(studio_dock),
             )
     }
 }
@@ -938,8 +1039,8 @@ mod tests {
     #[test]
     fn potato_one_screen_layout_fits_six_strips_and_eight_buses_at_1280px() {
         let rack_w = potato_master_rack_width(1280.0, SIDEBAR_COLLAPSED_PX);
-        assert!((420.0..=480.0).contains(&rack_w));
-        let reserved = rack_w + RACK_GAP_PX;
+        assert!((372.0..=520.0).contains(&rack_w));
+        let reserved = rack_w + POTATO_RACK_GAP_PX;
         let card_w = potato_card_width(
             1280.0,
             SIDEBAR_COLLAPSED_PX,
@@ -947,16 +1048,41 @@ mod tests {
             6,
             VM_SECTION_DIVIDER_PX,
         );
-        assert!((POTATO_CARD_MIN_PX..=POTATO_CARD_MAX_PX).contains(&card_w));
+        assert!((126.0..=POTATO_CARD_MAX_PX).contains(&card_w));
         let avail_workspace = 1280.0 - SIDEBAR_COLLAPSED_PX - POTATO_DECK_PAD_X_PX;
         let strips_total = 6.0 * card_w + 5.0 * POTATO_DECK_GAP_PX + VM_SECTION_DIVIDER_PX;
         assert!(
-            rack_w + RACK_GAP_PX + strips_total <= avail_workspace,
-            "Potato 1-screen layout ({rack_w} + {RACK_GAP_PX} + {strips_total}) exceeded {avail_workspace}"
+            rack_w + POTATO_RACK_GAP_PX + strips_total <= avail_workspace,
+            "Potato 1-screen layout ({rack_w} + {POTATO_RACK_GAP_PX} + {strips_total}) exceeded {avail_workspace}"
+        );
+
+        // At 1920px maximized, strips expand cleanly to eliminate any dead void between strips & Master Section.
+        let rack_1920 = potato_master_rack_width(1920.0, SIDEBAR_WIDTH_PX);
+        let reserved_1920 = rack_1920 + POTATO_RACK_GAP_PX;
+        let card_1920 = potato_card_width(
+            1920.0,
+            SIDEBAR_WIDTH_PX,
+            reserved_1920,
+            6,
+            VM_SECTION_DIVIDER_PX,
+        );
+        let avail_1920 = 1920.0 - SIDEBAR_WIDTH_PX - POTATO_DECK_PAD_X_PX;
+        let used_1920 =
+            6.0 * card_1920 + 5.0 * POTATO_DECK_GAP_PX + VM_SECTION_DIVIDER_PX + reserved_1920;
+        assert!(used_1920 <= avail_1920);
+        assert!(
+            avail_1920 - used_1920 < 12.0,
+            "expected zero dead gap at 1920px, got {}px unused",
+            avail_1920 - used_1920
+        );
+        assert!(potato_console_max_height(PotatoAppsDisplay::InlineBay) <= 720.0);
+        assert!(
+            potato_console_max_height(PotatoAppsDisplay::CompactPill)
+                < potato_console_max_height(PotatoAppsDisplay::InlineBay)
         );
         assert_eq!(
             potato_master_rack_width(f32::NAN, SIDEBAR_COLLAPSED_PX),
-            432.0
+            396.0
         );
         assert_eq!(
             potato_card_width(

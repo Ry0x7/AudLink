@@ -41,8 +41,8 @@ use crate::plugins::scan_plugins;
 use crate::system::hotkeys::{format_hotkey_label, gpui_key_to_vk, GlobalHotkeyManager};
 use crate::system::settings::{
     default_keybinds, default_settings_path, save_settings, AccentColor, HotkeyAction,
-    KeybindEntry, MixerLayout, ThemeId, UserSettings, HOTKEY_MOD_ALT, HOTKEY_MOD_CTRL,
-    HOTKEY_MOD_SHIFT, HOTKEY_MOD_WIN,
+    KeybindEntry, MixerLayout, PotatoAppsDisplay, SpectrumSource, SpectrumStyle, ThemeId,
+    UserSettings, HOTKEY_MOD_ALT, HOTKEY_MOD_CTRL, HOTKEY_MOD_SHIFT, HOTKEY_MOD_WIN,
 };
 use crate::system::startup::set_startup_enabled;
 use crate::system::state_store::{
@@ -280,6 +280,7 @@ pub struct MixerView {
     pub(crate) popover_scroll: ScrollHandle,
     pub(crate) wizard_scroll: ScrollHandle,
     pub(crate) fx_sheet_scroll: ScrollHandle,
+    pub(crate) apps_modal_scroll: ScrollHandle,
     pub(crate) plugin_catalog_scroll: ScrollHandle,
     pub(crate) help_scroll: ScrollHandle,
 
@@ -287,6 +288,7 @@ pub struct MixerView {
     pub(crate) active_page: NavPage,
     pub(crate) sidebar_override: Option<bool>,
     pub(crate) mini_mode: bool,
+    pub(crate) mini_show_empty: bool,
     pub(crate) page_nonce: u64,
     pub(crate) popover_nonce: u64,
     pub(crate) sheet_nonce: u64,
@@ -294,6 +296,7 @@ pub struct MixerView {
     // Overlays & modals
     pub(crate) popover: Option<(PopoverKind, Point<Pixels>)>,
     pub(crate) fx_sheet: Option<(ChannelId, FxTab)>,
+    pub(crate) apps_modal_channel: Option<ChannelId>,
     pub(crate) onboarding: Option<OnboardingState>,
     /// `Some(tab)` while the `?` / F1 Guide overlay is open.
     pub(crate) help: Option<HelpTab>,
@@ -391,13 +394,24 @@ impl MixerView {
         let plugin_catalog = service.plugin_catalog();
         let selected_channel = state.channels.iter().find(|c| !c.hidden).map(|c| c.id);
 
+        let mut settings = settings;
+        let active_vm = state.master.voicemeeter_mode;
+        settings.voicemeeter_mode = active_vm;
+        if active_vm {
+            settings.set_mixer_layout(MixerLayout::Vertical);
+        } else if settings.effective_mixer_layout() != MixerLayout::Matrix {
+            settings.set_mixer_layout(MixerLayout::Matrix);
+        }
+        let effective_pro = settings.effective_pro_mode(active_vm);
+        settings.pro_mode = effective_pro;
+
         let prefs = UiPrefs {
             appearance: if settings.effective_theme().is_dark() {
                 Appearance::Dark
             } else {
                 Appearance::Light
             },
-            ui_mode: if settings.pro_mode {
+            ui_mode: if effective_pro {
                 UiMode::Pro
             } else {
                 UiMode::Simple
@@ -579,16 +593,19 @@ impl MixerView {
             popover_scroll: ScrollHandle::new(),
             wizard_scroll: ScrollHandle::new(),
             fx_sheet_scroll: ScrollHandle::new(),
+            apps_modal_scroll: ScrollHandle::new(),
             plugin_catalog_scroll: ScrollHandle::new(),
             help_scroll: ScrollHandle::new(),
             active_page: NavPage::Mixer,
             sidebar_override: None,
             mini_mode,
+            mini_show_empty: false,
             page_nonce: 0,
             popover_nonce: 0,
             sheet_nonce: 0,
             popover: None,
             fx_sheet: None,
+            apps_modal_channel: None,
             onboarding,
             help: None,
             last_dark_theme: None,
@@ -653,11 +670,15 @@ impl MixerView {
             view.check_for_updates(cx);
         }
         view.sync_meter_visibility_flag();
-        if view.settings.auto_separate_apps_on_launch && view.onboarding.is_none() {
+        if !view.state.master.voicemeeter_mode
+            && view.settings.auto_separate_apps_on_launch
+            && view.onboarding.is_none()
+        {
             view.auto_separate_running_apps(cx);
         }
         view.refresh_endpoint_sessions(cx);
         view.sync_sessions_poll_timer(cx);
+        view.sync_selected_spectrum_channel();
         view.sync_meter_store(cx);
         view
     }
@@ -740,10 +761,20 @@ impl MixerView {
         self.state.monitor_and_stream_share_device(default_out)
     }
 
-    /// Keeps `service.set_selected_spectrum_channel` synced strictly while viewing Effects & Plugins.
+    /// Keeps `service.set_selected_spectrum_channel` synced strictly while viewing Effects & Plugins
+    /// or while the Potato Studio Dock spectrum is set to inspect the selected strip.
     pub(crate) fn sync_selected_spectrum_channel(&mut self) {
         let want = if !self.mini_mode && self.active_page == NavPage::Effects {
             self.active_effects_channel().map(|c| c.id)
+        } else if !self.mini_mode
+            && self.active_page == NavPage::Mixer
+            && self.state.master.voicemeeter_mode
+            && self.settings.potato_studio_dock
+            && self.settings.potato_spectrum_source == SpectrumSource::Selected
+        {
+            self.selected_channel
+                .and_then(|id| self.channel(id).map(|c| c.id))
+                .or_else(|| self.state.channels.first().map(|c| c.id))
         } else {
             None
         };
@@ -769,6 +800,7 @@ impl MixerView {
             self.active_page = page;
             self.page_nonce = self.page_nonce.wrapping_add(1);
             self.popover = None;
+            self.apps_modal_channel = None;
             self.focused_field = None;
             self.recording_hotkey = None;
             match page {
@@ -838,6 +870,7 @@ impl MixerView {
         self.mini_mode = !self.mini_mode;
         self.popover = None;
         self.fx_sheet = None;
+        self.apps_modal_channel = None;
         self.focused_field = None;
         self.settings.mini_mode = self.mini_mode;
         self.save_user_settings();
@@ -979,9 +1012,12 @@ impl MixerView {
                         warn!("could not save imported Voicemeeter workspace: {err}");
                     }
                     view.settings.voicemeeter_mode = true;
-                    if view.settings.effective_mixer_layout() == MixerLayout::Matrix {
-                        let target = view.settings.last_console_layout();
-                        view.settings.set_mixer_layout(target);
+                    view.settings.voicemeeter_pro_mode = Some(true);
+                    view.settings.pro_mode = true;
+                    view.prefs.ui_mode = UiMode::Pro;
+                    view.apps_modal_channel = None;
+                    if view.settings.effective_mixer_layout() != MixerLayout::Vertical {
+                        view.settings.set_mixer_layout(MixerLayout::Vertical);
                         view.page_nonce = view.page_nonce.wrapping_add(1);
                     }
                     view.save_user_settings();
@@ -1219,6 +1255,12 @@ impl MixerView {
                 self.fx_sheet = None;
             }
         }
+        if let Some(id) = self.apps_modal_channel {
+            if !self.state.channels.iter().any(|c| c.id == id) {
+                self.apps_modal_channel = None;
+            }
+        }
+        self.record_source = self.effective_record_source();
         self.sync_selected_spectrum_channel();
         self.meter_cache.prune(&self.state);
     }
@@ -1245,10 +1287,15 @@ impl MixerView {
                 .unwrap_or(p.accent),
             AuditionTarget::Monitor | AuditionTarget::Both => p.accent,
         };
-        let eq_accent = self
-            .active_effects_channel()
-            .map(|c| parse_hex_color(&c.color_accent, p.accent))
-            .unwrap_or(p.accent);
+        let eq_accent = if self.active_page == NavPage::Effects {
+            self.active_effects_channel()
+        } else {
+            self.selected_channel
+                .and_then(|id| self.channel(id))
+                .or_else(|| self.state.channels.first())
+        }
+        .map(|c| parse_hex_color(&c.color_accent, p.accent))
+        .unwrap_or(p.accent);
         let eco = self.eco_mode.get();
         self.meter_store.update(cx, |store, cx| {
             store.set_eco_mode(eco);
@@ -1548,6 +1595,8 @@ impl MixerView {
     pub(crate) fn select_channel(&mut self, id: ChannelId, cx: &mut Context<Self>) {
         if self.selected_channel != Some(id) {
             self.selected_channel = Some(id);
+            self.sync_selected_spectrum_channel();
+            self.sync_meter_store(cx);
             cx.notify();
         }
     }
@@ -2821,7 +2870,9 @@ impl MixerView {
         let cleaned = device
             .map(|id| id.trim().to_owned())
             .filter(|id| !id.is_empty());
-        if bus == BananaBus::A2 {
+        // Only persist A2 as Wave Link's Secondary Speakers while outside Voicemeeter mode;
+        // Potato's A2 is an independent hardware bus and must never bleed into Wave Link.
+        if bus == BananaBus::A2 && !self.state.master.voicemeeter_mode {
             self.settings.secondary_speakers_device_id = cleaned.clone();
             self.save_user_settings();
         }
@@ -2846,11 +2897,14 @@ impl MixerView {
     }
 
     pub(crate) fn set_dual_output_mode(&mut self, mode: DualOutputMode, cx: &mut Context<Self>) {
-        let res = self.service.set_dual_output_mode(mode);
-        if self.commit(res, cx).is_some() {
-            self.settings.dual_output_mode = mode;
-            self.save_user_settings();
+        self.settings.dual_output_mode = mode;
+        self.save_user_settings();
+        if self.state.master.voicemeeter_mode {
+            cx.notify();
+            return;
         }
+        let res = self.service.set_dual_output_mode(mode);
+        self.commit(res, cx);
     }
 
     /// Keeps the live mixer's Dual Physical Output state (mirror flag, active mode, A2 device)
@@ -2894,6 +2948,11 @@ impl MixerView {
             .filter(|id| !id.is_empty());
         self.settings.secondary_speakers_device_id = cleaned.clone();
         self.save_user_settings();
+        // Never overwrite Potato's independent A2 hardware bus or re-enable dual-output mirroring.
+        if self.state.master.voicemeeter_mode {
+            cx.notify();
+            return;
+        }
         let res = self.service.update_banana_bus(
             BananaBus::A2,
             BusPatch {
@@ -2923,7 +2982,7 @@ impl MixerView {
                 return;
             }
             self.sync_dual_output_to_service();
-            let wl_pro = self.settings.wavelink_pro_mode.unwrap_or(false);
+            let wl_pro = self.settings.effective_pro_mode(false);
             self.settings.pro_mode = wl_pro;
             self.prefs.ui_mode = if wl_pro { UiMode::Pro } else { UiMode::Simple };
             self.state = self.service.state_snapshot();
@@ -2933,8 +2992,11 @@ impl MixerView {
         self.matrix_page_scroll.set_offset(point(px(0.0), px(0.0)));
         self.matrix_mix_scroll.set_offset(point(px(0.0), px(0.0)));
         self.popover = None;
+        self.apps_modal_channel = None;
         self.focused_field = None;
         self.recording_hotkey = None;
+        self.mix_list_filter = MixKindFilter::All;
+        self.diagnostic_banner_dismissed = false;
         self.page_nonce = self.page_nonce.wrapping_add(1);
         self.ensure_valid_selection();
         self.save_user_settings();
@@ -2965,10 +3027,7 @@ impl MixerView {
             if let Some(mut snap) = loaded {
                 snap.master.voicemeeter_mode = true;
                 snap.master.dual_output_mirror_audition = false;
-                if let Err(err) = self
-                    .service
-                    .replace_mixer_snapshot(snap, Some("Voicemeeter Potato".to_owned()))
-                {
+                if let Err(err) = self.service.replace_mixer_snapshot(snap, None) {
                     self.push_toast(err.to_string(), ToastKind::Error, cx);
                     return;
                 }
@@ -2990,19 +3049,19 @@ impl MixerView {
                     }
                 }
             }
-            let vm_pro = self.settings.voicemeeter_pro_mode.unwrap_or(true);
+            let vm_pro = self.settings.effective_pro_mode(true);
             self.settings.pro_mode = vm_pro;
             self.prefs.ui_mode = if vm_pro { UiMode::Pro } else { UiMode::Simple };
             self.state = self.service.state_snapshot();
         }
         self.settings.voicemeeter_mode = true;
-        if self.settings.effective_mixer_layout() == MixerLayout::Matrix {
-            let target = self.settings.last_console_layout();
-            self.settings.set_mixer_layout(target);
-        }
+        self.settings.set_mixer_layout(MixerLayout::Vertical);
         self.popover = None;
+        self.apps_modal_channel = None;
         self.focused_field = None;
         self.recording_hotkey = None;
+        self.mix_list_filter = MixKindFilter::All;
+        self.diagnostic_banner_dismissed = false;
         self.page_nonce = self.page_nonce.wrapping_add(1);
         self.ensure_valid_selection();
         self.save_user_settings();
@@ -3018,28 +3077,113 @@ impl MixerView {
             self.switch_to_wavelink_workspace(cx);
             return;
         }
-        if self.settings.effective_mixer_layout() == MixerLayout::Matrix
-            && self.settings.voicemeeter_mode
-        {
-            self.settings.set_mixer_layout(layout);
-            self.switch_to_voicemeeter_workspace(cx);
-            return;
+        self.switch_to_voicemeeter_workspace(cx);
+    }
+
+    pub(crate) fn set_potato_apps_display(
+        &mut self,
+        mode: PotatoAppsDisplay,
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings.potato_apps_display != mode {
+            self.settings.potato_apps_display = mode;
+            self.save_user_settings();
+            cx.notify();
         }
-        if self.settings.effective_mixer_layout() == layout {
-            return;
-        }
-        self.settings.set_mixer_layout(layout);
-        self.popover = None;
-        self.focused_field = None;
-        self.recording_hotkey = None;
-        self.page_nonce = self.page_nonce.wrapping_add(1);
-        self.ensure_valid_selection();
+    }
+
+    pub(crate) fn toggle_potato_studio_dock(&mut self, cx: &mut Context<Self>) {
+        self.settings.potato_studio_dock = !self.settings.potato_studio_dock;
         self.save_user_settings();
-        self.sync_sessions_poll_timer(cx);
-        if self.should_poll_endpoint_sessions() {
-            self.refresh_endpoint_sessions(cx);
+        self.sync_selected_spectrum_channel();
+        cx.notify();
+    }
+
+    pub(crate) fn set_potato_spectrum_style(
+        &mut self,
+        style: SpectrumStyle,
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings.potato_spectrum_style != style {
+            self.settings.potato_spectrum_style = style;
+            self.save_user_settings();
+            self.sync_meter_store(cx);
+            cx.notify();
         }
-        self.sync_meter_store(cx);
+    }
+
+    pub(crate) fn set_potato_spectrum_source(
+        &mut self,
+        source: SpectrumSource,
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings.potato_spectrum_source != source {
+            self.settings.potato_spectrum_source = source;
+            self.save_user_settings();
+            self.sync_selected_spectrum_channel();
+            self.sync_meter_store(cx);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn open_apps_modal(&mut self, id: ChannelId, cx: &mut Context<Self>) {
+        self.popover = None;
+        self.fx_sheet = None;
+        self.selected_channel = Some(id);
+        self.apps_modal_channel = Some(id);
+        self.sheet_nonce = self.sheet_nonce.wrapping_add(1);
+        self.apps_modal_scroll.set_offset(point(px(0.0), px(0.0)));
+        self.refresh_endpoint_sessions(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn close_apps_modal(&mut self, cx: &mut Context<Self>) {
+        if self.apps_modal_channel.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn reset_channel_app_sessions(&mut self, id: ChannelId, cx: &mut Context<Self>) {
+        let Some(ch) = self.channel(id).cloned() else {
+            return;
+        };
+        let targets: Vec<(String, String, u32)> =
+            crate::ui::pages::channel_card::sessions_for_channel(
+                &ch,
+                &self.state.channels,
+                &self.devices,
+                &self.endpoint_sessions,
+            )
+            .into_iter()
+            .map(|s| (s.endpoint_id.clone(), s.process_name.clone(), s.pid))
+            .collect();
+        for (ep, proc_name, pid) in targets {
+            self.set_app_session_volume(ep, proc_name, Some(pid), 1.0, cx);
+        }
+    }
+
+    pub(crate) fn unmute_channel_app_sessions(&mut self, id: ChannelId, cx: &mut Context<Self>) {
+        let Some(ch) = self.channel(id).cloned() else {
+            return;
+        };
+        let targets: Vec<(String, String, u32)> =
+            crate::ui::pages::channel_card::sessions_for_channel(
+                &ch,
+                &self.state.channels,
+                &self.devices,
+                &self.endpoint_sessions,
+            )
+            .into_iter()
+            .filter(|s| s.muted)
+            .map(|s| (s.endpoint_id.clone(), s.process_name.clone(), s.pid))
+            .collect();
+        for (ep, proc_name, pid) in targets {
+            self.toggle_app_session_mute(ep, proc_name, Some(pid), cx);
+        }
+    }
+
+    pub(crate) fn toggle_mini_show_empty(&mut self, cx: &mut Context<Self>) {
+        self.mini_show_empty = !self.mini_show_empty;
         cx.notify();
     }
 
@@ -3186,14 +3330,14 @@ impl MixerView {
                     }
                     view.settings.voicemeeter_mode = true;
                     view.settings.voicemeeter_pro_mode = Some(true);
-                    if view.settings.effective_mixer_layout() == MixerLayout::Matrix {
-                        let target = view.settings.last_console_layout();
-                        view.settings.set_mixer_layout(target);
+                    if view.settings.effective_mixer_layout() != MixerLayout::Vertical {
+                        view.settings.set_mixer_layout(MixerLayout::Vertical);
                         view.page_nonce = view.page_nonce.wrapping_add(1);
                     }
                     view.prefs.ui_mode = UiMode::Pro;
                     view.settings.pro_mode = true;
                     view.popover = None;
+                    view.apps_modal_channel = None;
                     view.focused_field = None;
                     view.save_user_settings();
                     flush_mixer_state(&view.service, &state_path);
@@ -3383,12 +3527,40 @@ impl MixerView {
     }
 
     pub(crate) fn activate_profile(&mut self, name: &str, cx: &mut Context<Self>) {
+        let state_path = default_state_path();
+        let outgoing_ws = if self.state.master.voicemeeter_mode {
+            MixerWorkspace::Voicemeeter
+        } else {
+            MixerWorkspace::WaveLink
+        };
+        if let Err(err) =
+            save_workspace_snapshot(&state_path, outgoing_ws, &self.state.to_snapshot())
+        {
+            warn!("could not back up active workspace before profile switch: {err}");
+        }
         let res = self.service.activate_profile(name);
         if self.commit(res, cx).is_some() {
-            self.settings.voicemeeter_mode = self.state.master.voicemeeter_mode;
-            self.save_user_settings();
+            let vm = self.state.master.voicemeeter_mode;
+            self.settings.voicemeeter_mode = vm;
+            self.settings.set_mixer_layout(if vm {
+                MixerLayout::Vertical
+            } else {
+                MixerLayout::Matrix
+            });
+            let pro = self.settings.effective_pro_mode(vm);
+            self.settings.pro_mode = pro;
+            self.prefs.ui_mode = if pro { UiMode::Pro } else { UiMode::Simple };
+            self.apps_modal_channel = None;
+            self.mix_list_filter = MixKindFilter::All;
             self.sync_dual_output_to_service();
+            self.save_user_settings();
+            flush_mixer_state(&self.service, &state_path);
             self.profiles = self.service.list_profiles().unwrap_or_default();
+            self.sync_sessions_poll_timer(cx);
+            if self.should_poll_endpoint_sessions() {
+                self.refresh_endpoint_sessions(cx);
+            }
+            self.sync_meter_store(cx);
             self.push_toast(format!("Switched to {name}"), ToastKind::Success, cx);
         }
     }
@@ -3406,12 +3578,31 @@ impl MixerView {
     }
 
     pub(crate) fn reset_studio(&mut self, cx: &mut Context<Self>) {
+        let state_path = default_state_path();
+        if self.state.master.voicemeeter_mode {
+            let fresh_vm = MixerState::voicemeeter_potato_preset(&self.devices).to_snapshot();
+            let res = self.service.replace_mixer_snapshot(fresh_vm, None);
+            if self.commit(res, cx).is_some() {
+                self.settings.voicemeeter_mode = true;
+                self.settings.set_mixer_layout(MixerLayout::Vertical);
+                self.apps_modal_channel = None;
+                self.save_user_settings();
+                flush_mixer_state(&self.service, &state_path);
+                self.refresh_endpoint_sessions(cx);
+                self.sync_sessions_poll_timer(cx);
+                self.push_toast("Potato workspace defaults restored", ToastKind::Success, cx);
+            }
+            return;
+        }
         let res = self.service.reset_to_default_studio();
         if self.commit(res, cx).is_some() {
-            self.settings.voicemeeter_mode = self.state.master.voicemeeter_mode;
+            self.settings.voicemeeter_mode = false;
+            self.settings.set_mixer_layout(MixerLayout::Matrix);
+            self.apps_modal_channel = None;
             self.save_user_settings();
             self.sync_dual_output_to_service();
-            self.push_toast("Studio defaults restored", ToastKind::Success, cx);
+            flush_mixer_state(&self.service, &state_path);
+            self.push_toast("Wave Link defaults restored", ToastKind::Success, cx);
         }
     }
 
@@ -4079,6 +4270,10 @@ impl MixerView {
                 cx.notify();
                 return;
             }
+            if self.apps_modal_channel.take().is_some() {
+                cx.notify();
+                return;
+            }
             if self.onboarding.is_some() {
                 self.skip_onboarding(cx);
                 return;
@@ -4108,9 +4303,9 @@ impl MixerView {
             }
             return;
         }
-        if self.fx_sheet.is_some() || self.popover.is_some() {
+        if self.fx_sheet.is_some() || self.apps_modal_channel.is_some() || self.popover.is_some() {
             if action == ShortcutAction::Dismiss {
-                if self.popover.take().is_none() {
+                if self.popover.take().is_none() && self.apps_modal_channel.take().is_none() {
                     self.fx_sheet = None;
                 }
                 cx.notify();

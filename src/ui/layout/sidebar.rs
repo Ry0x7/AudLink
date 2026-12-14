@@ -8,11 +8,12 @@ use gpui::{
 };
 
 use crate::ui::design::icons::{
-    icon, EQ_BANDS, GEAR, HELP_CIRCLE, MIXER, PAD_GRID, ROUTING, SLIDERS, SPARKLES, TAPE_REEL,
+    icon, CHEVRON_DOWN, EQ_BANDS, GEAR, HELP_CIRCLE, MIXER, PAD_GRID, ROUTING, SLIDERS, SPARKLES,
+    TAPE_REEL,
 };
 use crate::ui::design::theme::Palette;
 use crate::ui::design::tokens::{NAV_ROW_PX, RADIUS_CONTROL, RADIUS_PILL, SPACE_2, SPACE_3};
-use crate::ui::design::typography::TEXT_BODY;
+use crate::ui::design::typography::{TEXT_BODY, TEXT_CAPTION};
 use crate::ui::model::NavPage;
 use crate::ui::overlays::popovers::PopoverKind;
 use crate::ui::state::MixerView;
@@ -77,53 +78,66 @@ impl MixerView {
             nav_col = nav_col.child(self.render_nav_row(page, collapsed, &p, cx));
         }
 
-        let profile_name = self
+        // Treat empty or legacy auto-stamped "Voicemeeter Potato" profile labels as default
+        // so the sidebar Profile menu never masquerades as a duplicate workspace switcher.
+        let custom_profile: Option<String> = self
             .state
             .active_profile
-            .clone()
-            .unwrap_or_else(|| "Studio".to_owned());
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty() && !name.eq_ignore_ascii_case("Voicemeeter Potato"))
+            .map(str::to_owned);
+        let has_custom_profile = custom_profile.is_some();
+        let profile_label = custom_profile.unwrap_or_else(|| "Profiles".to_owned());
         let profile_btn = if collapsed {
             div()
                 .id("sb-profile")
-                .relative()
                 .size(px(36.0))
                 .mx_auto()
                 .flex()
                 .items_center()
                 .justify_center()
                 .rounded(px(RADIUS_CONTROL))
-                .bg(p.bg_surface)
                 .cursor_pointer()
                 .hover(|s| s.bg(p.bg_hover))
-                .child(icon(SLIDERS, 18.0, p.text_secondary))
-                .child(
-                    div()
-                        .absolute()
-                        .top(px(5.0))
-                        .right(px(5.0))
-                        .size(px(6.0))
-                        .rounded(px(RADIUS_PILL))
-                        .bg(p.accent),
-                )
+                .child(icon(SLIDERS, 19.0, p.text_muted))
         } else {
-            let profile_icon = div()
-                .relative()
-                .size(px(20.0))
+            div()
+                .id("sb-profile")
+                .w_full()
+                .h(px(NAV_ROW_PX))
+                .px(px(SPACE_3))
                 .flex()
                 .items_center()
-                .justify_center()
-                .child(icon(SLIDERS, 18.0, p.text_secondary))
+                .gap(px(SPACE_3))
+                .rounded(px(RADIUS_CONTROL))
+                .text_color(p.text_secondary)
+                .cursor_pointer()
+                .hover(|s| s.bg(p.bg_hover).text_color(p.text_primary))
+                .child(icon(SLIDERS, 19.0, p.text_muted))
                 .child(
                     div()
-                        .absolute()
-                        .top(px(0.0))
-                        .right(px(0.0))
-                        .size(px(6.0))
-                        .rounded(px(RADIUS_PILL))
-                        .bg(p.accent),
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(px(TEXT_BODY))
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(profile_label),
+                        )
+                        .when(has_custom_profile, |d| {
+                            d.child(
+                                div()
+                                    .text_size(px(TEXT_CAPTION - 1.5))
+                                    .text_color(p.text_muted)
+                                    .child("Saved Profile"),
+                            )
+                        }),
                 )
-                .into_any_element();
-            rail_tile("sb-profile", profile_icon, profile_name, false, &p).bg(p.bg_surface)
+                .child(icon(CHEVRON_DOWN, 12.0, p.text_muted))
         };
 
         let footer = div()

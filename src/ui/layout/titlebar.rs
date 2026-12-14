@@ -74,7 +74,7 @@ impl MixerView {
             .items_center()
             .gap(px(6.0))
             .rounded(px(RADIUS_PILL))
-            .bg(p.bg_elevated)
+            .bg(p.bg_surface)
             .border_1()
             .border_color(if xruns > 0 {
                 alpha(p.warn, 0.45)

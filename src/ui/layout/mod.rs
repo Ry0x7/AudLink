@@ -2,6 +2,7 @@
 
 pub mod master_dock;
 pub mod sidebar;
+pub mod studio_dock;
 pub mod titlebar;
 
 use std::time::Duration;
@@ -61,6 +62,7 @@ impl Render for MixerView {
 
         let popover = self.render_popover_layer(window, cx);
         let fx_sheet = self.render_fx_sheet(cx);
+        let apps_modal = self.render_apps_modal(cx);
         let onboarding = self.render_onboarding(cx);
         let help = self.render_help_overlay(cx);
 
@@ -108,6 +110,9 @@ impl Render for MixerView {
                 d.child(gpui::deferred(el).with_priority(1))
             })
             .when_some(fx_sheet, |d, el| {
+                d.child(gpui::deferred(el).with_priority(3))
+            })
+            .when_some(apps_modal, |d, el| {
                 d.child(gpui::deferred(el).with_priority(3))
             })
             .when_some(onboarding, |d, el| {

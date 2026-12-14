@@ -21,12 +21,15 @@ use crate::domain::models::{
     RecordingSource, SpectrumData, MIN_GAIN_DB,
 };
 use crate::domain::service::MixerService;
+use crate::system::settings::SpectrumStyle;
 use crate::ui::components::capsule_fader::{
     paint_capsule, COMPACT_INSET, COMPACT_THUMB, COMPACT_TRACK_H, INSET, THUMB, TRACK_H,
 };
 use crate::ui::components::controls::{slider_gestures, SliderHandler, SliderInput};
 use crate::ui::components::meter_bar::{gr_bar, horizontal_meter, vertical_meter};
-use crate::ui::components::spectrum_view::{paint_eco_spectrum_floor, paint_spectrum_bands};
+use crate::ui::components::spectrum_view::{
+    paint_eco_spectrum_floor, paint_spectrum_bands, paint_studio_spectrum,
+};
 use crate::ui::design::theme::{alpha, Palette};
 use crate::ui::design::tokens::RADIUS_PILL;
 use crate::ui::design::typography::{tabular_nums, MONO_FONT_FAMILY};
@@ -288,6 +291,67 @@ impl Render for LiveSpectrumView {
     }
 }
 
+/// Visual configuration synced from `MixerView` into [`LiveStudioSpectrumView`] without leases.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StudioSpectrumCfg {
+    pub selected_channel: bool,
+    pub style: SpectrumStyle,
+}
+
+/// Full-size Studio Dock live 32-band FFT analyzer supporting `Bars`, `Curve`, and `Mirror`
+/// styles and live `Master` vs `Selected Strip` signal switching without waking `MixerView`.
+pub(crate) struct LiveStudioSpectrumView {
+    store: Entity<MeterStore>,
+    cfg: Rc<Cell<StudioSpectrumCfg>>,
+}
+
+impl LiveStudioSpectrumView {
+    pub fn new(
+        store: Entity<MeterStore>,
+        cfg: Rc<Cell<StudioSpectrumCfg>>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        cx.observe(&store, |_, _, cx| cx.notify()).detach();
+        Self { store, cfg }
+    }
+}
+
+impl Render for LiveStudioSpectrumView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let store = self.store.read(cx);
+        store.wake_telemetry_if_visible();
+        let palette = store.palette;
+        let cfg = self.cfg.get();
+
+        if store.eco_mode {
+            return canvas(
+                |b, _, _| b,
+                move |b, _, window, _| {
+                    paint_eco_spectrum_floor(b, &palette, false, window);
+                },
+            )
+            .size_full()
+            .into_any_element();
+        }
+
+        let data = store.spectrum(cfg.selected_channel);
+        let accent = if cfg.selected_channel {
+            store.eq_spectrum_accent
+        } else {
+            store.master_spectrum_accent
+        };
+        let style = cfg.style;
+        canvas(
+            |b, _, _| b,
+            move |b, _, window, _| {
+                paint_studio_spectrum(b, &data, style, accent, &palette, window);
+            },
+        )
+        .size_full()
+        .into_any_element()
+    }
+}
+
 /// Leaf view rendering a live stereo vertical or horizontal level meter.
 pub(crate) struct LiveMeterView {
     store: Entity<MeterStore>,
@@ -410,7 +474,6 @@ impl Render for LiveGateBadgeView {
 pub(crate) enum PeakBadgeVariant {
     VerticalCard,
     HorizontalCard,
-    MatrixRow,
 }
 
 /// Leaf view rendering the clickable Pro peak-hold / CLIP badge for a channel.
@@ -508,26 +571,6 @@ impl Render for LivePeakBadgeView {
                     p.border_subtle
                 })
                 .text_size(px(10.5))
-                .font_family(MONO_FONT_FAMILY)
-                .font_features(tabular_nums())
-                .text_color(text_col)
-                .cursor_pointer()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(on_reset)
-                .child(label),
-            PeakBadgeVariant::MatrixRow => div()
-                .id(ElementId::Name(format!("live-pk-m-{}", id.0).into()))
-                .px(px(4.0))
-                .h(px(15.0))
-                .flex()
-                .items_center()
-                .rounded(px(4.0))
-                .bg(if clips > 0 {
-                    alpha(p.danger, 0.22)
-                } else {
-                    p.bg_inset
-                })
-                .text_size(px(9.5))
                 .font_family(MONO_FONT_FAMILY)
                 .font_features(tabular_nums())
                 .text_color(text_col)
@@ -726,6 +769,8 @@ pub(crate) struct MeterViewCache {
     pub master_spectrum_dock: Entity<LiveSpectrumView>,
     pub master_spectrum_matrix: Entity<LiveSpectrumView>,
     pub eq_spectrum_backdrop: Entity<LiveSpectrumView>,
+    studio_spectrum: Entity<LiveStudioSpectrumView>,
+    studio_spectrum_cfg: Rc<Cell<StudioSpectrumCfg>>,
     recorder_meter: Entity<LiveRecorderMeterView>,
     recorder_cfg: Rc<Cell<RecorderMeterCfg>>,
     meters: RefCell<HashMap<MeterKey, CachedMeter>>,
@@ -743,6 +788,12 @@ impl MeterViewCache {
             cx.new(|cx| LiveSpectrumView::new(store.clone(), false, Some(24.0), true, false, cx));
         let eq_spectrum_backdrop =
             cx.new(|cx| LiveSpectrumView::new(store.clone(), true, None, false, true, cx));
+        let studio_spectrum_cfg = Rc::new(Cell::new(StudioSpectrumCfg {
+            selected_channel: false,
+            style: SpectrumStyle::Bars,
+        }));
+        let studio_spectrum = cx
+            .new(|cx| LiveStudioSpectrumView::new(store.clone(), studio_spectrum_cfg.clone(), cx));
         let recorder_cfg = Rc::new(Cell::new(RecorderMeterCfg {
             source: RecordingSource::Stream,
             pro: false,
@@ -754,6 +805,8 @@ impl MeterViewCache {
             master_spectrum_dock,
             master_spectrum_matrix,
             eq_spectrum_backdrop,
+            studio_spectrum,
+            studio_spectrum_cfg,
             recorder_meter,
             recorder_cfg,
             meters: RefCell::new(HashMap::new()),
@@ -834,6 +887,18 @@ impl MeterViewCache {
         let ent = cx.new(|cx| LivePeakBadgeView::new(store, channel_id, variant, cx));
         map.insert(key, ent.clone());
         ent
+    }
+
+    pub fn live_studio_spectrum(
+        &self,
+        selected_channel: bool,
+        style: SpectrumStyle,
+    ) -> Entity<LiveStudioSpectrumView> {
+        self.studio_spectrum_cfg.set(StudioSpectrumCfg {
+            selected_channel,
+            style,
+        });
+        self.studio_spectrum.clone()
     }
 
     pub fn live_recorder_meter(

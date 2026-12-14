@@ -89,7 +89,7 @@ impl MixerView {
                                     .text_size(px(TEXT_CONTROL))
                                     .text_color(p.text_secondary)
                                     .child(format!(
-                                        "One-click audio pads routed to {}, {}, or any Custom Mix (like MicFX for Discord)",
+                                        "One-click audio pads routed to {}, {}, or any active output mix",
                                         self.state.master.monitor_display_name(),
                                         self.state.master.stream_display_name()
                                     )),

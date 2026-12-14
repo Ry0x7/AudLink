@@ -22,7 +22,7 @@ use crate::ui::components::controls::{
 };
 use crate::ui::design::icons::{
     icon, ALERT_TRIANGLE, CHECK, CHEVRON_DOWN, FOLDER, GRIP_VERTICAL, PENCIL, PLUS, REFRESH,
-    ROUTING, SHIELD_CHECK, SLIDERS, SPARKLES, SPEAKER, TRASH, VOLUME, VOLUME_MUTED,
+    ROUTING, SHIELD_CHECK, SPARKLES, SPEAKER, TRASH, VOLUME, VOLUME_MUTED,
 };
 use crate::ui::design::theme::{alpha, parse_hex_color, Palette};
 use crate::ui::design::tokens::{RADIUS_CARD, RADIUS_CONTROL, RADIUS_PILL};
@@ -46,6 +46,7 @@ impl MixerView {
         let pro = self.is_pro();
         let outputs = self.devices_in(AudioDirection::Output);
 
+        let vm = self.state.master.voicemeeter_mode;
         let header = div()
             .flex_none()
             .flex()
@@ -77,13 +78,21 @@ impl MixerView {
                                 div()
                                     .text_size(px(TEXT_PAGE_TITLE))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .child("Routing & Custom Mixes"),
+                                    .child(if vm {
+                                        "Bus Routing & Virtual Sinks"
+                                    } else {
+                                        "Routing & Custom Mixes"
+                                    }),
                             )
                             .child(
                                 div()
                                     .text_size(px(TEXT_CONTROL))
                                     .text_color(p.text_secondary)
-                                    .child("Route any channel to built-in buses or dynamic custom output mixes"),
+                                    .child(if vm {
+                                        "Manage A1–A5 hardware buses, B1–B3 virtual outputs, and channel routing matrix"
+                                    } else {
+                                        "Route any channel to built-in buses or dynamic custom output mixes"
+                                    }),
                             ),
                     ),
             )
@@ -93,113 +102,28 @@ impl MixerView {
                     .flex()
                     .items_center()
                     .gap(px(8.0))
-                    .child(
-                        button(
-                            "rt-auto-sep",
-                            Some(SPARKLES),
-                            if self.separating_apps {
-                                "Separating…"
-                            } else {
-                                "Auto-Separate Apps"
-                            },
-                            &p,
+                    .when(!vm, |d| {
+                        d.child(
+                            button(
+                                "rt-auto-sep",
+                                Some(SPARKLES),
+                                if self.separating_apps {
+                                    "Separating…"
+                                } else {
+                                    "Auto-Separate Apps"
+                                },
+                                &p,
+                            )
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.auto_separate_running_apps(cx);
+                            })),
                         )
-                        .on_click(cx.listener(|view, _, _, cx| {
-                            view.auto_separate_running_apps(cx);
-                        })),
-                    )
+                    })
                     .child(
                         button("rt-refresh-dev", Some(REFRESH), "Refresh Devices", &p)
                             .on_click(cx.listener(|view, _, _, cx| view.refresh_devices(cx))),
                     ),
             );
-
-        let top_detected_vm = self.detected_voicemeeter_xmls.first().cloned();
-        let vm_import_actions = div()
-            .flex_none()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(px(8.0))
-            .child(
-                button(
-                    "rt-load-potato",
-                    Some(SLIDERS),
-                    "Load Potato (A1-A5 / B1-B3)",
-                    &p,
-                )
-                .on_click(cx.listener(|view, _, _, cx| {
-                    view.apply_voicemeeter_potato_preset(cx);
-                })),
-            )
-            .when_some(top_detected_vm, |d, path| {
-                let name = path
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("Voicemeeter.xml")
-                    .to_owned();
-                d.child(
-                    button(
-                        "rt-vm-import-auto",
-                        Some(SPARKLES),
-                        format!("Import {name}"),
-                        &p,
-                    )
-                    .on_click(cx.listener(move |view, _, _, cx| {
-                        view.import_voicemeeter_file(path.clone(), cx);
-                    })),
-                )
-            })
-            .child(
-                button(
-                    "rt-vm-import-browse",
-                    Some(FOLDER),
-                    "Import Voicemeeter (.xml)…",
-                    &p,
-                )
-                .on_click(cx.listener(|view, _, _, cx| view.pick_and_import_voicemeeter_xml(cx))),
-            )
-            .child(
-                button("rt-vst-chain-import", Some(FOLDER), "Import VST Chain…", &p).on_click(
-                    cx.listener(|view, _, _, cx| {
-                        if let Some(id) = view.mic_or_first_channel_id() {
-                            view.pick_and_import_vst_chain(id, cx);
-                        }
-                    }),
-                ),
-            );
-
-        let import_card = div()
-            .p(px(18.0))
-            .rounded(px(RADIUS_CARD))
-            .bg(p.bg_surface)
-            .border_1()
-            .border_color(p.border_subtle)
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(12.0))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .child(
-                        div()
-                            .text_size(px(TEXT_CONTROL))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("Migration & Voicemeeter Import"),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(TEXT_CAPTION))
-                            .text_color(p.text_secondary)
-                            .child("Import Voicemeeter Banana / Potato (.xml) strips, DSP, and extra buses (A2/A3/B2/A4/A5/B3) as Custom Mixes. Backs up your current mix first."),
-                    ),
-            )
-            .child(vm_import_actions);
 
         let diag_banner = self.render_routing_diagnostics_banner(&p, cx);
 
@@ -208,7 +132,6 @@ impl MixerView {
             page_column()
                 .child(header)
                 .children(diag_banner)
-                .child(import_card)
                 .child(self.render_mixes_section(&outputs, pro, &p, cx))
                 .child(self.render_routing_matrix(&p, cx))
                 .child(self.render_vad_status_card(&p, cx)),
@@ -279,19 +202,21 @@ impl MixerView {
                     .on_click(cx.listener(|view, _, _, cx| view.fix_routing_overlap(cx))),
             );
         }
-        actions = actions.child(
-            button(
-                "rt-diag-autosep",
-                Some(SPARKLES),
-                if self.separating_apps {
-                    "Separating…"
-                } else {
-                    "Auto-Separate Apps"
-                },
-                p,
-            )
-            .on_click(cx.listener(|view, _, _, cx| view.auto_separate_running_apps(cx))),
-        );
+        if !self.state.master.voicemeeter_mode {
+            actions = actions.child(
+                button(
+                    "rt-diag-autosep",
+                    Some(SPARKLES),
+                    if self.separating_apps {
+                        "Separating…"
+                    } else {
+                        "Auto-Separate Apps"
+                    },
+                    p,
+                )
+                .on_click(cx.listener(|view, _, _, cx| view.auto_separate_running_apps(cx))),
+            );
+        }
 
         Some(
             div()

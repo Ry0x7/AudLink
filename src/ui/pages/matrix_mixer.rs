@@ -22,7 +22,7 @@ use crate::ui::components::controls::{
     drag_badge_view, icon_button, segmented_compact, text_input, DragChannel, DragMixColumn,
     TextFieldId, ViewAction,
 };
-use crate::ui::components::live_meters::{CapsuleKey, MeterSource, PeakBadgeVariant};
+use crate::ui::components::live_meters::{CapsuleKey, MeterSource};
 use crate::ui::design::icons::{
     icon, BROADCAST, CHEVRON_DOWN, CHEVRON_LEFT, CHEVRON_RIGHT, GRIP_VERTICAL, HEADPHONES,
     IEM_EARPHONE, MORE, PLUS, RECORD_DOT, SLIDERS, STOP_SQUARE, VOLUME, VOLUME_MUTED, WAVEFORM,
@@ -31,7 +31,9 @@ use crate::ui::design::icons::{
 use crate::ui::design::theme::{alpha, parse_hex_color, Palette};
 use crate::ui::design::tokens::{RADIUS_CARD, RADIUS_PILL};
 use crate::ui::design::typography::{tabular_nums, MONO_FONT_FAMILY};
-use crate::ui::model::{device_display_name, format_db, format_duration_ms, gain_db_to_ratio};
+use crate::ui::model::{
+    device_display_name, format_db, format_duration_ms, gain_db_to_ratio, source_display_name,
+};
 use crate::ui::overlays::popovers::{MatrixMixTarget, PopoverKind};
 use crate::ui::pages::channel_card::fx_active;
 use crate::ui::state::{clamp_scroll_y, set_scroll_x, shift_scroll_x, MixerView};
@@ -173,24 +175,25 @@ fn tile(id: impl Into<ElementId>, p: &Palette) -> Stateful<Div> {
         .bg(p.bg_surface)
 }
 
-/// 36px top-bar pill (`bg_surface` with subtle border). Callers using `.on_click` attach their own
-/// `on_mouse_down(stop_propagation)`; `Self::popover_opener` callers leave mouse-down single-bound.
+/// 34px calm top-bar pill (`bg_surface` with soft tonal hairline). Callers using `.on_click`
+/// attach their own `on_mouse_down(stop_propagation)`; `Self::popover_opener` callers leave
+/// mouse-down single-bound.
 fn bar_pill(id: &'static str, p: &Palette) -> Stateful<Div> {
     div()
         .id(id)
         .flex_none()
-        .h(px(36.0))
-        .px(px(14.0))
+        .h(px(34.0))
+        .px(px(13.0))
         .flex()
         .items_center()
-        .gap(px(8.0))
+        .gap(px(7.0))
         .rounded(px(RADIUS_PILL))
         .bg(p.bg_surface)
         .border_1()
         .border_color(p.border_subtle)
-        .text_size(px(13.0))
+        .text_size(px(12.5))
         .cursor_pointer()
-        .hover(|s| s.bg(p.bg_hover).border_color(p.border_default))
+        .hover(|s| s.bg(p.bg_hover))
 }
 
 /// 18px glyph button with a 28px hit target (no pre-attached `on_mouse_down` so
@@ -805,12 +808,12 @@ impl MixerView {
             div()
                 .id("mx-dual-out-wrap")
                 .flex_none()
-                .h(px(36.0))
-                .pl(px(12.0))
-                .pr(px(6.0))
+                .h(px(34.0))
+                .pl(px(11.0))
+                .pr(px(5.0))
                 .flex()
                 .items_center()
-                .gap(px(8.0))
+                .gap(px(7.0))
                 .rounded(px(RADIUS_PILL))
                 .bg(p.bg_surface)
                 .border_1()
@@ -862,15 +865,13 @@ impl MixerView {
 
         let spectrum_pill = div()
             .flex_none()
-            .w(px(120.0))
-            .h(px(36.0))
+            .w(px(112.0))
+            .h(px(34.0))
             .px(px(10.0))
             .flex()
             .items_center()
             .rounded(px(RADIUS_PILL))
-            .bg(p.bg_inset)
-            .border_1()
-            .border_color(p.border_subtle)
+            .bg(alpha(p.bg_inset, 0.72))
             .overflow_hidden()
             .child(self.meter_cache.master_spectrum_matrix.clone());
 
@@ -923,7 +924,7 @@ impl MixerView {
         let fx_on = fx_active(ch);
         let col = MixColumn::My;
 
-        let pro = self.is_pro();
+        let source_caption = source_display_name(&ch.source, &self.devices);
         let renaming = self.focused_field == Some(TextFieldId::ChannelRename(id))
             && !matches!(self.popover, Some((PopoverKind::ChannelMenu(_), _)));
         let ch_name = ch.name.clone();
@@ -994,7 +995,7 @@ impl MixerView {
             p,
         );
         if all_muted {
-            mute_btn = mute_btn.border_1().border_color(p.muted_border);
+            mute_btn = mute_btn.bg(alpha(p.danger, 0.16));
         }
         if has_routes {
             mute_btn = mute_btn
@@ -1005,6 +1006,8 @@ impl MixerView {
         }
 
         tile(eid("mx-ch", ch, col), p)
+            .relative()
+            .overflow_hidden()
             .w_full()
             .h(px(ROW_H))
             .pl(px(6.0))
@@ -1014,9 +1017,20 @@ impl MixerView {
             .gap(px(6.0))
             .border_1()
             .border_color(if selected {
-                alpha(p.accent, 0.72)
+                alpha(p.accent, 0.42)
             } else {
                 gpui::transparent_black()
+            })
+            .when(selected, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left_0()
+                        .w(px(2.5))
+                        .bg(p.accent),
+                )
             })
             .cursor_grab()
             .on_click(cx.listener(move |view, _, _, cx| view.select_channel(id, cx)))
@@ -1044,72 +1058,37 @@ impl MixerView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .opacity(0.45)
+                    .opacity(0.35)
                     .child(icon(GRIP_VERTICAL, 12.0, p.text_muted)),
             )
             .child(Self::popover_opener(
                 div()
                     .id(eid("mx-src", ch, col))
                     .flex_none()
-                    .size(px(42.0))
+                    .size(px(40.0))
                     .rounded(px(8.0))
                     .cursor_pointer()
-                    .child(channel_avatar(ch, 42.0, p)),
+                    .child(channel_avatar(ch, 40.0, p)),
                 PopoverKind::ChannelSource(id),
                 cx,
             ))
             .child(
                 div()
                     .flex_none()
-                    .w(px(94.0))
+                    .w(px(96.0))
                     .ml(px(2.0))
                     .flex()
                     .flex_col()
-                    .gap(px(2.0))
+                    .gap(px(1.0))
                     .child(name_row)
-                    .when(pro, |d| {
-                        d.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(4.0))
-                                .child(self.meter_cache.live_peak_badge(
-                                    id,
-                                    PeakBadgeVariant::MatrixRow,
-                                    cx,
-                                ))
-                                .child(
-                                    div()
-                                        .id(eid("mx-phase", ch, col))
-                                        .px(px(4.0))
-                                        .h(px(15.0))
-                                        .flex()
-                                        .items_center()
-                                        .rounded(px(4.0))
-                                        .bg(if ch.phase_invert {
-                                            alpha(p.danger, 0.24)
-                                        } else {
-                                            p.bg_inset
-                                        })
-                                        .text_size(px(9.5))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(if ch.phase_invert {
-                                            p.danger
-                                        } else {
-                                            p.text_muted
-                                        })
-                                        .cursor_pointer()
-                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                            cx.stop_propagation()
-                                        })
-                                        .on_click(cx.listener(move |view, _, _, cx| {
-                                            view.select_channel(id, cx);
-                                            view.toggle_channel_phase(id, cx);
-                                        }))
-                                        .child("Ø"),
-                                ),
-                        )
-                    }),
+                    .child(
+                        div()
+                            .w_full()
+                            .truncate()
+                            .text_size(px(10.5))
+                            .text_color(p.text_muted)
+                            .child(source_caption),
+                    ),
             )
             .child(mute_btn)
             .child(self.meter_cache.live_capsule_fader(
@@ -1315,7 +1294,7 @@ impl MixerView {
             .rounded(px(5.0))
             .cursor_pointer()
             .hover(|s| s.bg(p.bg_hover))
-            .when(master_muted, |d| d.border_1().border_color(p.muted_border))
+            .when(master_muted, |d| d.bg(alpha(p.danger, 0.16)))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(move |view, _, _, cx| view.toggle_mix_header_mute(col_id, cx)))
             .child(icon(
@@ -1400,8 +1379,8 @@ impl MixerView {
                         .bottom_0()
                         .left_0()
                         .right_0()
-                        .h(px(3.0))
-                        .bg(p.success),
+                        .h(px(2.0))
+                        .bg(alpha(p.success, 0.85)),
                 )
             })
     }
@@ -1430,11 +1409,14 @@ impl MixerView {
         if cell == MatrixCell::Unrouted {
             return base
                 .justify_center()
-                .bg(p.bg_inset)
+                .bg(alpha(p.bg_surface, 0.42))
                 .border_1()
                 .border_color(p.border_subtle)
                 .cursor_pointer()
-                .hover(|s| s.bg(p.bg_hover).border_color(p.border_default))
+                .hover(|s| {
+                    s.bg(alpha(p.bg_surface, 0.80))
+                        .border_color(p.border_default)
+                })
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(move |view, _, _, cx| {
                     view.set_channel_mix_routed(id, col_id, true, cx);
@@ -1444,12 +1426,12 @@ impl MixerView {
                         .flex()
                         .items_center()
                         .gap(px(6.0))
-                        .opacity(0.42)
-                        .group_hover(group, |s| s.opacity(1.0))
-                        .text_size(px(12.5))
+                        .opacity(0.28)
+                        .group_hover(group, |s| s.opacity(0.95))
+                        .text_size(px(12.0))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(p.text_secondary)
-                        .child(icon(PLUS, 13.0, p.text_secondary))
+                        .child(icon(PLUS, 12.5, p.text_secondary))
                         .child("Route"),
                 );
         }
@@ -1461,7 +1443,7 @@ impl MixerView {
             if muted { p.danger } else { p.text_secondary },
             p,
         )
-        .when(muted, |d| d.border_1().border_color(p.muted_border))
+        .when(muted, |d| d.bg(alpha(p.danger, 0.16)))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(cx.listener(move |view, _, _, cx| {
             view.toggle_channel_mix_mute(id, col_id, cx);
@@ -1477,8 +1459,8 @@ impl MixerView {
             .items_center()
             .justify_center()
             .rounded(px(RADIUS_PILL))
-            .opacity(0.32)
-            .group_hover(group, |s| s.opacity(1.0))
+            .opacity(0.22)
+            .group_hover(group, |s| s.opacity(0.95))
             .cursor_pointer()
             .hover(|s| s.bg(p.bg_hover))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -1487,7 +1469,7 @@ impl MixerView {
             }))
             .child(icon(WIN_CLOSE, 11.0, p.text_muted));
 
-        base.when(muted, |d| d.bg(p.muted_surface))
+        base.when(muted, |d| d.bg(alpha(p.danger, 0.10)))
             .on_click(cx.listener(move |view, _, _, cx| view.select_channel(id, cx)))
             .child(mute_btn)
             .child(
@@ -1511,14 +1493,10 @@ impl MixerView {
                         .w(px(54.0))
                         .whitespace_nowrap()
                         .text_right()
-                        .text_size(px(11.0))
+                        .text_size(px(10.5))
                         .font_family(MONO_FONT_FAMILY)
                         .font_features(tabular_nums())
-                        .text_color(if muted {
-                            p.text_muted
-                        } else {
-                            p.text_secondary
-                        })
+                        .text_color(p.text_muted)
                         .child(format_db(gain)),
                 )
             })

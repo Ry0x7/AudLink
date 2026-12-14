@@ -297,10 +297,20 @@ pub fn save_mixer_state(path: &Path, state: &PersistedState) -> Result<()> {
     write_json_atomic(path, state)
 }
 
-/// Best-effort synchronous save of the live service state.
+/// Best-effort synchronous save of the live service state (`state.json`) and its matching
+/// active workspace sidecar (`workspace_wavelink.json` or `workspace_voicemeeter.json`).
 pub fn flush_mixer_state(service: &MixerService, path: &Path) {
-    if let Err(err) = save_mixer_state(path, &PersistedState::capture(service)) {
+    let captured = PersistedState::capture(service);
+    if let Err(err) = save_mixer_state(path, &captured) {
         warn!("could not save mixer state: {err}");
+    }
+    let workspace = if captured.mixer.master.voicemeeter_mode {
+        MixerWorkspace::Voicemeeter
+    } else {
+        MixerWorkspace::WaveLink
+    };
+    if let Err(err) = save_workspace_snapshot(path, workspace, &captured.mixer.to_snapshot()) {
+        warn!("could not save active workspace snapshot: {err}");
     }
 }
 

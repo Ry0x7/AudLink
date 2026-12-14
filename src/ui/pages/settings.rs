@@ -10,7 +10,9 @@ use gpui::{
 use crate::domain::models::{AudioDirection, DualOutputMode};
 use crate::plugins::default_scan_dirs;
 use crate::system::hotkeys::format_hotkey_label;
-use crate::system::settings::{AccentColor, HotkeyAction, MixerLayout, ThemeId, THEME_GROUPS};
+use crate::system::settings::{
+    AccentColor, HotkeyAction, PotatoAppsDisplay, ThemeId, THEME_GROUPS,
+};
 use crate::system::state_store::{default_state_path, flush_mixer_state};
 use crate::system::updater::{
     check_for_update, current_install_mode, download_and_apply_update, UpdateCheckOutcome,
@@ -295,19 +297,27 @@ impl MixerView {
             || self.draft_buffer_frames != self.state.engine.buffer_frames
             || self.draft_exclusive_mode != self.state.engine.exclusive_mode;
 
+        let vm = self.state.master.voicemeeter_mode;
         let outputs = self.devices_in(AudioDirection::Output);
-        let secondary_id = self
-            .state
-            .master
-            .a2
-            .output_device_id
-            .as_deref()
-            .filter(|id| !id.trim().is_empty())
-            .or_else(|| {
-                s.secondary_speakers_device_id
-                    .as_deref()
-                    .filter(|id| !id.trim().is_empty())
-            });
+        // Strictly scoped to Wave Link's Secondary Speakers preference so Potato's independent
+        // A2 hardware bus never bleeds into Wave Link Settings.
+        let secondary_id = if !vm && self.state.master.dual_output_mirror_audition {
+            self.state
+                .master
+                .a2
+                .output_device_id
+                .as_deref()
+                .filter(|id| !id.trim().is_empty())
+                .or_else(|| {
+                    s.secondary_speakers_device_id
+                        .as_deref()
+                        .filter(|id| !id.trim().is_empty())
+                })
+        } else {
+            s.secondary_speakers_device_id
+                .as_deref()
+                .filter(|id| !id.trim().is_empty())
+        };
         let secondary_configured = secondary_id.is_some();
         let secondary_connected = secondary_id.is_some_and(|id| outputs.iter().any(|d| d.id == id));
         let secondary_active = self.has_secondary_speakers();
@@ -503,95 +513,78 @@ impl MixerView {
                 ),
                 &p,
             ))
-            .child(setting_row(
-                "Auto-separate running apps on launch",
-                "Automatically assigns active audio apps (Discord, Spotify, Browser, Games) to separate mixer channels when AudLink starts",
-                switch(
-                    "set-auto-sep-launch",
-                    s.auto_separate_apps_on_launch,
-                    p.accent,
-                    &p,
-                    cx,
-                    |view, cx| {
-                        view.set_auto_separate_apps_on_launch(
-                            !view.settings.auto_separate_apps_on_launch,
-                            cx,
-                        )
-                    },
-                ),
-                &p,
-            ))
-            .child(setting_row(
-                "Voicemeeter Potato Workspace",
-                "Switches to an isolated Voicemeeter Potato console (A1-A5 / B1-B3) without affecting your Wave Link setup",
-                switch(
-                    "set-voicemeeter-mode",
-                    self.state.master.voicemeeter_mode,
-                    p.accent,
-                    &p,
-                    cx,
-                    |view, cx| {
-                        if view.state.master.voicemeeter_mode {
-                            view.switch_to_wavelink_workspace(cx);
-                        } else {
-                            view.switch_to_voicemeeter_workspace(cx);
-                        }
-                    },
-                ),
-                &p,
-            ))
-            .child(div().h(px(1.0)).w_full().bg(p.bg_subtle))
-            .child(setting_row(
-                "Secondary Speakers (Dual Physical Output)",
-                if secondary_active {
-                    format!(
-                        "Mirrors {primary_label} onto a second physical output; switch below, via Ctrl+Shift+O, or in the Mixer"
-                    )
-                } else if secondary_configured && !self.state.master.dual_output_mirror_audition {
-                    format!(
-                        "Dual-output mirroring is paused via API (A2 is independent); pick a device here to re-enable mirroring for {primary_label}"
-                    )
-                } else if secondary_configured && !secondary_connected {
-                    "Selected output is currently disconnected; reconnect it or pick another second physical output (or Disabled)".to_owned()
-                } else if secondary_configured {
-                    format!(
-                        "Matches {primary_label}'s current output device; pick a different second physical output (or Disabled) to mirror {primary_label}"
-                    )
-                } else {
-                    format!(
-                        "Optional second physical speaker/headset to mirror {primary_label} with instant 1-click switching (Ctrl+Shift+O)"
-                    )
-                },
-                secondary_picker,
-                &p,
-            ))
-            .when(secondary_active, |d| {
-                let desc = format!(
-                    "Live physical output routing for {primary_label} ({primary_label}, {secondary_short}, or Both)"
-                );
+            .when(!vm, |d| {
                 d.child(setting_row(
-                    "Active Listening Output",
-                    desc,
-                    segmented(
-                        "set-dual-output-mode",
-                        vec![
-                            (
-                                primary_label.clone().into(),
-                                dual_mode == DualOutputMode::Primary,
-                                out_primary,
-                            ),
-                            (
-                                secondary_short.into(),
-                                dual_mode == DualOutputMode::Secondary,
-                                out_secondary,
-                            ),
-                            ("Both".into(), dual_mode == DualOutputMode::Both, out_both),
-                        ],
+                    "Auto-separate running apps on launch",
+                    "Automatically assigns active audio apps (Discord, Spotify, Browser, Games) to separate Wave Link channels when AudLink starts",
+                    switch(
+                        "set-auto-sep-launch",
+                        s.auto_separate_apps_on_launch,
+                        p.accent,
                         &p,
                         cx,
+                        |view, cx| {
+                            view.set_auto_separate_apps_on_launch(
+                                !view.settings.auto_separate_apps_on_launch,
+                                cx,
+                            )
+                        },
                     ),
                     &p,
                 ))
+                .child(div().h(px(1.0)).w_full().bg(p.bg_subtle))
+                .child(setting_row(
+                    "Secondary Speakers (Dual Physical Output)",
+                    if secondary_active {
+                        format!(
+                            "Mirrors {primary_label} onto a second physical output; switch below, via Ctrl+Shift+O, or in the Mixer"
+                        )
+                    } else if secondary_configured && !self.state.master.dual_output_mirror_audition {
+                        format!(
+                            "Dual-output mirroring is paused via API (A2 is independent); pick a device here to re-enable mirroring for {primary_label}"
+                        )
+                    } else if secondary_configured && !secondary_connected {
+                        "Selected output is currently disconnected; reconnect it or pick another second physical output (or Disabled)".to_owned()
+                    } else if secondary_configured {
+                        format!(
+                            "Matches {primary_label}'s current output device; pick a different second physical output (or Disabled) to mirror {primary_label}"
+                        )
+                    } else {
+                        format!(
+                            "Optional second physical speaker/headset to mirror {primary_label} with instant 1-click switching (Ctrl+Shift+O)"
+                        )
+                    },
+                    secondary_picker,
+                    &p,
+                ))
+                .when(secondary_active, |d| {
+                    let desc = format!(
+                        "Live physical output routing for {primary_label} ({primary_label}, {secondary_short}, or Both)"
+                    );
+                    d.child(setting_row(
+                        "Active Listening Output",
+                        desc,
+                        segmented(
+                            "set-dual-output-mode",
+                            vec![
+                                (
+                                    primary_label.clone().into(),
+                                    dual_mode == DualOutputMode::Primary,
+                                    out_primary,
+                                ),
+                                (
+                                    secondary_short.into(),
+                                    dual_mode == DualOutputMode::Secondary,
+                                    out_secondary,
+                                ),
+                                ("Both".into(), dual_mode == DualOutputMode::Both, out_both),
+                            ],
+                            &p,
+                            cx,
+                        ),
+                        &p,
+                    ))
+                })
             });
 
         // 3. VST Plugin Scan Folders
@@ -1190,9 +1183,13 @@ impl MixerView {
             },
         );
 
-        let layout = s.effective_mixer_layout();
-        let layout_act =
-            |l: MixerLayout| -> ViewAction { Rc::new(move |v, cx| v.set_mixer_layout(l, cx)) };
+        let to_wavelink: ViewAction = Rc::new(|v, cx| v.switch_to_wavelink_workspace(cx));
+        let to_potato: ViewAction = Rc::new(|v, cx| v.switch_to_voicemeeter_workspace(cx));
+        let apps_display = s.potato_apps_display;
+        let to_inline_apps: ViewAction =
+            Rc::new(|v, cx| v.set_potato_apps_display(PotatoAppsDisplay::InlineBay, cx));
+        let to_compact_apps: ViewAction =
+            Rc::new(|v, cx| v.set_potato_apps_display(PotatoAppsDisplay::CompactPill, cx));
 
         let appearance_card = settings_group("Appearance & Workspace", &p)
             .child(theme_gallery)
@@ -1205,46 +1202,35 @@ impl MixerView {
             ))
             .child(div().h(px(1.0)).w_full().bg(p.bg_subtle))
             .child(setting_row(
-                "Mixer Look",
-                "Wave Link shows every channel against every mix in one routing grid; Console uses tactile hardware channel strips",
+                "Workspace Mode",
+                "Wave Link is a calm borderless routing matrix; Potato is an isolated 6-strip studio console with A1-A5 / B1-B3 buses",
                 segmented(
                     "set-mixer-layout",
                     vec![
-                        (
-                            "Wave Link".into(),
-                            layout == MixerLayout::Matrix,
-                            layout_act(MixerLayout::Matrix),
-                        ),
-                        (
-                            "Console".into(),
-                            layout != MixerLayout::Matrix,
-                            Rc::new(|v, cx| {
-                                let target = v.settings.last_console_layout();
-                                v.set_mixer_layout(target, cx);
-                            }),
-                        ),
+                        ("Wave Link".into(), !vm, to_wavelink),
+                        ("Potato".into(), vm, to_potato),
                     ],
                     &p,
                     cx,
                 ),
                 &p,
             ))
-            .when(layout != MixerLayout::Matrix, |d| {
+            .when(vm, |d| {
                 d.child(setting_row(
-                    "Console Strip Orientation",
-                    "Vertical puts input strips side-by-side with a right Master Rack; Horizontal stacks slim rows above a Master Bar",
+                    "Virtual Strip Apps Display",
+                    "Show per-app volume sliders inline in each Virtual strip, or use a compact Apps pill that opens the Apps Modal",
                     segmented(
-                        "set-console-orient",
+                        "set-potato-apps-display",
                         vec![
                             (
-                                "Vertical".into(),
-                                layout == MixerLayout::Vertical,
-                                layout_act(MixerLayout::Vertical),
+                                "Inline Bay".into(),
+                                apps_display == PotatoAppsDisplay::InlineBay,
+                                to_inline_apps,
                             ),
                             (
-                                "Horizontal".into(),
-                                layout == MixerLayout::Horizontal,
-                                layout_act(MixerLayout::Horizontal),
+                                "Compact Pill".into(),
+                                apps_display == PotatoAppsDisplay::CompactPill,
+                                to_compact_apps,
                             ),
                         ],
                         &p,
@@ -1288,7 +1274,7 @@ impl MixerView {
         let mut card = settings_group("Migration & Voicemeeter Import", p)
             .child(setting_row(
                 "Voicemeeter Potato Preset (A1-A5 / B1-B3)",
-                "Loads 7 console strips + A1-A5 hardware & B1-B3 virtual buses in Pro Console mode; backs up your current mix first",
+                "Loads 6 console strips (3 Hardware + 3 Virtual) + A1-A5 hardware & B1-B3 virtual buses; backs up your current mix first",
                 button(
                     "set-vm-potato",
                     Some(SLIDERS),

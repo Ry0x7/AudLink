@@ -11,10 +11,10 @@ use tokio::sync::watch;
 use uuid::Uuid;
 
 use crate::domain::models::{
-    AudioAppInfo, AudioDeviceInfo, AudioDirection, AudioEngineConfig, AudioEngineStatus, ChannelId,
-    ChannelKind, EndpointAppSession, MeterSnapshot, MixerState, OutputBus, RecorderStatus,
-    RecordingSource, SoundPad, WavBitDepth, DEFAULT_BUFFER_FRAMES, DEFAULT_SAMPLE_RATE,
-    MAX_CHANNELS,
+    AudioAppInfo, AudioDeviceInfo, AudioDirection, AudioEngineConfig, AudioEngineStatus,
+    AudioSource, ChannelId, ChannelKind, EndpointAppSession, MeterSnapshot, MixerState, OutputBus,
+    RecorderStatus, RecordingSource, SoundPad, WavBitDepth, DEFAULT_BUFFER_FRAMES,
+    DEFAULT_SAMPLE_RATE, MAX_CHANNELS,
 };
 use crate::domain::ports::AudioBackend;
 use crate::error::{AudLinkError, Result};
@@ -180,21 +180,44 @@ impl MockAudioBackend {
                 buf.resize(frames, 0.0);
             }
         }
+        let active_synth_count = inner.state.channels[..channel_count]
+            .iter()
+            .filter(|c| {
+                !matches!(c.source, AudioSource::None)
+                    || c.route_to_monitor
+                    || c.route_to_stream
+                    || c.custom_sends.iter().any(|s| s.routed)
+            })
+            .count()
+            .max(1);
+        // Scale per-channel mock synth headroom by 1 / sqrt(active_channels) so single-channel
+        // tests stay lively (~ -10 dBFS) while 4-6 routed strips summing onto B1/Stream never
+        // falsely red-clip at unity gain.
+        let amp_base = (0.36 / (active_synth_count as f64).sqrt()).clamp(0.12, 0.36);
+
         for idx in 0..channel_count {
-            let kind = inner.state.channels[idx].kind;
+            let ch = &inner.state.channels[idx];
+            let has_any_route = ch.route_to_monitor
+                || ch.route_to_stream
+                || ch.custom_sends.iter().any(|s| s.routed);
+            let (synth_l, synth_r) = (
+                &mut inner.channels_synthesized[idx][..frames],
+                &mut inner.channels_synthesized_r[idx][..frames],
+            );
+            if matches!(ch.source, AudioSource::None) && !has_any_route {
+                synth_l.fill(0.0);
+                synth_r.fill(0.0);
+                continue;
+            }
+            let kind = ch.kind;
             let base = kind_freq(kind);
             let phase_step = 2.0 * std::f64::consts::PI * base / sr;
             let phase_step_r = phase_step * 1.003;
             let mut phase = inner.phases[idx];
             let mut phase_r = inner.phases[idx] + 0.35;
-            let (synth_l, synth_r) = (
-                &mut inner.channels_synthesized[idx][..frames],
-                &mut inner.channels_synthesized_r[idx][..frames],
-            );
             for j in 0..frames {
-                // Slow deterministic amplitude wobble so meters visibly move.
                 let t = (inner.sample_count + j as u64) as f64 / sr;
-                let amp = 0.42 * (0.8 + 0.2 * (2.0 * std::f64::consts::PI * 0.7 * t).sin());
+                let amp = amp_base * (0.8 + 0.2 * (2.0 * std::f64::consts::PI * 0.7 * t).sin());
                 let l = amp * (phase.sin() + 0.3 * (2.0 * phase).sin() + 0.1 * (3.0 * phase).sin());
                 let r = amp
                     * (phase_r.sin() + 0.3 * (2.0 * phase_r).sin() + 0.1 * (3.0 * phase_r).sin());
@@ -902,5 +925,59 @@ mod tests {
         let spotify = after.iter().find(|s| s.pid == 4_200).unwrap();
         assert!((spotify.volume - 0.65).abs() < 1e-6);
         assert!(spotify.muted);
+    }
+
+    #[test]
+    fn potato_preset_mock_meters_stay_below_clip_and_keep_unassigned_channels_silent() {
+        let backend = MockAudioBackend::new();
+        let devices = backend.list_devices().unwrap();
+        let state = MixerState::voicemeeter_potato_preset(&devices);
+        backend
+            .start(&AudioEngineConfig::default(), &state)
+            .unwrap();
+
+        let mut max_b1_peak = f32::NEG_INFINITY;
+        let mut any_b1_clip = false;
+        let mut last_snap = None;
+        for _ in 0..40 {
+            let (_, _, snap) = backend.render_block_deterministic(256);
+            max_b1_peak = max_b1_peak
+                .max(snap.stream_master.peak_left_db)
+                .max(snap.stream_master.peak_right_db);
+            any_b1_clip |= snap.stream_master.clipping;
+            last_snap = Some(snap);
+        }
+        backend.stop().unwrap();
+
+        assert!(
+            !any_b1_clip && max_b1_peak < -1.0,
+            "default Potato mock B1 mix must stay cleanly below clip (got max {max_b1_peak:.1} dB, clipping={any_b1_clip})"
+        );
+        let snap = last_snap.unwrap();
+        for ch in &state.channels {
+            let meter = snap
+                .channels
+                .iter()
+                .find(|m| m.channel_id == ch.id)
+                .expect("meter present for channel");
+            let has_route = ch.route_to_monitor
+                || ch.route_to_stream
+                || ch.custom_sends.iter().any(|s| s.routed);
+            if matches!(ch.source, AudioSource::None) && !has_route {
+                assert!(
+                    meter.reading.peak_left_db <= -55.0 && meter.reading.peak_right_db <= -55.0,
+                    "unassigned unrouted channel '{}' should stay silent in mock mode, got {:.1} dB",
+                    ch.name,
+                    meter.reading.peak_left_db
+                );
+            } else {
+                assert!(
+                    meter.reading.peak_left_db > -30.0 && !meter.reading.clipping,
+                    "active channel '{}' should have clean live level, got {:.1} dB",
+                    ch.name,
+                    meter.reading.peak_left_db
+                );
+            }
+        }
     }
 }

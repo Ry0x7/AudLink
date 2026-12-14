@@ -94,16 +94,42 @@ const KNOWN_APPS: &[(&str, &str)] = &[
     ("firefox", "Firefox"),
     ("brave", "Brave"),
     ("opera", "Opera"),
+    ("vivaldi", "Vivaldi"),
+    ("arc", "Arc"),
+    ("zen", "Zen Browser"),
+    ("waterfox", "Waterfox"),
+    ("librewolf", "LibreWolf"),
     ("spotify", "Spotify"),
+    ("applemusic", "Apple Music"),
+    ("tidal", "TIDAL"),
+    ("foobar2000", "foobar2000"),
     ("discord", "Discord"),
+    ("discorddevelopment", "Discord Dev"),
+    ("discordptb", "Discord PTB"),
+    ("discordcanary", "Discord Canary"),
+    ("ultraviewer_desktop", "UltraViewer"),
+    ("ultraviewer_service", "UltraViewer"),
+    ("chryypt-os", "Chryypt-OS"),
+    ("chryypt_os", "Chryypt-OS"),
+    ("chryypt-tauri", "Chryypt-OS"),
     ("valorant-win64-shipping", "Valorant"),
     ("valorant", "Valorant"),
     ("obs64", "OBS Studio"),
     ("steam", "Steam"),
+    ("steamwebhelper", "Steam"),
+    ("epicgameslauncher", "Epic Games"),
     ("ms-teams", "Microsoft Teams"),
     ("teams", "Microsoft Teams"),
     ("zoom", "Zoom"),
+    ("telegram", "Telegram"),
+    ("whatsapp", "WhatsApp"),
     ("vlc", "VLC"),
+    ("mpv", "mpv"),
+    ("potplayer64", "PotPlayer"),
+    ("potplayermini64", "PotPlayer"),
+    ("audacity", "Audacity"),
+    ("resolve", "DaVinci Resolve"),
+    ("code", "VS Code"),
     ("slack", "Slack"),
 ];
 
@@ -118,17 +144,57 @@ pub fn infer_kind_for_process(process_name: &str) -> ChannelKind {
     crate::domain::models::infer_channel_kind_for_app(process_name)
 }
 
-/// `spotify.exe` → `Spotify`; known brands get canonical names.
+/// Trailing executable qualifiers stripped when building clean display labels for unknown apps.
+const STRIP_PROCESS_SUFFIXES: &[&str] = &[
+    "-win64-shipping",
+    "_win64_shipping",
+    "-win32-shipping",
+    "_win32_shipping",
+    "_desktop",
+    "-desktop",
+    "_client",
+    "-client",
+    "_x64",
+    "-x64",
+    "_64",
+];
+
+/// `spotify.exe` → `Spotify`; known brands get canonical names and ugly executable suffixes
+/// (`_Desktop`, `-Win64-Shipping`, underscores) are cleaned into readable labels.
 pub fn display_name(process_name: &str) -> String {
     let stem = process_stem(process_name);
     if let Some((_, name)) = KNOWN_APPS.iter().find(|(k, _)| *k == stem) {
         return (*name).to_owned();
     }
     let trimmed = process_name.trim();
-    let base = trimmed
+    let mut base = trimmed
         .get(..trimmed.len().saturating_sub(4))
         .filter(|_| trimmed.to_ascii_lowercase().ends_with(".exe"))
         .unwrap_or(trimmed);
+    loop {
+        let lower_base = base.to_ascii_lowercase();
+        let Some(suffix) = STRIP_PROCESS_SUFFIXES
+            .iter()
+            .find(|suffix| lower_base.ends_with(**suffix) && base.len() > suffix.len())
+        else {
+            break;
+        };
+        base = &base[..base.len() - suffix.len()];
+    }
+    if base.contains('_') {
+        return base
+            .split('_')
+            .filter(|part| !part.is_empty())
+            .map(|part| {
+                let mut chars = part.chars();
+                match chars.next() {
+                    Some(first) => first.to_uppercase().chain(chars).collect::<String>(),
+                    None => String::new(),
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+    }
     let mut chars = base.chars();
     match chars.next() {
         Some(first) => first.to_uppercase().chain(chars).collect(),
@@ -1029,5 +1095,16 @@ mod tests {
         assert_eq!(out[3].display_name, "Chrome");
         assert!((out[3].volume - 0.4).abs() < 1e-6);
         assert!(out[3].muted);
+    }
+
+    #[test]
+    fn display_name_cleans_ugly_process_names_for_inline_app_strips() {
+        assert_eq!(display_name("DiscordDevelopment.exe"), "Discord Dev");
+        assert_eq!(display_name("DiscordPTB.exe"), "Discord PTB");
+        assert_eq!(display_name("DiscordCanary.exe"), "Discord Canary");
+        assert_eq!(display_name("UltraViewer_Desktop.exe"), "UltraViewer");
+        assert_eq!(display_name("Chryypt-OS.exe"), "Chryypt-OS");
+        assert_eq!(display_name("MyApp_Desktop_x64.exe"), "MyApp");
+        assert_eq!(display_name("SomeGame-Win64-Shipping.exe"), "SomeGame");
     }
 }
