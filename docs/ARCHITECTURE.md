@@ -74,7 +74,7 @@ AudLink/
 │   │   ├── app_icons.rs          # Real Win32 .exe icon extraction & 32x32 BGRA downsampling
 │   │   ├── hotkeys.rs            # Zero-polling Win32 RegisterHotKey global hotkey thread & GPUI VK mapper
 │   │   ├── realtime.rs           # MMCSS "Pro Audio" scheduling, Windows 11 EcoQoS opt-out & SSE FTZ/DAZ
-│   │   ├── settings.rs           # Atomic %LOCALAPPDATA%\AudLink\settings.json persistence (17 themes, 9 accents, workspace prefs)
+│   │   ├── settings.rs           # Atomic %LOCALAPPDATA%\AudLink\settings.json persistence (17 themes, 9 accents, workspace prefs, support prompt schedule)
 │   │   ├── single_instance.rs    # Named Win32 mutex + event activation guard bringing existing instance forward
 │   │   ├── startup.rs            # HKCU\Software\Microsoft\Windows\CurrentVersion\Run logon startup toggle
 │   │   ├── state_store.rs        # Event-driven debounced atomic persistence for state.json & isolated workspace snapshots
@@ -120,13 +120,14 @@ AudLink/
 │       │   ├── soundboard.rs     # Soundboard pad grid & live bus trigger controls
 │       │   ├── recorder.rs       # WAV Tape Recorder deck, wrapping Source Mix selector, live bus meters & recording library
 │       │   ├── routing.rs        # Mode-scoped Custom Mixes / Bus Routing (up to 8), Channel x Mix matrix, virtual driver status
-│       │   └── settings.rs       # Engine config, themes & accents, workspace-scoped audio & Potato Apps Display (UserSettings)
+│       │   └── settings.rs       # Engine config, themes & accents, workspace-scoped audio, Potato Apps Display & Support & About (UserSettings)
 │       └── overlays/             # Modal and floating layers
 │           ├── apps_modal.rs     # Priority-3 per-app volume/mute modal for Potato Virtual strips (Reset 100%, Unmute All, icons)
 │           ├── help_guide.rs     # ? / F1 Guide: feature cards + keyboard map
 │           ├── onboarding.rs     # 4-step Setup Wizard (Wave Link / Voicemeeter / Fresh, Dual-Output, Audiophile Mode, XLR Ch 1)
 │           ├── fx_sheet.rs       # Floating Sound FX sheet (Voice Presets, Easy FX / Advanced DSP, 2D Intellipan)
-│           ├── popovers.rs       # Anchored dropdowns, smart hardware/app tabbed source pickers & Sonner-style toasts
+│           ├── popovers.rs       # Anchored dropdowns, Support popover, smart hardware/app tabbed source pickers & Sonner-style toasts
+│           ├── support_banner.rs # Non-blocking 3-launch GitHub Sponsors + Ko-fi + version support card
 │           └── mini_mode.rs      # 1-click compact 400x560 hairline Mini Mode (hidden-by-default empty placeholders + reveal toggle)
 └── tests/
     ├── api_integration.rs        # End-to-end Axum HTTP, JSON persistence, apps/mixes & live WebSocket tests

@@ -18,7 +18,7 @@ A clear and concise description of what went wrong.
 What you expected to happen.
 
 ## Environment
-- **AudLink Version**: (e.g. `v0.2.3` or commit SHA)
+- **AudLink Version**: (e.g. `v0.2.4` or commit SHA)
 - **Windows Version**: (e.g. Windows 11 24H2)
 - **Audio Hardware / Interfaces**: (e.g. Focusrite Scarlett 2i2, IEMs, speakers)
 - **Plugins / Virtual Drivers Involved**: (if any — VST3/VST2/CLAP, Elgato Wave Link, AudLinkVAD)
