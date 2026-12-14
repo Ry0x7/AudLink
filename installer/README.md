@@ -6,11 +6,13 @@ itself (only the optional kernel driver does).
 ## Setup installer (recommended)
 
 Download **`AudLink-Setup-0.2.3-x64.exe`** from the
-[v0.2.3 release](https://github.com/Ry0x7/AudLink/releases/tag/v0.2.3) and run it.
+[v0.2.3 release](https://github.com/Ry0x7/AudLink/releases/tag/v0.2.3) (verified against `SHA256SUMS.txt` on the release) and run it.
 It installs per-user to `%LOCALAPPDATA%\Programs\AudLink` with no UAC prompt (the
 first page lets you pick an all-users install instead), creates Start Menu and
 optional Desktop shortcuts with the AudLink logo, registers an
 **Apps & Features** entry, and closes a running AudLink cleanly when upgrading.
+
+Once installed, you can optionally turn on **Settings → App Updates** (off by default) to check GitHub Releases once at launch, verify downloads against `SHA256SUMS.txt`, and upgrade silently in place. See the [AudLink website](https://audlink.chryypt.cv/) for quick downloads and feature highlights.
 
 ## Instant install from a checkout or the portable zip (no Inno Setup needed)
 

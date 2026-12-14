@@ -52,7 +52,7 @@
 
     <text x="74" y="38" fill="#F5F6F8" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="30" font-weight="600" letter-spacing="-0.03em">AudLink</text>
     <rect x="206" y="15" width="68" height="26" rx="13" fill="#181C26" stroke="#FFFFFF" stroke-opacity="0.1" stroke-width="1"/>
-    <text x="240" y="32.5" text-anchor="middle" fill="#9BA1AE" font-family="'JetBrains Mono', ui-monospace, monospace" font-size="13" font-weight="500">v0.1.0</text>
+    <text x="240" y="32.5" text-anchor="middle" fill="#9BA1AE" font-family="'JetBrains Mono', ui-monospace, monospace" font-size="13" font-weight="500">v0.2.3</text>
   </g>
 
   <!-- Eyebrow -->
@@ -66,13 +66,13 @@
   <text x="80" y="348" fill="#9BA1AE" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="64" font-weight="700" letter-spacing="-0.04em">Zero bloat.</text>
 
   <!-- Subcopy -->
-  <text x="80" y="402" fill="#9BA1AE" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="21" font-weight="400">Per-app virtual isolation, Focusrite XLR DSP, native</text>
-  <text x="80" y="432" fill="#9BA1AE" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="21" font-weight="400">VST3/VST2/CLAP hosting, and 3D/8D spatial audio.</text>
+  <text x="80" y="402" fill="#9BA1AE" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="21" font-weight="400">Wave Link &amp; Potato workspaces, per-app isolation,</text>
+  <text x="80" y="432" fill="#9BA1AE" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="21" font-weight="400">Anti-Feedback DSP, VST3/VST2/CLAP, and 3D/8D audio.</text>
 
   <!-- Telemetry Pills -->
   <g transform="translate(80, 484)">
     <rect x="0" y="0" width="146" height="56" rx="12" fill="#11141C" stroke="#FFFFFF" stroke-opacity="0.08"/>
-    <text x="16" y="24" fill="#F5F6F8" font-family="'JetBrains Mono', ui-monospace, monospace" font-size="17" font-weight="600">15.1 MB</text>
+    <text x="16" y="24" fill="#F5F6F8" font-family="'JetBrains Mono', ui-monospace, monospace" font-size="17" font-weight="600">18.0 MB</text>
     <text x="16" y="44" fill="#646B78" font-family="Inter, sans-serif" font-size="12" font-weight="500">Single Binary</text>
 
     <rect x="160" y="0" width="142" height="56" rx="12" fill="#11141C" stroke="#FFFFFF" stroke-opacity="0.08"/>

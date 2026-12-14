@@ -38,14 +38,14 @@ AudLink is organized with strict inward dependencies (see [docs/ARCHITECTURE.md]
 
 | Layer | Directory | Responsibility |
 | :--- | :--- | :--- |
-| Domain | `src/domain/` | Pure typed mixer, channel, bus, mix, DSP, plugin, soundboard, recorder models, edge validation, traits (`AudioBackend`, `ProfileRepository`), and `MixerService`. No UI, HTTP, or WASAPI crates. |
-| Real-Time DSP | `src/dsp/` | Zero-allocation RNNoise, HPF + 8-band EQ, De-Esser, 2D Intellipan, 3D/8D Spatializer, Gate, Compressor, Limiter, meters, and 32-band FFT spectrum. |
+| Domain | `src/domain/` | Pure typed mixer, channel, bus, mix, DSP, plugin, soundboard, recorder models, Voicemeeter/VST chain importers, edge validation, traits (`AudioBackend`, `ProfileRepository`), and `MixerService`. No UI, HTTP, or WASAPI crates. |
+| Real-Time DSP | `src/dsp/` | Zero-allocation RNNoise, Anti-Feedback AEC & notch destroyer, HPF + 8-band EQ, De-Esser, 2D Intellipan, 3D/8D Spatializer, Gate, Compressor, Limiter, meters, and 32-band FFT spectrum. |
 | Plugin Host | `src/plugins/` | Native Windows x64 VST3 / VST2 / CLAP scanner, non-blocking audio rack, and dedicated STA Win32 `HWND` editor thread. |
-| Audio Engine | `src/audio/` | Standalone Windows WASAPI engine (`PROCESS_LOOPBACK`, `AudioPolicyConfig` auto-isolation, multi-device capture/render, Soundboard, WAV recorder) + deterministic `MockAudioBackend`. |
-| Windows Shell | `src/system/` | Event-driven System Tray, Win32 global hotkeys (`RegisterHotKey`), `.exe` icon extraction, `HKCU\...\Run` startup, atomic `settings.json`. |
+| Audio Engine | `src/audio/` | Standalone Windows WASAPI engine (`PROCESS_LOOPBACK`, `AudioPolicyConfig` auto-isolation, multi-device capture/render, Soundboard, `16/24/32-bit float` WAV recorder) + deterministic `MockAudioBackend`. |
+| Windows Shell | `src/system/` | MMCSS `"Pro Audio"` scheduling & EcoQoS opt-out, event-driven System Tray, Win32 global hotkeys (`RegisterHotKey`), `.exe` icon extraction, single-instance guard, `HKCU\...\Run` startup, opt-in SHA-256 updater, atomic `settings.json` & `state.json`. |
 | Persistence | `src/storage/` | `InMemoryProfileRepository` and atomic `JsonFileProfileRepository`. |
 | Control API | `src/api/` | Embedded Tokio + Axum 0.8 REST & WebSocket server (`127.0.0.1:1824`). |
-| Desktop UI | `src/ui/` | Event-driven GPUI 0.3 studio console (zero idle spin). |
+| Desktop UI | `src/ui/` | Event-driven GPUI 0.3 studio console (`gpui-kit` + `gpui-design`, 17 themes, decoupled 60 Hz leaf meters, zero idle spin). |
 
 ### Non-Negotiable Rules
 
@@ -59,4 +59,4 @@ AudLink is organized with strict inward dependencies (see [docs/ARCHITECTURE.md]
 - [ ] Keep changes focused and minimal; avoid unrelated refactors.
 - [ ] Add or update unit/integration tests for behavioral changes.
 - [ ] Pass `cargo fmt --check`, `cargo clippy --all-targets -j 2 -- -D warnings`, and `cargo test -j 2 -- --test-threads=1`.
-- [ ] Update user-facing documentation (`README.md`, `docs/ARCHITECTURE.md`) when adding endpoints, shortcuts, or env vars.
+- [ ] Update user-facing documentation (`README.md`, `docs/ARCHITECTURE.md`) and website (`site/`) when adding endpoints, shortcuts, env vars, or user-visible features.

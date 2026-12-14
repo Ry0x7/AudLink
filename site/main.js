@@ -150,81 +150,222 @@ export function computeStageWeights(scrollProgress) {
   return { hero, spatial, finale, label };
 }
 
+/**
+ * Resolves Wave Link matrix cell state cleanly (mirrors `MatrixCell::resolve` in src/ui/pages/matrix_mixer.rs).
+ */
+export function resolveMatrixCellState(routed, muted) {
+  if (!routed) return "unrouted";
+  return muted ? "muted" : "active";
+}
+
+/**
+ * Formats recording elapsed seconds as zero-padded `MM:SS` for the Studio Dock WAV recorder.
+ */
+export function formatClockSec(totalSec) {
+  const safe = Number.isFinite(totalSec) && totalSec > 0 ? Math.floor(totalSec) : 0;
+  const mins = Math.floor(safe / 60);
+  const secs = safe % 60;
+  return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+}
+
 // ============================================================================
 // Interactive Console Data & Voice Presets
 // ============================================================================
+
+const MATRIX_MIXES = [
+  { id: "my", title: "My Mix", sub: "A1 · IEM / Headset", tag: "A1", muted: false },
+  { id: "stream", title: "Stream Mix", sub: "B1 · OBS / Twitch", tag: "B1", muted: false },
+  { id: "micfx", title: "MicFX", sub: "Custom · VB-Cable", tag: "C1", muted: false },
+];
 
 const INITIAL_CHANNELS = [
   {
     id: "mic",
     name: "Mic · Focusrite",
     source: "Ch 1 (XLR) · 48V",
-    badge: "XLR · DSP",
     icon: "mic",
-    gainDb: -1.8,
-    muted: false,
-    solo: false,
-    a1: true,
-    b1: true,
+    dspActive: true,
     baseEnergy: 0.66,
     phase: 0.4,
+    sends: {
+      my: { routed: false, muted: false, gainDb: -6.0 },
+      stream: { routed: true, muted: false, gainDb: -1.8 },
+      micfx: { routed: true, muted: false, gainDb: 0.0 },
+    },
   },
   {
     id: "spotify",
     name: "Spotify",
-    source: "Spotify.exe · Virtual",
-    badge: "Isolated",
+    source: "Spotify.exe · Process Loopback",
     icon: "music",
-    gainDb: -8.2,
-    muted: false,
-    solo: false,
-    a1: true,
-    b1: false,
+    dspActive: true,
     baseEnergy: 0.74,
     phase: 1.7,
+    sends: {
+      my: { routed: true, muted: false, gainDb: -8.2 },
+      stream: { routed: true, muted: true, gainDb: -12.0 },
+      micfx: { routed: false, muted: false, gainDb: 0.0 },
+    },
   },
   {
     id: "discord",
     name: "Discord",
-    source: "Discord.exe · Virtual",
-    badge: "Echo-Free",
+    source: "Discord.exe · Echo-Free",
     icon: "chat",
-    gainDb: -3.4,
-    muted: false,
-    solo: false,
-    a1: true,
-    b1: true,
+    dspActive: false,
     baseEnergy: 0.58,
     phase: 3.1,
+    sends: {
+      my: { routed: true, muted: false, gainDb: -3.4 },
+      stream: { routed: true, muted: false, gainDb: -4.0 },
+      micfx: { routed: false, muted: false, gainDb: 0.0 },
+    },
   },
   {
     id: "brave",
     name: "Brave",
-    source: "brave.exe · Virtual",
-    badge: "Isolated",
+    source: "brave.exe · Isolated",
     icon: "globe",
-    gainDb: -10.5,
-    muted: false,
-    solo: false,
-    a1: true,
-    b1: true,
+    dspActive: false,
     baseEnergy: 0.44,
     phase: 4.4,
+    sends: {
+      my: { routed: true, muted: false, gainDb: -10.5 },
+      stream: { routed: true, muted: false, gainDb: -10.5 },
+      micfx: { routed: false, muted: false, gainDb: 0.0 },
+    },
   },
   {
     id: "game",
     name: "Game",
-    source: "cs2.exe · Virtual",
-    badge: "Isolated",
+    source: "cs2.exe · Process Loopback",
     icon: "game",
-    gainDb: -5.2,
-    muted: false,
-    solo: false,
-    a1: true,
-    b1: true,
+    dspActive: true,
     baseEnergy: 0.78,
     phase: 5.5,
+    sends: {
+      my: { routed: true, muted: false, gainDb: -5.2 },
+      stream: { routed: true, muted: false, gainDb: -7.0 },
+      micfx: { routed: false, muted: false, gainDb: 0.0 },
+    },
   },
+];
+
+const POTATO_BUS_IDS = ["A1", "A2", "A3", "A4", "A5", "B1", "B2", "B3"];
+
+const INITIAL_POTATO_STRIPS = [
+  {
+    id: "mic",
+    kind: "hw",
+    name: "Mic XLR",
+    tag: "IN 1",
+    source: "Focusrite Ch 1",
+    gainDb: -1.5,
+    muted: false,
+    solo: false,
+    baseEnergy: 0.68,
+    phase: 0.4,
+    hwBadges: ["Ch 1 XLR", "48V", "AEC"],
+    buses: { A1: false, A2: false, A3: false, A4: false, A5: false, B1: true, B2: true, B3: false },
+    quickFx: { rnnoise: true, eq: true, deesser: true, antifb: true, comp: true, spatial: false },
+    appSessions: [],
+  },
+  {
+    id: "aux",
+    kind: "hw",
+    name: "Aux Line",
+    tag: "IN 2",
+    source: "USB DAC Line In",
+    gainDb: -6.0,
+    muted: false,
+    solo: false,
+    baseEnergy: 0.42,
+    phase: 1.3,
+    hwBadges: ["Stereo", "20ms Jitter"],
+    buses: { A1: true, A2: true, A3: false, A4: false, A5: false, B1: false, B2: false, B3: false },
+    quickFx: { rnnoise: false, eq: true, deesser: false, antifb: false, comp: false, spatial: false },
+    appSessions: [],
+  },
+  {
+    id: "headset",
+    kind: "hw",
+    name: "Chat Mic",
+    tag: "IN 3",
+    source: "Unassigned / Spare",
+    gainDb: -18.0,
+    muted: true,
+    solo: false,
+    baseEnergy: 0.16,
+    phase: 2.1,
+    hwBadges: ["Standby"],
+    buses: { A1: false, A2: false, A3: false, A4: false, A5: false, B1: false, B2: false, B3: false },
+    quickFx: { rnnoise: true, eq: false, deesser: false, antifb: false, comp: true, spatial: false },
+    appSessions: [],
+  },
+  {
+    id: "vaio",
+    kind: "virt",
+    name: "VAIO Main",
+    tag: "VAIO",
+    source: "Games + Browser",
+    gainDb: -4.5,
+    muted: false,
+    solo: false,
+    baseEnergy: 0.76,
+    phase: 3.1,
+    buses: { A1: true, A2: true, A3: false, A4: false, A5: false, B1: true, B2: false, B3: false },
+    quickFx: { rnnoise: false, eq: true, deesser: false, antifb: false, comp: false, spatial: true },
+    appSessions: [
+      { id: "cs2", name: "CS2", vol: 84, muted: false },
+      { id: "brave", name: "Brave", vol: 66, muted: false },
+    ],
+  },
+  {
+    id: "vaio_aux",
+    kind: "virt",
+    name: "VAIO Aux",
+    tag: "AUX",
+    source: "Music Media",
+    gainDb: -8.0,
+    muted: false,
+    solo: false,
+    baseEnergy: 0.72,
+    phase: 4.5,
+    buses: { A1: true, A2: true, A3: false, A4: false, A5: false, B1: false, B2: false, B3: false },
+    quickFx: { rnnoise: false, eq: true, deesser: false, antifb: false, comp: false, spatial: false },
+    appSessions: [
+      { id: "spotify", name: "Spotify", vol: 78, muted: false },
+      { id: "tidal", name: "TIDAL", vol: 90, muted: false },
+    ],
+  },
+  {
+    id: "vaio3",
+    kind: "virt",
+    name: "VAIO 3",
+    tag: "V3",
+    source: "Voice Comms",
+    gainDb: -2.2,
+    muted: false,
+    solo: false,
+    baseEnergy: 0.56,
+    phase: 5.5,
+    buses: { A1: true, A2: false, A3: false, A4: false, A5: false, B1: true, B2: false, B3: true },
+    quickFx: { rnnoise: false, eq: true, deesser: true, antifb: false, comp: true, spatial: false },
+    appSessions: [
+      { id: "discord", name: "Discord", vol: 92, muted: false },
+    ],
+  },
+];
+
+const INITIAL_POTATO_BUSES = [
+  { id: "A1", dev: "IEM DAC", muted: false, level: 0.25 },
+  { id: "A2", dev: "Speakers", muted: false, level: 0.2 },
+  { id: "A3", dev: "HDMI", muted: false, level: 0.02 },
+  { id: "A4", dev: "Aux Out", muted: false, level: 0.02 },
+  { id: "A5", dev: "Spare", muted: true, level: 0.01 },
+  { id: "B1", dev: "Stream", muted: false, level: 0.24 },
+  { id: "B2", dev: "MicFX", muted: false, level: 0.18 },
+  { id: "B3", dev: "VAIO 3", muted: false, level: 0.12 },
 ];
 
 const CHANNEL_ICONS = {
@@ -306,19 +447,47 @@ function initShowcase() {
     mouseX: 0,
     mouseY: 0,
     activeTab: "mixer",
+    workspace: "wavelink",
+    potatoAppsDisplay: "inline",
+    potatoDockOpen: true,
+    dockFftStyle: "bars",
+    dockBitDepth: "16",
+    dockRecording: false,
+    dockRecElapsedSec: 0,
+    dockRecAccum: 0,
+    selectedPotatoId: "mic",
+    padEnergy: 0,
     hearing: "my-mix",
     output: "iem",
     masterEnergy: 0.62,
+    matrixMixes: MATRIX_MIXES.map((m) => ({ ...m })),
     channels: INITIAL_CHANNELS.map((ch) => ({
       ...ch,
+      sends: {
+        my: { ...ch.sends.my },
+        stream: { ...ch.sends.stream },
+        micfx: { ...ch.sends.micfx },
+      },
       meterL: 0.25,
       meterR: 0.23,
       peakL: 0.3,
       peakR: 0.28,
     })),
+    potatoStrips: INITIAL_POTATO_STRIPS.map((s) => ({
+      ...s,
+      buses: { ...s.buses },
+      quickFx: { ...s.quickFx },
+      appSessions: s.appSessions.map((a) => ({ ...a })),
+      meterL: 0.25,
+      meterR: 0.24,
+      peakL: 0.3,
+      peakR: 0.29,
+    })),
+    potatoMasterBuses: INITIAL_POTATO_BUSES.map((b) => ({ ...b })),
     eqBands: VOICE_PRESETS.broadcast.map((b) => ({ ...b })),
     selectedBandIdx: 4,
     fftBins: new Float32Array(32).fill(0.24),
+    dockFftBins: new Float32Array(32).fill(0.22),
     spatial: {
       azimuth: 0.74, // radians (~+42 deg)
       distance: 0.72,
@@ -501,6 +670,7 @@ function initScrollProgressAndReveals(appState) {
 function initInstallAndCopy() {
   const tabs = document.querySelectorAll("[data-install-tab]");
   const panels = {
+    setup: document.getElementById("install-panel-setup"),
     zip: document.getElementById("install-panel-zip"),
     ps: document.getElementById("install-panel-ps"),
   };
@@ -568,17 +738,22 @@ function initInstallAndCopy() {
 
 function initStudioConsole(appState) {
   const frame = document.getElementById("console-frame");
-  const mixerGrid = document.getElementById("mixer-grid");
-  const layoutToggle = document.getElementById("layout-toggle");
+  const matrixGrid = document.getElementById("matrix-grid");
+  const potatoDesk = document.getElementById("potato-desk");
+  const workspaceToggle = document.getElementById("workspace-toggle");
+  const potatoBarControls = document.getElementById("potato-bar-controls");
+  const potatoDock = document.getElementById("potato-studio-dock");
+  const potatoDockToggle = document.getElementById("potato-dock-toggle");
   const eqCanvas = document.getElementById("eq-canvas");
+  const dockFftCanvas = document.getElementById("dock-fft-canvas");
   const radarCanvas = document.getElementById("radar-canvas");
   let userInputCallback = () => {};
 
-  if (!frame || !mixerGrid) {
+  if (!frame || !matrixGrid || !potatoDesk) {
     return { tick() {}, onUserInput() {} };
   }
 
-  // Theme Switcher (all 6 real AudLink themes)
+  // Theme Switcher (8 curated AudLink themes)
   document.querySelectorAll("#theme-pills [data-theme]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const theme = btn.dataset.theme;
@@ -593,6 +768,17 @@ function initStudioConsole(appState) {
   });
 
   // View Tabs (Mixer | 8-Band EQ + FFT | Spatial & 8D Radar)
+  const syncTopBarControls = () => {
+    const isMixer = appState.activeTab === "mixer";
+    const isPotato = appState.workspace === "potato";
+    if (workspaceToggle) {
+      workspaceToggle.style.visibility = isMixer ? "visible" : "hidden";
+    }
+    if (potatoBarControls) {
+      potatoBarControls.hidden = !(isMixer && isPotato);
+    }
+  };
+
   const setConsoleTab = (tabId) => {
     appState.activeTab = tabId;
     document.querySelectorAll("[data-console-tab]").forEach((btn) => {
@@ -607,9 +793,7 @@ function initStudioConsole(appState) {
       panel.hidden = !active;
       panel.classList.toggle("is-active", active);
     });
-    if (layoutToggle) {
-      layoutToggle.style.visibility = tabId === "mixer" ? "visible" : "hidden";
-    }
+    syncTopBarControls();
     userInputCallback();
   };
 
@@ -629,28 +813,60 @@ function initStudioConsole(appState) {
     });
   }
 
-  // Vertical | Horizontal Mixer Layout Toggle
-  document.querySelectorAll("[data-layout-mode]").forEach((btn) => {
+  // Dual-Workspace Switch (Wave Link Matrix | Voicemeeter Potato)
+  const setWorkspace = (mode) => {
+    appState.workspace = mode;
+    frame.dataset.workspace = mode;
+    document.querySelectorAll("[data-workspace-mode]").forEach((b) => {
+      const active = b.dataset.workspaceMode === mode;
+      b.classList.toggle("is-active", active);
+      b.setAttribute("aria-pressed", String(active));
+    });
+    const wlEl = document.getElementById("workspace-wavelink");
+    const potEl = document.getElementById("workspace-potato");
+    if (wlEl) wlEl.hidden = mode !== "wavelink";
+    if (potEl) potEl.hidden = mode !== "potato";
+    syncTopBarControls();
+    updateRouteSummary();
+    userInputCallback();
+  };
+
+  document.querySelectorAll("[data-workspace-mode]").forEach((btn) => {
+    btn.addEventListener("click", () => setWorkspace(btn.dataset.workspaceMode));
+  });
+
+  // Potato Apps Display Toggle (Inline | Compact) & Dock Collapse Toggle
+  document.querySelectorAll("[data-potato-apps]").forEach((btn) => {
     btn.addEventListener("click", () => {
-      const mode = btn.dataset.layoutMode;
-      frame.dataset.layout = mode;
-      document.querySelectorAll("[data-layout-mode]").forEach((b) => {
-        const active = b.dataset.layoutMode === mode;
+      appState.potatoAppsDisplay = btn.dataset.potatoApps;
+      document.querySelectorAll("[data-potato-apps]").forEach((b) => {
+        const active = b.dataset.potatoApps === appState.potatoAppsDisplay;
         b.classList.toggle("is-active", active);
         b.setAttribute("aria-pressed", String(active));
       });
-      syncAllChannelDom();
+      renderPotatoDesk();
       userInputCallback();
     });
   });
+
+  if (potatoDockToggle && potatoDock) {
+    potatoDockToggle.addEventListener("click", () => {
+      appState.potatoDockOpen = !appState.potatoDockOpen;
+      potatoDock.hidden = !appState.potatoDockOpen;
+      potatoDockToggle.classList.toggle("is-active", appState.potatoDockOpen);
+      potatoDockToggle.setAttribute("aria-pressed", String(appState.potatoDockOpen));
+      userInputCallback();
+    });
+  }
 
   // Hearing & Output Switches
   const updateRouteSummary = () => {
     const summaryEl = document.getElementById("master-route-summary");
     if (!summaryEl) return;
+    const wsLabel = appState.workspace === "potato" ? "POTATO" : "WAVE LINK";
     const outMap = { iem: "A1 · IEM", speakers: "A2 · SPEAKERS", both: "A1+A2 · DUAL" };
     const hearMap = { "my-mix": "MY MIX", stream: "STREAM", both: "MY MIX + STREAM" };
-    summaryEl.textContent = `${outMap[appState.output]} · ${hearMap[appState.hearing]}`;
+    summaryEl.textContent = `${wsLabel} · ${outMap[appState.output]} · ${hearMap[appState.hearing]}`;
   };
 
   document.querySelectorAll("[data-hearing]").forEach((btn) => {
@@ -679,190 +895,572 @@ function initStudioConsole(appState) {
     });
   });
 
-  // Build Interactive Channel Strips
-  const stripRefs = new Map();
-  mixerGrid.innerHTML = "";
-  appState.channels.forEach((ch) => {
-    const el = document.createElement("div");
-    el.className = "channel-strip";
-    el.innerHTML = `
-      <div class="channel-head">
+  // ==========================================================================
+  // Workspace 1: Wave Link Routing Matrix (Channels x Mixes + Capsule Faders)
+  // ==========================================================================
+  const matrixCellRefs = new Map();
+
+  function renderWaveLinkMatrix() {
+    matrixCellRefs.clear();
+    matrixGrid.innerHTML = "";
+
+    const headerRow = document.createElement("div");
+    headerRow.className = "matrix-header-row";
+    headerRow.innerHTML = `<div class="matrix-corner mono"><span>CHANNELS (5)</span><span>CAPSULE SEND</span></div>`;
+
+    appState.matrixMixes.forEach((mix) => {
+      const head = document.createElement("div");
+      head.className = "matrix-mix-head";
+      head.innerHTML = `
+        <div>
+          <span class="matrix-mix-title">${mix.title}</span>
+          <span class="matrix-mix-sub mono">${mix.sub}</span>
+        </div>
+        <div class="tile-actions-left">
+          <span class="matrix-mix-tag mono">${mix.tag}</span>
+          <button type="button" class="matrix-mix-mute-btn mono ${mix.muted ? "is-on" : ""}" aria-label="Mute ${mix.title}" aria-pressed="${mix.muted}">M</button>
+        </div>
+      `;
+      head.querySelector(".matrix-mix-mute-btn").addEventListener("click", () => {
+        mix.muted = !mix.muted;
+        renderWaveLinkMatrix();
+        userInputCallback();
+      });
+      headerRow.appendChild(head);
+    });
+    matrixGrid.appendChild(headerRow);
+
+    appState.channels.forEach((ch) => {
+      const row = document.createElement("div");
+      row.className = "matrix-row";
+
+      const chCell = document.createElement("div");
+      chCell.className = "matrix-ch-cell";
+      chCell.innerHTML = `
         <span class="channel-icon" aria-hidden="true">${CHANNEL_ICONS[ch.icon] || ""}</span>
         <div class="channel-meta">
           <span class="channel-name">${ch.name}</span>
           <span class="channel-source mono">${ch.source}</span>
         </div>
-      </div>
-      <div class="channel-badge-row">
-        <span class="iso-status mono"><span class="iso-status-dot"></span>${ch.badge}</span>
-        <span class="channel-db mono tabular" data-role="db"></span>
-      </div>
-      <div class="fader-stage">
-        <div
-          class="fader-track-wrap"
-          role="slider"
-          tabindex="0"
-          aria-label="${ch.name} volume fader"
-          aria-valuemin="${MIN_GAIN_DB}"
-          aria-valuemax="${MAX_GAIN_DB}"
-          data-role="slider"
-        >
-          <div class="fader-track">
-            <div class="fader-unity-tick" title="0.0 dB Unity"></div>
-            <div class="fader-fill" data-role="fill"></div>
-            <div class="fader-thumb" data-role="thumb"></div>
+        <span class="iso-status-dot" title="${ch.dspActive ? "DSP chain active" : "Direct clean pass"}" style="opacity: ${ch.dspActive ? 1 : 0.3}"></span>
+      `;
+      row.appendChild(chCell);
+
+      appState.matrixMixes.forEach((mix) => {
+        const send = ch.sends[mix.id];
+        const cellState = resolveMatrixCellState(send.routed, send.muted);
+        const tile = document.createElement("div");
+        const key = `${ch.id}:${mix.id}`;
+
+        if (cellState === "unrouted") {
+          tile.className = "matrix-tile is-unrouted";
+          tile.setAttribute("role", "button");
+          tile.setAttribute("tabindex", "0");
+          tile.setAttribute("aria-label", `Route ${ch.name} to ${mix.title}`);
+          tile.innerHTML = `<span class="matrix-route-cue mono">+ Route to ${mix.title}</span>`;
+          const routeNow = () => {
+            send.routed = true;
+            send.muted = false;
+            renderWaveLinkMatrix();
+            userInputCallback();
+          };
+          tile.addEventListener("click", routeNow);
+          tile.addEventListener("keydown", (ev) => {
+            if (ev.key === "Enter" || ev.key === " ") {
+              ev.preventDefault();
+              routeNow();
+            }
+          });
+        } else {
+          const ratio = gainDbToRatio(send.gainDb);
+          const pct = `${(ratio * 100).toFixed(1)}%`;
+          tile.className = `matrix-tile${cellState === "muted" ? " is-muted" : ""}`;
+          tile.innerHTML = `
+            <div class="matrix-tile-top">
+              <div class="tile-actions-left">
+                <button type="button" class="tile-mute-btn mono ${send.muted ? "is-on" : ""}" aria-label="Mute ${ch.name} in ${mix.title}" aria-pressed="${send.muted}">M</button>
+                <button type="button" class="tile-unroute-btn mono" aria-label="Unroute ${ch.name} from ${mix.title}" title="Unroute">Off</button>
+              </div>
+              <span class="tile-db mono tabular" data-role="db">${formatDb(send.gainDb)}</span>
+            </div>
+            <div
+              class="capsule-track"
+              role="slider"
+              tabindex="0"
+              aria-label="${ch.name} ${mix.title} gain"
+              aria-valuemin="${MIN_GAIN_DB}"
+              aria-valuemax="${MAX_GAIN_DB}"
+              aria-valuenow="${send.gainDb}"
+              aria-valuetext="${formatDb(send.gainDb)}"
+            >
+              <div class="capsule-meter" data-role="meter"></div>
+              <div class="capsule-fill" data-role="fill" style="width:${pct}"></div>
+              <div class="capsule-unity" title="0.0 dB Unity"></div>
+              <div class="capsule-thumb" data-role="thumb" style="left:${pct}"></div>
+            </div>
+          `;
+
+          const refs = {
+            db: tile.querySelector('[data-role="db"]'),
+            track: tile.querySelector(".capsule-track"),
+            meter: tile.querySelector('[data-role="meter"]'),
+            fill: tile.querySelector('[data-role="fill"]'),
+            thumb: tile.querySelector('[data-role="thumb"]'),
+          };
+          matrixCellRefs.set(key, refs);
+
+          const syncTileSlider = () => {
+            const r = gainDbToRatio(send.gainDb);
+            const p = `${(r * 100).toFixed(1)}%`;
+            refs.db.textContent = formatDb(send.gainDb);
+            refs.fill.style.width = p;
+            refs.thumb.style.left = p;
+            refs.track.setAttribute("aria-valuenow", String(send.gainDb));
+            refs.track.setAttribute("aria-valuetext", formatDb(send.gainDb));
+          };
+
+          const updateFromPointer = (ev) => {
+            const rect = refs.track.getBoundingClientRect();
+            const r = clamp((ev.clientX - rect.left) / Math.max(1, rect.width), 0, 1);
+            send.gainDb = ratioToGainDb(r);
+            syncTileSlider();
+            userInputCallback();
+          };
+
+          refs.track.addEventListener("pointerdown", (ev) => {
+            ev.preventDefault();
+            refs.track.setPointerCapture(ev.pointerId);
+            updateFromPointer(ev);
+          });
+          refs.track.addEventListener("pointermove", (ev) => {
+            if (refs.track.hasPointerCapture(ev.pointerId)) {
+              updateFromPointer(ev);
+            }
+          });
+          refs.track.addEventListener("dblclick", () => {
+            send.gainDb = 0.0;
+            syncTileSlider();
+            userInputCallback();
+          });
+          refs.track.addEventListener("keydown", (ev) => {
+            let delta = 0;
+            if (ev.key === "ArrowUp" || ev.key === "ArrowRight") delta = 1.5;
+            else if (ev.key === "ArrowDown" || ev.key === "ArrowLeft") delta = -1.5;
+            else if (ev.key === "Home") {
+              ev.preventDefault();
+              send.gainDb = MIN_GAIN_DB;
+              syncTileSlider();
+              userInputCallback();
+              return;
+            } else if (ev.key === "End") {
+              ev.preventDefault();
+              send.gainDb = 0.0;
+              syncTileSlider();
+              userInputCallback();
+              return;
+            }
+            if (delta !== 0) {
+              ev.preventDefault();
+              send.gainDb = clamp(Math.round((send.gainDb + delta) * 10) / 10, MIN_GAIN_DB, MAX_GAIN_DB);
+              syncTileSlider();
+              userInputCallback();
+            }
+          });
+
+          tile.querySelector(".tile-mute-btn").addEventListener("click", () => {
+            send.muted = !send.muted;
+            renderWaveLinkMatrix();
+            userInputCallback();
+          });
+          tile.querySelector(".tile-unroute-btn").addEventListener("click", () => {
+            send.routed = false;
+            renderWaveLinkMatrix();
+            userInputCallback();
+          });
+        }
+        row.appendChild(tile);
+      });
+
+      matrixGrid.appendChild(row);
+    });
+  }
+
+  // ==========================================================================
+  // Workspace 2: 1-Screen Voicemeeter Potato Console + Master Rack + Dock
+  // ==========================================================================
+  const potatoStripRefs = new Map();
+  const potatoMasterRefs = new Map();
+
+  function syncDockQuickFx() {
+    const strip = appState.potatoStrips.find((s) => s.id === appState.selectedPotatoId) || appState.potatoStrips[0];
+    const lbl = document.getElementById("dock-strip-label");
+    if (lbl && strip) lbl.textContent = strip.name;
+    document.querySelectorAll("#dock-quickfx [data-qfx]").forEach((btn) => {
+      const key = btn.dataset.qfx;
+      const on = Boolean(strip && strip.quickFx && strip.quickFx[key]);
+      btn.classList.toggle("is-on", on);
+      btn.setAttribute("aria-pressed", String(on));
+    });
+  }
+
+  function renderPotatoDesk() {
+    potatoStripRefs.clear();
+    potatoMasterRefs.clear();
+    potatoDesk.innerHTML = "";
+
+    const stripsGrid = document.createElement("div");
+    stripsGrid.className = "potato-strips-grid";
+
+    appState.potatoStrips.forEach((strip, idx) => {
+      if (idx === 3) {
+        const sep = document.createElement("div");
+        sep.className = "potato-section-divider";
+        sep.setAttribute("aria-hidden", "true");
+        stripsGrid.appendChild(sep);
+      }
+
+      const el = document.createElement("div");
+      const isSelected = strip.id === appState.selectedPotatoId;
+      el.className = `potato-strip${isSelected ? " is-selected" : ""}${strip.muted ? " is-muted" : ""}`;
+
+      let upperHtml = "";
+      if (strip.kind === "hw") {
+        const chips = strip.hwBadges
+          .map((b) => `<span class="potato-hw-chip${b === "Standby" ? "" : " is-on"}">${b}</span>`)
+          .join("");
+        upperHtml = `<div class="potato-upper-bay"><div class="potato-hw-badges mono">${chips}</div></div>`;
+      } else if (appState.potatoAppsDisplay === "compact") {
+        const activeCount = strip.appSessions.filter((a) => !a.muted).length;
+        upperHtml = `
+          <div class="potato-upper-bay">
+            <div class="potato-apps-pill mono">
+              <span>Apps (${strip.appSessions.length})</span>
+              <strong>${activeCount} live</strong>
+            </div>
+          </div>
+        `;
+      } else {
+        const rowsHtml = strip.appSessions
+          .map(
+            (app, appIdx) => `
+              <div class="potato-app-row mono">
+                <span class="potato-app-name" title="${app.name}">${app.name}</span>
+                <input type="range" class="potato-app-vol" min="0" max="100" value="${app.vol}" data-app-idx="${appIdx}" aria-label="${app.name} session volume" />
+                <button type="button" class="potato-app-mute${app.muted ? " is-on" : ""}" data-app-mute="${appIdx}" aria-label="Mute ${app.name}" aria-pressed="${app.muted}">M</button>
+              </div>
+            `,
+          )
+          .join("");
+        upperHtml = `<div class="potato-upper-bay"><div class="potato-apps-list">${rowsHtml}</div></div>`;
+      }
+
+      const busHtml = POTATO_BUS_IDS.map(
+        (b) =>
+          `<button type="button" class="potato-bus-btn mono${strip.buses[b] ? " is-on" : ""}" data-bus="${b}" aria-pressed="${strip.buses[b]}">${b}</button>`,
+      ).join("");
+
+      const ratio = gainDbToRatio(strip.gainDb);
+      const pct = `${(ratio * 100).toFixed(1)}%`;
+
+      el.innerHTML = `
+        <div class="potato-strip-head">
+          <div class="potato-strip-title-row">
+            <span class="potato-strip-name">${strip.name}</span>
+            <span class="potato-strip-tag mono">${strip.tag}</span>
+          </div>
+          <span class="potato-strip-source mono">${strip.source}</span>
+        </div>
+        ${upperHtml}
+        <div class="potato-bus-grid">${busHtml}</div>
+        <div class="fader-stage potato-fader-stage">
+          <div
+            class="fader-track-wrap"
+            role="slider"
+            tabindex="0"
+            aria-label="${strip.name} fader"
+            aria-valuemin="${MIN_GAIN_DB}"
+            aria-valuemax="${MAX_GAIN_DB}"
+            aria-valuenow="${strip.gainDb}"
+            aria-valuetext="${formatDb(strip.gainDb)}"
+            data-role="slider"
+          >
+            <div class="fader-track">
+              <div class="fader-unity-tick" title="0.0 dB Unity"></div>
+              <div class="fader-fill" data-role="fill" style="height:${pct}"></div>
+              <div class="fader-thumb" data-role="thumb" style="bottom:${pct}"></div>
+            </div>
+          </div>
+          <div class="stereo-meter" aria-hidden="true">
+            <div class="meter-col"><div class="meter-bar" data-role="bar-l"></div></div>
+            <div class="meter-col"><div class="meter-bar" data-role="bar-r"></div></div>
           </div>
         </div>
-        <div class="stereo-meter" aria-hidden="true">
-          <div class="meter-col">
-            <div class="meter-bar" data-role="bar-l"></div>
-            <div class="meter-peak" data-role="peak-l"></div>
-          </div>
-          <div class="meter-col">
-            <div class="meter-bar" data-role="bar-r"></div>
-            <div class="meter-peak" data-role="peak-r"></div>
-          </div>
+        <div class="potato-strip-db mono tabular" data-role="db">${formatDb(strip.gainDb)}</div>
+        <div class="potato-footer-btns mono">
+          <button type="button" class="ch-btn${strip.muted ? " is-mute-on" : ""}" data-action="mute" aria-pressed="${strip.muted}">M</button>
+          <button type="button" class="ch-btn${strip.solo ? " is-solo-on" : ""}" data-action="solo" aria-pressed="${strip.solo}">S</button>
         </div>
-      </div>
-      <div class="channel-controls mono">
-        <button type="button" class="ch-btn" data-action="mute" aria-label="Mute ${ch.name}" title="Mute">M</button>
-        <button type="button" class="ch-btn" data-action="solo" aria-label="Solo ${ch.name}" title="Solo">S</button>
-        <button type="button" class="ch-btn" data-action="a1" aria-label="Route ${ch.name} to A1 My Mix" title="A1 My Mix">A1</button>
-        <button type="button" class="ch-btn" data-action="b1" aria-label="Route ${ch.name} to B1 Stream" title="B1 Stream">B1</button>
-      </div>
-    `;
-    mixerGrid.appendChild(el);
+      `;
 
-    const refs = {
-      root: el,
-      db: el.querySelector('[data-role="db"]'),
-      slider: el.querySelector('[data-role="slider"]'),
-      fill: el.querySelector('[data-role="fill"]'),
-      thumb: el.querySelector('[data-role="thumb"]'),
-      barL: el.querySelector('[data-role="bar-l"]'),
-      barR: el.querySelector('[data-role="bar-r"]'),
-      peakL: el.querySelector('[data-role="peak-l"]'),
-      peakR: el.querySelector('[data-role="peak-r"]'),
-      btnMute: el.querySelector('[data-action="mute"]'),
-      btnSolo: el.querySelector('[data-action="solo"]'),
-      btnA1: el.querySelector('[data-action="a1"]'),
-      btnB1: el.querySelector('[data-action="b1"]'),
-    };
-    stripRefs.set(ch.id, refs);
+      const refs = {
+        root: el,
+        db: el.querySelector('[data-role="db"]'),
+        slider: el.querySelector('[data-role="slider"]'),
+        fill: el.querySelector('[data-role="fill"]'),
+        thumb: el.querySelector('[data-role="thumb"]'),
+        barL: el.querySelector('[data-role="bar-l"]'),
+        barR: el.querySelector('[data-role="bar-r"]'),
+      };
+      potatoStripRefs.set(strip.id, refs);
 
-    // Pointer-driven draggable fader (vertical OR horizontal layout aware)
-    const updateFromPointer = (ev) => {
-      const rect = refs.slider.getBoundingClientRect();
-      const isHoriz = frame.dataset.layout === "horizontal";
-      const ratio = isHoriz
-        ? clamp((ev.clientX - rect.left) / Math.max(1, rect.width), 0, 1)
-        : clamp(1 - (ev.clientY - rect.top) / Math.max(1, rect.height), 0, 1);
-      ch.gainDb = ratioToGainDb(ratio);
-      syncChannelDom(ch);
-      userInputCallback();
-    };
+      const syncStripFader = () => {
+        const r = gainDbToRatio(strip.gainDb);
+        const p = `${(r * 100).toFixed(1)}%`;
+        refs.db.textContent = formatDb(strip.gainDb);
+        refs.fill.style.height = p;
+        refs.thumb.style.bottom = p;
+        refs.slider.setAttribute("aria-valuenow", String(strip.gainDb));
+        refs.slider.setAttribute("aria-valuetext", formatDb(strip.gainDb));
+      };
 
-    refs.slider.addEventListener("pointerdown", (ev) => {
-      ev.preventDefault();
-      refs.slider.setPointerCapture(ev.pointerId);
-      updateFromPointer(ev);
-    });
-    refs.slider.addEventListener("pointermove", (ev) => {
-      if (refs.slider.hasPointerCapture(ev.pointerId)) {
-        updateFromPointer(ev);
-      }
-    });
-    refs.slider.addEventListener("dblclick", () => {
-      ch.gainDb = 0.0;
-      syncChannelDom(ch);
-      userInputCallback();
-    });
-    refs.slider.addEventListener("keydown", (ev) => {
-      let delta = 0;
-      if (ev.key === "ArrowUp" || ev.key === "ArrowRight") delta = 1.5;
-      else if (ev.key === "ArrowDown" || ev.key === "ArrowLeft") delta = -1.5;
-      else if (ev.key === "Home") {
-        ch.gainDb = MIN_GAIN_DB;
-        ev.preventDefault();
-        syncChannelDom(ch);
+      const selectStrip = () => {
+        if (appState.selectedPotatoId !== strip.id) {
+          appState.selectedPotatoId = strip.id;
+          document.querySelectorAll(".potato-strip").forEach((card, i) => {
+            const targetStrip = appState.potatoStrips[i];
+            if (targetStrip) card.classList.toggle("is-selected", targetStrip.id === strip.id);
+          });
+          syncDockQuickFx();
+        }
+      };
+
+      el.addEventListener("pointerdown", () => selectStrip());
+
+      const updateFaderFromPointer = (ev) => {
+        const rect = refs.slider.getBoundingClientRect();
+        const r = clamp(1 - (ev.clientY - rect.top) / Math.max(1, rect.height), 0, 1);
+        strip.gainDb = ratioToGainDb(r);
+        syncStripFader();
         userInputCallback();
-        return;
-      } else if (ev.key === "End") {
-        ch.gainDb = 0.0;
+      };
+
+      refs.slider.addEventListener("pointerdown", (ev) => {
         ev.preventDefault();
-        syncChannelDom(ch);
+        selectStrip();
+        refs.slider.setPointerCapture(ev.pointerId);
+        updateFaderFromPointer(ev);
+      });
+      refs.slider.addEventListener("pointermove", (ev) => {
+        if (refs.slider.hasPointerCapture(ev.pointerId)) {
+          updateFaderFromPointer(ev);
+        }
+      });
+      refs.slider.addEventListener("dblclick", () => {
+        strip.gainDb = 0.0;
+        syncStripFader();
         userInputCallback();
-        return;
-      }
-      if (delta !== 0) {
-        ev.preventDefault();
-        ch.gainDb = clamp(Math.round((ch.gainDb + delta) * 10) / 10, MIN_GAIN_DB, MAX_GAIN_DB);
-        syncChannelDom(ch);
+      });
+      refs.slider.addEventListener("keydown", (ev) => {
+        let delta = 0;
+        if (ev.key === "ArrowUp" || ev.key === "ArrowRight") delta = 1.5;
+        else if (ev.key === "ArrowDown" || ev.key === "ArrowLeft") delta = -1.5;
+        else if (ev.key === "Home") {
+          ev.preventDefault();
+          strip.gainDb = MIN_GAIN_DB;
+          syncStripFader();
+          userInputCallback();
+          return;
+        } else if (ev.key === "End") {
+          ev.preventDefault();
+          strip.gainDb = 0.0;
+          syncStripFader();
+          userInputCallback();
+          return;
+        }
+        if (delta !== 0) {
+          ev.preventDefault();
+          strip.gainDb = clamp(Math.round((strip.gainDb + delta) * 10) / 10, MIN_GAIN_DB, MAX_GAIN_DB);
+          syncStripFader();
+          userInputCallback();
+        }
+      });
+
+      el.querySelectorAll("[data-bus]").forEach((btn) => {
+        btn.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          const b = btn.dataset.bus;
+          strip.buses[b] = !strip.buses[b];
+          btn.classList.toggle("is-on", strip.buses[b]);
+          btn.setAttribute("aria-pressed", String(strip.buses[b]));
+          userInputCallback();
+        });
+      });
+
+      el.querySelector('[data-action="mute"]').addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        strip.muted = !strip.muted;
+        el.classList.toggle("is-muted", strip.muted);
+        ev.currentTarget.classList.toggle("is-mute-on", strip.muted);
+        ev.currentTarget.setAttribute("aria-pressed", String(strip.muted));
         userInputCallback();
-      }
+      });
+
+      el.querySelector('[data-action="solo"]').addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        strip.solo = !strip.solo;
+        ev.currentTarget.classList.toggle("is-solo-on", strip.solo);
+        ev.currentTarget.setAttribute("aria-pressed", String(strip.solo));
+        userInputCallback();
+      });
+
+      el.querySelectorAll("[data-app-idx]").forEach((rng) => {
+        rng.addEventListener("input", () => {
+          const idxApp = Number(rng.dataset.appIdx);
+          if (strip.appSessions[idxApp]) {
+            strip.appSessions[idxApp].vol = Number(rng.value);
+            userInputCallback();
+          }
+        });
+      });
+
+      el.querySelectorAll("[data-app-mute]").forEach((btn) => {
+        btn.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          const idxApp = Number(btn.dataset.appMute);
+          const sess = strip.appSessions[idxApp];
+          if (sess) {
+            sess.muted = !sess.muted;
+            btn.classList.toggle("is-on", sess.muted);
+            btn.setAttribute("aria-pressed", String(sess.muted));
+            userInputCallback();
+          }
+        });
+      });
+
+      stripsGrid.appendChild(el);
     });
 
-    refs.btnMute.addEventListener("click", () => {
-      ch.muted = !ch.muted;
-      syncChannelDom(ch);
-      userInputCallback();
+    // Right Master Rack (HARDWARE OUT A1-A5 + 8-Bus Master Faders)
+    const masterRack = document.createElement("aside");
+    masterRack.className = "potato-master-rack";
+    masterRack.innerHTML = `<span class="rack-eyebrow mono">HARDWARE OUT (A1&ndash;A5)</span>`;
+
+    const hwGrid = document.createElement("div");
+    hwGrid.className = "potato-hw-out-grid mono";
+    appState.potatoMasterBuses.slice(0, 5).forEach((bus) => {
+      const slot = document.createElement("div");
+      slot.className = "potato-hw-slot";
+      slot.innerHTML = `<strong>${bus.id}</strong><span>${bus.dev}</span>`;
+      hwGrid.appendChild(slot);
     });
-    refs.btnSolo.addEventListener("click", () => {
-      ch.solo = !ch.solo;
-      syncChannelDom(ch);
-      userInputCallback();
+    masterRack.appendChild(hwGrid);
+
+    const busLabel = document.createElement("span");
+    busLabel.className = "rack-eyebrow mono";
+    busLabel.textContent = "MASTER SECTION (A1–A5 · B1–B3)";
+    masterRack.appendChild(busLabel);
+
+    const busRow = document.createElement("div");
+    busRow.className = "potato-master-buses";
+    appState.potatoMasterBuses.forEach((bus) => {
+      const col = document.createElement("div");
+      col.className = "potato-master-bus";
+      col.innerHTML = `
+        <div class="master-bus-meter" aria-hidden="true"><div class="master-bus-fill" data-role="bus-fill"></div></div>
+        <button type="button" class="master-bus-btn mono${bus.muted ? " is-muted" : ""}" aria-label="Mute bus ${bus.id}" aria-pressed="${bus.muted}">${bus.id}</button>
+      `;
+      const fill = col.querySelector('[data-role="bus-fill"]');
+      potatoMasterRefs.set(bus.id, fill);
+      col.querySelector(".master-bus-btn").addEventListener("click", (ev) => {
+        bus.muted = !bus.muted;
+        ev.currentTarget.classList.toggle("is-muted", bus.muted);
+        ev.currentTarget.setAttribute("aria-pressed", String(bus.muted));
+        userInputCallback();
+      });
+      busRow.appendChild(col);
     });
-    refs.btnA1.addEventListener("click", () => {
-      ch.a1 = !ch.a1;
-      syncChannelDom(ch);
-      userInputCallback();
-    });
-    refs.btnB1.addEventListener("click", () => {
-      ch.b1 = !ch.b1;
-      syncChannelDom(ch);
+    masterRack.appendChild(busRow);
+
+    potatoDesk.appendChild(stripsGrid);
+    potatoDesk.appendChild(masterRack);
+    syncDockQuickFx();
+  }
+
+  // Wire Potato Bottom Studio Dock controls
+  document.querySelectorAll("[data-dock-fft]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      appState.dockFftStyle = btn.dataset.dockFft;
+      document.querySelectorAll("[data-dock-fft]").forEach((b) => {
+        const active = b.dataset.dockFft === appState.dockFftStyle;
+        b.classList.toggle("is-active", active);
+        b.setAttribute("aria-pressed", String(active));
+      });
       userInputCallback();
     });
   });
 
-  function syncChannelDom(ch) {
-    const refs = stripRefs.get(ch.id);
-    if (!refs) return;
-    const ratio = gainDbToRatio(ch.gainDb);
-    const pct = `${(ratio * 100).toFixed(1)}%`;
-    const isHoriz = frame.dataset.layout === "horizontal";
+  document.querySelectorAll("#dock-quickfx [data-qfx]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const strip = appState.potatoStrips.find((s) => s.id === appState.selectedPotatoId);
+      if (!strip) return;
+      const key = btn.dataset.qfx;
+      strip.quickFx[key] = !strip.quickFx[key];
+      syncDockQuickFx();
+      userInputCallback();
+    });
+  });
 
-    refs.db.textContent = formatDb(ch.gainDb);
-    refs.slider.setAttribute("aria-valuenow", String(ch.gainDb));
-    refs.slider.setAttribute("aria-valuetext", formatDb(ch.gainDb));
-    refs.slider.setAttribute("aria-orientation", isHoriz ? "horizontal" : "vertical");
+  document.querySelectorAll("#dock-pad-grid [data-pad]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      appState.padEnergy = 0.45;
+      btn.classList.add("is-playing");
+      window.setTimeout(() => btn.classList.remove("is-playing"), 320);
+      userInputCallback();
+    });
+  });
 
-    if (isHoriz) {
-      refs.fill.style.width = pct;
-      refs.fill.style.height = "100%";
-      refs.thumb.style.left = pct;
-      refs.thumb.style.bottom = "auto";
-    } else {
-      refs.fill.style.height = pct;
-      refs.fill.style.width = "100%";
-      refs.thumb.style.bottom = pct;
-      refs.thumb.style.left = "50%";
-    }
+  const recBtn = document.getElementById("dock-rec-btn");
+  const recLabel = document.getElementById("dock-rec-label");
+  const recClock = document.getElementById("dock-rec-clock");
+  const recMeta = document.getElementById("dock-rec-meta");
+  const syncRecMeta = () => {
+    if (!recMeta) return;
+    const depthTxt = appState.dockBitDepth === "32f" ? "32-bit float" : `${appState.dockBitDepth}-bit PCM`;
+    recMeta.textContent = `Stream Mix · ${depthTxt} · Lock-free rtrb`;
+  };
 
-    refs.root.classList.toggle("is-muted", ch.muted);
-    refs.btnMute.classList.toggle("is-mute-on", ch.muted);
-    refs.btnMute.setAttribute("aria-pressed", String(ch.muted));
-    refs.btnSolo.classList.toggle("is-solo-on", ch.solo);
-    refs.btnSolo.setAttribute("aria-pressed", String(ch.solo));
-    refs.btnA1.classList.toggle("is-bus-on", ch.a1);
-    refs.btnA1.setAttribute("aria-pressed", String(ch.a1));
-    refs.btnB1.classList.toggle("is-bus-on", ch.b1);
-    refs.btnB1.setAttribute("aria-pressed", String(ch.b1));
+  document.querySelectorAll("[data-bit-depth]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      appState.dockBitDepth = btn.dataset.bitDepth;
+      document.querySelectorAll("[data-bit-depth]").forEach((b) => {
+        const active = b.dataset.bitDepth === appState.dockBitDepth;
+        b.classList.toggle("is-active", active);
+        b.setAttribute("aria-pressed", String(active));
+      });
+      syncRecMeta();
+      userInputCallback();
+    });
+  });
+
+  if (recBtn) {
+    recBtn.addEventListener("click", () => {
+      appState.dockRecording = !appState.dockRecording;
+      if (!appState.dockRecording) {
+        appState.dockRecElapsedSec = 0;
+        appState.dockRecAccum = 0;
+        if (recClock) recClock.textContent = "00:00";
+      }
+      recBtn.classList.toggle("is-recording", appState.dockRecording);
+      recBtn.setAttribute("aria-pressed", String(appState.dockRecording));
+      if (recLabel) recLabel.textContent = appState.dockRecording ? "Stop" : "Record";
+      userInputCallback();
+    });
   }
 
-  function syncAllChannelDom() {
-    appState.channels.forEach(syncChannelDom);
-  }
-  syncAllChannelDom();
+  renderWaveLinkMatrix();
+  renderPotatoDesk();
+  syncTopBarControls();
+  syncRecMeta();
   updateRouteSummary();
 
   // EQ Presets & Interactive Canvas Dragging
@@ -1256,6 +1854,83 @@ function initStudioConsole(appState) {
     ctx.fill();
   }
 
+  function drawDockFftCanvas(t) {
+    if (!dockFftCanvas || appState.activeTab !== "mixer" || appState.workspace !== "potato" || !appState.potatoDockOpen) {
+      return;
+    }
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const rect = dockFftCanvas.getBoundingClientRect();
+    if (rect.width < 10 || rect.height < 10) return;
+    const w = Math.round(rect.width);
+    const h = Math.round(rect.height);
+    if (dockFftCanvas.width !== Math.round(w * dpr) || dockFftCanvas.height !== Math.round(h * dpr)) {
+      dockFftCanvas.width = Math.round(w * dpr);
+      dockFftCanvas.height = Math.round(h * dpr);
+    }
+
+    const ctx = dockFftCanvas.getContext("2d");
+    if (!ctx) return;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    const pal = readConsoleColors();
+    ctx.fillStyle = pal.inset;
+    ctx.fillRect(0, 0, w, h);
+
+    const bins = appState.dockFftBins;
+    const n = bins.length;
+    for (let i = 0; i < n; i++) {
+      const target =
+        0.14 +
+        0.58 *
+          Math.exp(-Math.pow((i - 9) / 9, 2)) *
+          (0.6 + 0.4 * Math.sin(t * (2.4 + i * 0.19) + i * 0.6)) *
+          (0.5 + appState.masterEnergy * 0.78);
+      bins[i] += (clamp(target, 0.05, 0.94) - bins[i]) * 0.22;
+    }
+
+    if (appState.dockFftStyle === "curve") {
+      ctx.beginPath();
+      for (let i = 0; i < n; i++) {
+        const x = (i / (n - 1)) * w;
+        const y = h - bins[i] * (h * 0.86) - 4;
+        if (i === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      }
+      ctx.strokeStyle = pal.accent;
+      ctx.lineWidth = 2;
+      ctx.stroke();
+      ctx.lineTo(w, h);
+      ctx.lineTo(0, h);
+      ctx.closePath();
+      ctx.fillStyle = pal.accent;
+      ctx.globalAlpha = 0.2;
+      ctx.fill();
+      ctx.globalAlpha = 1;
+    } else if (appState.dockFftStyle === "mirror") {
+      const bw = w / n;
+      const mid = h * 0.5;
+      ctx.fillStyle = pal.accent;
+      for (let i = 0; i < n; i++) {
+        const halfH = bins[i] * (h * 0.44);
+        ctx.globalAlpha = 0.78;
+        ctx.fillRect(i * bw + 1.5, mid - halfH, Math.max(2, bw - 3), halfH * 2);
+      }
+      ctx.globalAlpha = 1;
+    } else {
+      const bw = w / n;
+      for (let i = 0; i < n; i++) {
+        const barH = bins[i] * (h * 0.84);
+        ctx.fillStyle = pal.accent;
+        ctx.globalAlpha = 0.82;
+        ctx.fillRect(i * bw + 1.5, h - barH, Math.max(2, bw - 3), barH);
+        ctx.fillStyle = pal.mint;
+        ctx.globalAlpha = 0.95;
+        ctx.fillRect(i * bw + 1.5, Math.max(2, h - barH - 2), Math.max(2, bw - 3), 2);
+      }
+      ctx.globalAlpha = 1;
+    }
+  }
+
   // Live ballistic meter physics
   const masterBarL = document.getElementById("master-meter-l");
   const masterBarR = document.getElementById("master-meter-r");
@@ -1264,74 +1939,124 @@ function initStudioConsole(appState) {
   let masterR = 0.24;
 
   function tick(t, dt, isStaticPass) {
-    const anySolo = appState.channels.some((c) => c.solo);
-    const isHoriz = frame.dataset.layout === "horizontal";
     let sumL = 0;
     let sumR = 0;
 
-    appState.channels.forEach((ch) => {
-      const refs = stripRefs.get(ch.id);
-      if (!refs) return;
+    if (appState.padEnergy > 0) {
+      appState.padEnergy = Math.max(0, appState.padEnergy - dt * 1.6);
+    }
 
-      const gainRatio = gainDbToRatio(ch.gainDb);
-      const busMatch =
-        appState.hearing === "both"
-          ? ch.a1 || ch.b1
-          : appState.hearing === "my-mix"
-            ? ch.a1
-            : ch.b1;
-      const audible = !ch.muted && busMatch && (!anySolo || ch.solo);
-
-      // Authentic multi-harmonic speech / music envelope
-      const wave =
-        0.52 +
-        0.26 * Math.sin(t * 2.8 + ch.phase) +
-        0.14 * Math.sin(t * 6.4 + ch.phase * 1.9) +
-        0.08 * Math.cos(t * 11.2 + ch.phase * 0.7);
-      const stereoDrift = 0.04 * Math.sin(t * 4.1 + ch.phase);
-      const targetL = audible ? clamp(ch.baseEnergy * gainRatio * (wave + stereoDrift) * 1.12, 0.01, 0.96) : 0.01;
-      const targetR = audible ? clamp(ch.baseEnergy * gainRatio * (wave - stereoDrift) * 1.12, 0.01, 0.96) : 0.01;
-
-      if (isStaticPass) {
-        ch.meterL = targetL;
-        ch.meterR = targetR;
-        ch.peakL = targetL;
-        ch.peakR = targetR;
-      } else {
-        const atk = Math.min(1, dt * 16);
-        const rel = Math.min(1, dt * 5.2);
-        ch.meterL += (targetL - ch.meterL) * (targetL > ch.meterL ? atk : rel);
-        ch.meterR += (targetR - ch.meterR) * (targetR > ch.meterR ? atk : rel);
-        ch.peakL = Math.max(ch.meterL, ch.peakL - dt * 0.24);
-        ch.peakR = Math.max(ch.meterR, ch.peakR - dt * 0.24);
+    if (appState.dockRecording && !isStaticPass) {
+      appState.dockRecAccum += dt;
+      if (appState.dockRecAccum >= 1) {
+        const inc = Math.floor(appState.dockRecAccum);
+        appState.dockRecAccum -= inc;
+        appState.dockRecElapsedSec += inc;
+        if (recClock) recClock.textContent = formatClockSec(appState.dockRecElapsedSec);
       }
+    }
 
-      if (audible) {
-        sumL += ch.meterL * ch.meterL;
-        sumR += ch.meterR * ch.meterR;
-      }
-
-      if (appState.activeTab === "mixer") {
-        if (isHoriz) {
-          refs.barL.style.transform = `scaleX(${ch.meterL.toFixed(3)})`;
-          refs.barR.style.transform = `scaleX(${ch.meterR.toFixed(3)})`;
-          refs.peakL.style.left = `${(ch.peakL * 100).toFixed(1)}%`;
-          refs.peakR.style.left = `${(ch.peakR * 100).toFixed(1)}%`;
-          refs.peakL.style.bottom = "0";
-          refs.peakR.style.bottom = "0";
-        } else {
-          refs.barL.style.transform = `scaleY(${ch.meterL.toFixed(3)})`;
-          refs.barR.style.transform = `scaleY(${ch.meterR.toFixed(3)})`;
-          refs.peakL.style.bottom = `${(ch.peakL * 100).toFixed(1)}%`;
-          refs.peakR.style.bottom = `${(ch.peakR * 100).toFixed(1)}%`;
-          refs.peakL.style.left = "0";
-          refs.peakR.style.left = "0";
+    if (appState.workspace === "wavelink") {
+      const hearMixId = appState.hearing === "stream" ? "stream" : "my";
+      appState.channels.forEach((ch) => {
+        const wave =
+          0.52 +
+          0.26 * Math.sin(t * 2.8 + ch.phase) +
+          0.14 * Math.sin(t * 6.4 + ch.phase * 1.9) +
+          0.08 * Math.cos(t * 11.2 + ch.phase * 0.7);
+        const send = ch.sends[hearMixId];
+        const audible =
+          appState.hearing === "both"
+            ? (ch.sends.my.routed && !ch.sends.my.muted) || (ch.sends.stream.routed && !ch.sends.stream.muted)
+            : send && send.routed && !send.muted;
+        const activeRatio = gainDbToRatio(send ? send.gainDb : -6.0);
+        const target = audible ? clamp(ch.baseEnergy * activeRatio * wave * 1.12, 0.01, 0.96) : 0.01;
+        ch.meterL = isStaticPass ? target : ch.meterL + (target - ch.meterL) * Math.min(1, dt * 12);
+        ch.meterR = ch.meterL;
+        if (audible) {
+          sumL += ch.meterL * ch.meterL;
+          sumR += ch.meterL * ch.meterL;
         }
-      }
-    });
 
-    const targetMasterL = clamp(Math.sqrt(sumL) * 0.68, 0.02, 0.96);
-    const targetMasterR = clamp(Math.sqrt(sumR) * 0.68, 0.02, 0.96);
+        if (appState.activeTab === "mixer") {
+          appState.matrixMixes.forEach((mix) => {
+            const refs = matrixCellRefs.get(`${ch.id}:${mix.id}`);
+            if (!refs) return;
+            const s = ch.sends[mix.id];
+            const cellOn = s.routed && !s.muted && !mix.muted;
+            const cellRatio = gainDbToRatio(s.gainDb);
+            const cellMeter = cellOn ? clamp(ch.baseEnergy * cellRatio * wave * 1.1, 0.01, 0.96) : 0.01;
+            refs.meter.style.transform = `scaleX(${cellMeter.toFixed(3)})`;
+          });
+        }
+      });
+    } else {
+      const anySolo = appState.potatoStrips.some((s) => s.solo);
+      const busAccum = {};
+      POTATO_BUS_IDS.forEach((b) => {
+        busAccum[b] = 0;
+      });
+
+      appState.potatoStrips.forEach((strip) => {
+        const gainRatio = gainDbToRatio(strip.gainDb);
+        const appActive =
+          strip.kind === "hw" || strip.appSessions.some((a) => !a.muted && a.vol > 0);
+        const audible = !strip.muted && appActive && (!anySolo || strip.solo);
+        const wave =
+          0.52 +
+          0.26 * Math.sin(t * 2.8 + strip.phase) +
+          0.14 * Math.sin(t * 6.4 + strip.phase * 1.9) +
+          0.08 * Math.cos(t * 11.2 + strip.phase * 0.7);
+        const drift = 0.04 * Math.sin(t * 4.1 + strip.phase);
+        const targetL = audible ? clamp(strip.baseEnergy * gainRatio * (wave + drift) * 1.12, 0.01, 0.96) : 0.01;
+        const targetR = audible ? clamp(strip.baseEnergy * gainRatio * (wave - drift) * 1.12, 0.01, 0.96) : 0.01;
+
+        if (isStaticPass) {
+          strip.meterL = targetL;
+          strip.meterR = targetR;
+        } else {
+          const atk = Math.min(1, dt * 16);
+          const rel = Math.min(1, dt * 5.2);
+          strip.meterL += (targetL - strip.meterL) * (targetL > strip.meterL ? atk : rel);
+          strip.meterR += (targetR - strip.meterR) * (targetR > strip.meterR ? atk : rel);
+        }
+
+        if (audible) {
+          const energy = (strip.meterL + strip.meterR) * 0.5;
+          POTATO_BUS_IDS.forEach((b) => {
+            if (strip.buses[b]) busAccum[b] += energy * energy;
+          });
+          const hearMatch =
+            appState.hearing === "both"
+              ? strip.buses.A1 || strip.buses.B1
+              : appState.hearing === "my-mix"
+                ? strip.buses.A1
+                : strip.buses.B1;
+          if (hearMatch) {
+            sumL += strip.meterL * strip.meterL;
+            sumR += strip.meterR * strip.meterR;
+          }
+        }
+
+        const refs = potatoStripRefs.get(strip.id);
+        if (refs && appState.activeTab === "mixer") {
+          refs.barL.style.transform = `scaleY(${strip.meterL.toFixed(3)})`;
+          refs.barR.style.transform = `scaleY(${strip.meterR.toFixed(3)})`;
+        }
+      });
+
+      appState.potatoMasterBuses.forEach((bus) => {
+        const target = bus.muted ? 0.01 : clamp(Math.sqrt(busAccum[bus.id]) * 0.72, 0.02, 0.96);
+        bus.level = isStaticPass ? target : bus.level + (target - bus.level) * Math.min(1, dt * 12);
+        const fill = potatoMasterRefs.get(bus.id);
+        if (fill && appState.activeTab === "mixer") {
+          fill.style.transform = `scaleY(${bus.level.toFixed(3)})`;
+        }
+      });
+    }
+
+    const targetMasterL = clamp(Math.sqrt(sumL) * 0.68 + appState.padEnergy, 0.02, 0.96);
+    const targetMasterR = clamp(Math.sqrt(sumR) * 0.68 + appState.padEnergy, 0.02, 0.96);
     if (isStaticPass) {
       masterL = targetMasterL;
       masterR = targetMasterR;
@@ -1348,6 +2073,7 @@ function initStudioConsole(appState) {
       masterDbEl.textContent = peakDb <= -58 ? "-inf dBFS" : `${peakDb.toFixed(1)} dBFS`;
     }
 
+    drawDockFftCanvas(t);
     drawEqCanvas(t);
     drawRadarCanvas();
   }
