@@ -1,4 +1,4 @@
-//! AudLink core crate: pure domain models, validation, ports, and structured errors.
+//! Audiorist core crate: pure domain models, validation, ports, and structured errors.
 //!
 //! Planned sibling adapter modules (implemented by parallel workers):
 //! - `dsp`: zero-allocation per-channel EQ, noise gate, compressor, and limiter chain
@@ -19,4 +19,4 @@ pub mod storage;
 pub mod system;
 pub mod ui;
 
-pub use error::{AudLinkError, Result};
+pub use error::{AudioristError, Result};

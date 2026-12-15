@@ -191,7 +191,7 @@ mod platform {
     };
 
     use super::{HotkeyAction, KeybindEntry};
-    use crate::error::{AudLinkError, Result};
+    use crate::error::{AudioristError, Result};
 
     const WM_APP_REBIND: u32 = WM_APP + 1;
     const MOD_MASK: u32 = 0x0F;
@@ -248,7 +248,7 @@ mod platform {
             let (ready_tx, ready_rx) = mpsc::sync_channel::<u32>(1);
 
             let handle = std::thread::Builder::new()
-                .name("audlink-hotkeys".to_owned())
+                .name("audiorist-hotkeys".to_owned())
                 .spawn(move || {
                     let mut msg = MSG::default();
                     // Force Win32 message queue creation before exposing `tid` to `PostThreadMessageW`.
@@ -291,10 +291,10 @@ mod platform {
 
                     unregister_all(&mut registered);
                 })
-                .map_err(|e| AudLinkError::Internal(format!("global hotkeys thread: {e}")))?;
+                .map_err(|e| AudioristError::Internal(format!("global hotkeys thread: {e}")))?;
 
             let thread_id = ready_rx.recv().map_err(|_| {
-                AudLinkError::Internal("global hotkeys worker exited during startup".to_owned())
+                AudioristError::Internal("global hotkeys worker exited during startup".to_owned())
             })?;
             Ok(Self {
                 thread_id,

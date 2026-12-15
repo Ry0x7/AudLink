@@ -1,5 +1,5 @@
 //! Routing page: dynamic Custom Mixes manager (`+ Add Mix`, rename, delete, output device,
-//! gain, mute), Channel × Mix Routing Matrix grid, and AudLink Virtual Audio Driver status.
+//! gain, mute), Channel × Mix Routing Matrix grid, and Audiorist Virtual Audio Driver status.
 
 use std::rc::Rc;
 
@@ -1149,7 +1149,7 @@ impl MixerView {
                 let unit = if count == 1 { "sink" } else { "sinks" };
                 let label = format!("{} · {count} {unit}", provider.label());
                 let color = match provider {
-                    VirtualSinkProvider::AudLinkVad => p.success,
+                    VirtualSinkProvider::AudioristVad => p.success,
                     VirtualSinkProvider::ElgatoWaveLink | VirtualSinkProvider::VbCable => p.accent,
                     _ => p.success,
                 };
@@ -1248,7 +1248,7 @@ impl MixerView {
             } else if has_sinks {
                 "Detected virtual sinks support per-app isolation, but require a bidirectional virtual cable like free VB-Cable (CABLE Input -> CABLE Output) to feed processed MicFX into Discord/OBS."
             } else {
-                "AudLink works right now in Zero-Driver mode (100% anti-cheat safe via Windows Process Loopback). Install free WHQL-signed VB-Cable to unlock full per-app isolation and 1-click Discord/OBS MicFX in 30 seconds for $0."
+                "Audiorist works right now in Zero-Driver mode (100% anti-cheat safe via Windows Process Loopback). Install free WHQL-signed VB-Cable to unlock full per-app isolation and 1-click Discord/OBS MicFX in 30 seconds for $0."
             };
             div()
                 .p(px(12.0))
@@ -1513,8 +1513,8 @@ mod tests {
             channels: 2,
         };
         let list = vec![
-            dev("AudLink System", false),
-            dev("AudLink Stream Mix", false),
+            dev("Audiorist System", false),
+            dev("Audiorist Stream Mix", false),
             dev("Wave Link Game", true),
             dev("CABLE Input (VB-Audio Virtual Cable)", false),
             dev("Speakers (Realtek)", false),
@@ -1523,7 +1523,7 @@ mod tests {
         assert_eq!(
             summary.provider_counts(),
             vec![
-                (VirtualSinkProvider::AudLinkVad, 1),
+                (VirtualSinkProvider::AudioristVad, 1),
                 (VirtualSinkProvider::ElgatoWaveLink, 1),
                 (VirtualSinkProvider::VbCable, 1),
             ]

@@ -1,10 +1,10 @@
-# AudLink - Architecture
+# Audiorist - Architecture
 
 > Format: chryypt-docs-v1 · Blueprint: Rust Service / App · Stack: Rust + GPUI
 
 ## System Overview
 
-AudLink is a 100% standalone, native Windows desktop audio mixer and multi-bus routing engine built in Rust + GPUI 0.3 (via the `gpui-kit` facade, renamed to `gpui` in `Cargo.toml`: GPUI core `gpui-pre 0.3.16`, `gpui::platform` native platform, `gpui::assets` Lucide icons) plus the pure `gpui-design` token schema as a lightweight replacement for Elgato Wave Link, paired with an embedded Tokio + Axum 0.8 local HTTP/WebSocket control API for Stream Deck, hotkeys, and automation.
+Audiorist is a 100% standalone, native Windows desktop audio mixer and multi-bus routing engine built in Rust + GPUI 0.3 (via the `gpui-kit` facade, renamed to `gpui` in `Cargo.toml`: GPUI core `gpui-pre 0.3.16`, `gpui::platform` native platform, `gpui::assets` Lucide icons) plus the pure `gpui-design` token schema as a lightweight replacement for Elgato Wave Link, paired with an embedded Tokio + Axum 0.8 local HTTP/WebSocket control API for Stream Deck, hotkeys, and automation.
 
 ### Core Performance & Reliability Principles
 
@@ -17,17 +17,17 @@ AudLink is a 100% standalone, native Windows desktop audio mixer and multi-bus r
 ## Crate & Module Layout
 
 ```text
-AudLink/
+Audiorist/
 ├── Cargo.toml                    # Rust + GPUI 0.3 (gpui-kit + gpui-design), Axum 0.8, wasapi 0.28, windows 0.62, nnnoiseless, tray-icon, libloading
 ├── docs/
 │   └── ARCHITECTURE.md           # Canonical architecture, contracts, and invariants (this file)
-├── drivers/audlink-vad/          # Optional root-enumerated WDK WaveRT 9-endpoint virtual audio driver (ROOT\AUDLINK_VAD)
+├── drivers/audiorist-vad/          # Optional root-enumerated WDK WaveRT 9-endpoint virtual audio driver (ROOT\AUDIORIST_VAD)
 ├── installer/                    # Per-user PowerShell install/uninstall, portable zip bundler, Inno Setup script
 ├── src/
 │   ├── lib.rs                    # Public crate root exporting domain, dsp, audio, plugins, storage, system, api, ui
 │   ├── main.rs                   # Entrypoint: CLI flags (--headless/--minimized), settings, audio, Axum API, GPUI app
-│   ├── config.rs                 # Environment-driven AUDLINK_* runtime configuration & validation
-│   ├── error.rs                  # Structured AudLinkError (thiserror) + HTTP status / error_code mapping
+│   ├── config.rs                 # Environment-driven AUDIORIST_* runtime configuration & validation
+│   ├── error.rs                  # Structured AudioristError (thiserror) + HTTP status / error_code mapping
 │   ├── domain/
 │   │   ├── mod.rs                # Re-exports domain models, presets, importers, validation, ports, and MixerService
 │   │   ├── models.rs             # Channels, AudioSource (per-app/device/loopback), 5 buses, CustomMix (<=8), DSP, plugins, soundboard, recorder
@@ -66,7 +66,7 @@ AudLink/
 │   │   ├── mixer_engine.rs       # Zero-alloc 5-bus + 8-Custom-Mix AudioMixerEngine (solo, audition, dual-out, FFT, limiters)
 │   │   ├── extras.rs             # Shared backend extras (PluginRack + Soundboard engine attachment)
 │   │   ├── soundboard.rs         # 6 built-in synths + WAV file soundboard & recording playback/management
-│   │   ├── recorder.rs           # Lock-free rtrb 16/24/32-bit float WAV Tape Recorder (.audlink-data/recordings/)
+│   │   ├── recorder.rs           # Lock-free rtrb 16/24/32-bit float WAV Tape Recorder (.audiorist-data/recordings/)
 │   │   ├── mock.rs               # Deterministic MockAudioBackend for headless runs & automated tests
 │   │   └── wasapi_backend.rs     # Multi-device/per-app WASAPI capture (20 ms JitterQueue) + dual/multi-output render + change-gated metering
 │   ├── system/
@@ -74,7 +74,7 @@ AudLink/
 │   │   ├── app_icons.rs          # Real Win32 .exe icon extraction & 32x32 BGRA downsampling
 │   │   ├── hotkeys.rs            # Zero-polling Win32 RegisterHotKey global hotkey thread & GPUI VK mapper
 │   │   ├── realtime.rs           # MMCSS "Pro Audio" scheduling, Windows 11 EcoQoS opt-out & SSE FTZ/DAZ
-│   │   ├── settings.rs           # Atomic %LOCALAPPDATA%\AudLink\settings.json persistence (17 themes, 9 accents, workspace prefs, support prompt schedule)
+│   │   ├── settings.rs           # Atomic %LOCALAPPDATA%\Audiorist\settings.json persistence (17 themes, 9 accents, workspace prefs, support prompt schedule)
 │   │   ├── single_instance.rs    # Named Win32 mutex + event activation guard bringing existing instance forward
 │   │   ├── startup.rs            # HKCU\Software\Microsoft\Windows\CurrentVersion\Run logon startup toggle
 │   │   ├── state_store.rs        # Event-driven debounced atomic persistence for state.json & isolated workspace snapshots
@@ -161,7 +161,7 @@ All domain contracts live under `src/domain/` and derive `Serialize`/`Deserializ
 - **Fixed Buses (`BananaBus`), Voicemeeter Potato, 3-Way Audition & Dual Physical Output**: `A1` (`Monitor`), `A2`, `A3` (hardware outputs), `B1` (`Stream`), `B2` (virtual/secondary output), with 3-way `audition_mode` (`Monitor` / `Stream` / non-doubling `Both`), Dual Physical Output (`dual_output_mode`: `Primary` [IEM/Headset] / `Secondary` [Speakers] / `Both`, optional `dual_output_mirror_audition`), and opt-in Voicemeeter Bus Mode (`voicemeeter_mode`). The 1-click Voicemeeter Potato preset (`POST /api/v1/presets/voicemeeter-potato`) configures `A1`–`A5` hardware + `B1`–`B3` virtual buses in canonical order, and Voicemeeter `.xml` import binds VAIO / VAIO Aux / VAIO 3 endpoints and enables `voicemeeter_mode`.
 - **Dual-Workspace Isolation & 1-Screen Potato Console**: Wave Link and Voicemeeter Potato maintain isolated workspace snapshots (`workspace_wavelink.json` and `workspace_voicemeeter.json` alongside `state.json`), independent Simple/Pro mode memory (`wavelink_pro_mode` / `voicemeeter_pro_mode`), and automatic startup workspace alignment (`align_startup_workspace` in `src/main.rs`), backed by slot-ID DSP resets and click-free 64-sample mode crossfades. In the UI, a unified frameless titlebar displays a live engine status pill (without the legacy Simple/Pro toggle), a single `Wave Link | Potato` switcher toggles between the Wave Link Matrix (with pinned non-clipping mix column headers) and the 1-screen Voicemeeter Potato Console (6 default strips: 3 Hardware Inputs + 3 VAIO Virtual Inputs with smart hardware/app default source picker tabs, inline per-app Windows session volume & mute sub-mixer via `IAudioSessionManager2` / `ISimpleAudioVolume` inside Virtual strips, top-right `HARDWARE OUT` `A1–A5` slots, and all 8 slim `A1–A5 | B1–B3` master bus faders visible simultaneously), and Studio Recorder uses a wrapping `Source Mix` selector.
 - **Dynamic Custom Mixes (`CustomMixState`, `MAX_CUSTOM_MIXES = 8`)**: Independent user-named hardware or virtual mixes with dedicated output device assignment, master gain/mute, and per-channel send levels. Secondary outputs sharing a target device ID are deduplicated against primary `A1`.
-- **Soundboard & Multi-Depth WAV Tape Recorder**: Lock-free `rtrb` WAV recorder (`WavBitDepth`: 16-bit PCM, 24-bit PCM, or 32-bit float) writing `.audlink-data/recordings/` (writer thread runs only while recording) plus a lock-free Soundboard mixing 6 built-in synths and WAV previews directly into Monitor/Stream buses.
+- **Soundboard & Multi-Depth WAV Tape Recorder**: Lock-free `rtrb` WAV recorder (`WavBitDepth`: 16-bit PCM, 24-bit PCM, or 32-bit float) writing `.audiorist-data/recordings/` (writer thread runs only while recording) plus a lock-free Soundboard mixing 6 built-in synths and WAV previews directly into Monitor/Stream buses.
 
 ### 3. Real-Time DSP Chain & Native Plugin Rack
 
@@ -187,7 +187,7 @@ Every untrusted boundary (REST payloads, WebSocket frames, UI edits, loaded prof
 
 ### 5. Embedded Axum HTTP + WebSocket API Contract
 
-Bound locally by default (`127.0.0.1:1824`, configurable via `AUDLINK_BIND_ADDR`) using `serve_listener` / `serve_http` with graceful shutdown. All errors serialize as `{ "error": { "code": "...", "message": "...", "field": "..." } }`.
+Bound locally by default (`127.0.0.1:1824`, configurable via `AUDIORIST_BIND_ADDR`) using `serve_listener` / `serve_http` with graceful shutdown. All errors serialize as `{ "error": { "code": "...", "message": "...", "field": "..." } }`.
 
 - Core & discovery: `GET /health`, `GET /api/v1/state`, `GET /api/v1/devices`, `GET /api/v1/apps`, `GET /api/v1/sessions`, `PATCH /api/v1/sessions/volume`, `PATCH /api/v1/sessions/mute`, `GET /api/v1/diagnostics/routing`
 - Channels & sources: `GET/POST /api/v1/channels`, `POST /api/v1/channels/from-app`, `POST /api/v1/channels/auto-separate`, `POST /api/v1/channels/reorder`, `GET/PATCH/DELETE /api/v1/channels/{id}`, `PUT /api/v1/channels/{id}/source`, `PUT /api/v1/channels/{id}/dsp`, `PUT /api/v1/channels/{id}/spatial`, `PUT /api/v1/channels/{id}/anti-feedback`, `POST /api/v1/channels/{id}/preset`, `PUT /api/v1/channels/{id}/mixes/{mix_id}`
@@ -198,8 +198,8 @@ Bound locally by default (`127.0.0.1:1824`, configurable via `AUDLINK_BIND_ADDR`
 
 ## Packaging & Optional Kernel Driver
 
-- **Per-User Windows Installer (`installer/`)**: `install-audlink.ps1` / `uninstall-audlink.ps1` (no admin required, safe `LOCALAPPDATA`/`APPDATA`/`Desktop` fallbacks, Start Menu + optional Desktop shortcut, Apps & Features registration, optional `--minimized` startup entry), `build-installer.ps1` producing `installer/dist/AudLink-<version>-win64-portable.zip`, and `AudLinkSetup.iss` for Inno Setup 6.
-- **Optional Virtual Audio Driver (`drivers/audlink-vad/`)**: Root-enumerated WDK WaveRT miniport skeleton (`ROOT\AUDLINK_VAD`, 9 AudLink-owned endpoints with fresh AudLink-owned GUIDs). Not required for standalone per-app loopback; intended only if exposing AudLink mixes as system-wide Windows Sound endpoints (requires WDK build + test-signing or WHQL attestation signing).
+- **Per-User Windows Installer (`installer/`)**: `install-audiorist.ps1` / `uninstall-audiorist.ps1` (no admin required, safe `LOCALAPPDATA`/`APPDATA`/`Desktop` fallbacks, Start Menu + optional Desktop shortcut, Apps & Features registration, optional `--minimized` startup entry), `build-installer.ps1` producing `installer/dist/Audiorist-<version>-win64-portable.zip`, and `AudioristSetup.iss` for Inno Setup 6.
+- **Optional Virtual Audio Driver (`drivers/audiorist-vad/`)**: Root-enumerated WDK WaveRT miniport skeleton (`ROOT\AUDIORIST_VAD`, 9 Audiorist-owned endpoints with fresh Audiorist-owned GUIDs). Not required for standalone per-app loopback; intended only if exposing Audiorist mixes as system-wide Windows Sound endpoints (requires WDK build + test-signing or WHQL attestation signing).
 
 ## Verification Strategy
 

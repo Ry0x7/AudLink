@@ -404,7 +404,7 @@ unsafe extern "system" fn host_get_name(_: This, name: *mut u16) -> TResult {
     if name.is_null() {
         return RESULT_FALSE;
     }
-    for (i, c) in "AudLink".encode_utf16().chain([0]).enumerate() {
+    for (i, c) in "Audiorist".encode_utf16().chain([0]).enumerate() {
         unsafe { *name.add(i) = c };
     }
     RESULT_OK

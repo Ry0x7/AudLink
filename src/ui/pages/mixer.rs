@@ -337,7 +337,7 @@ impl MixerView {
         } else if diag.single_interface_mode && !diag.unisolated_app_channels.is_empty() {
             (
                 false,
-                "Single-interface mode: un-isolated apps stay off A1 (zero speaker doubling) while mixing to Stream/B1. Install VB-Cable or AudLink VAD for independent headphone faders.",
+                "Single-interface mode: un-isolated apps stay off A1 (zero speaker doubling) while mixing to Stream/B1. Install VB-Cable or Audiorist VAD for independent headphone faders.",
                 None,
             )
         } else {

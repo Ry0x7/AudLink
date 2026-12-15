@@ -119,7 +119,7 @@ assert.equal(formatClockSec(Number.NaN), "00:00");
 // Dual Support Popup unit tests (GitHub Sponsors + Ko-fi)
 assert.equal(SUPPORT_SPONSORS_URL, "https://github.com/sponsors/Ry0x7");
 assert.equal(SUPPORT_KOFI_URL, "https://ko-fi.com/ry0x7");
-assert.equal(SUPPORT_POPUP_STORAGE_KEY, "audlink.supportPopup.v1");
+assert.equal(SUPPORT_POPUP_STORAGE_KEY, "audiorist.supportPopup.v1");
 assert.equal(SUPPORT_POPUP_DELAY_MS, 25_000);
 assert.equal(SUPPORT_POPUP_MIN_INTERACTION_MS, 8_000);
 assert.equal(SUPPORT_POPUP_SNOOZE_MS, 7 * 24 * 60 * 60 * 1000);
@@ -210,16 +210,16 @@ assert.equal(
 assert.match(
   indexHtml,
   new RegExp(
-    `releases/download/${versionTag.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/AudLink-Setup-${escapedVersion}-x64\\.exe`,
+    `releases/download/${versionTag.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/Audiorist-Setup-${escapedVersion}-x64\\.exe`,
   ),
-  `site/index.html must reference AudLink-Setup-${cargoVersion}-x64.exe`,
+  `site/index.html must reference Audiorist-Setup-${cargoVersion}-x64.exe`,
 );
 assert.match(
   indexHtml,
   new RegExp(
-    `releases/download/${versionTag.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/AudLink-${escapedVersion}-win64-portable\\.zip`,
+    `releases/download/${versionTag.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/Audiorist-${escapedVersion}-win64-portable\\.zip`,
   ),
-  `site/index.html must reference AudLink-${cargoVersion}-win64-portable.zip`,
+  `site/index.html must reference Audiorist-${cargoVersion}-win64-portable.zip`,
 );
 assert.match(
   indexHtml,
@@ -231,9 +231,9 @@ assert.match(
 assert.match(
   indexHtml,
   new RegExp(
-    `releases/download/${versionTag.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/audlink\\.exe`,
+    `releases/download/${versionTag.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/audiorist\\.exe`,
   ),
-  `site/index.html must reference ${versionTag}/audlink.exe`,
+  `site/index.html must reference ${versionTag}/audiorist.exe`,
 );
 
 const navActionsMatch = indexHtml.match(/<div class="nav-actions">([\s\S]*?)<\/div>\s*<\/div>/);
@@ -263,7 +263,7 @@ assert.match(popupTagMatch[0], /\bhidden\b/, "#support-popup must be hidden by d
 const popupBlockMatch = indexHtml.match(/<aside\b[^>]*id="support-popup"[\s\S]*?<\/aside>/);
 assert.ok(popupBlockMatch, "site/index.html must contain complete #support-popup block");
 const popupBlock = popupBlockMatch[0];
-assert.match(popupBlock, versionTagRegex, `#support-popup must display AudLink version (${versionTag})`);
+assert.match(popupBlock, versionTagRegex, `#support-popup must display Audiorist version (${versionTag})`);
 assert.match(popupBlock, /id="support-popup-sponsors"/);
 assert.match(popupBlock, /href="https:\/\/github\.com\/sponsors\/Ry0x7"/);
 assert.match(popupBlock, /id="support-popup-kofi"/);
@@ -287,25 +287,25 @@ for (const tag of [
   assert.match(indexHtml, tag, `site/index.html must contain ${tag}`);
 }
 
-const innoIss = readRepoFile("installer/AudLinkSetup.iss");
+const innoIss = readRepoFile("installer/AudioristSetup.iss");
 assert.match(
   innoIss,
   new RegExp(`#define\\s+MyAppVersion\\s+"${escapedVersion}"`),
-  `installer/AudLinkSetup.iss must define MyAppVersion "${cargoVersion}"`,
+  `installer/AudioristSetup.iss must define MyAppVersion "${cargoVersion}"`,
 );
 
-const installPs1 = readRepoFile("installer/install-audlink.ps1");
+const installPs1 = readRepoFile("installer/install-audiorist.ps1");
 assert.match(
   installPs1,
   new RegExp(`DisplayVersion\\s+-Value\\s+'${escapedVersion}'`),
-  `installer/install-audlink.ps1 must set DisplayVersion '${cargoVersion}'`,
+  `installer/install-audiorist.ps1 must set DisplayVersion '${cargoVersion}'`,
 );
 
 const installerReadme = readRepoFile("installer/README.md");
 assert.match(
   installerReadme,
-  new RegExp(`AudLink-Setup-${escapedVersion}-x64\\.exe`),
-  `installer/README.md must reference AudLink-Setup-${cargoVersion}-x64.exe`,
+  new RegExp(`Audiorist-Setup-${escapedVersion}-x64\\.exe`),
+  `installer/README.md must reference Audiorist-Setup-${cargoVersion}-x64.exe`,
 );
 
 const rootReadme = readRepoFile("README.md");
@@ -316,13 +316,13 @@ assert.match(
 );
 assert.match(
   rootReadme,
-  new RegExp(`releases/download/v${escapedVersion}/AudLink-Setup-${escapedVersion}-x64\\.exe`),
-  `README.md must reference AudLink-Setup-${cargoVersion}-x64.exe`,
+  new RegExp(`releases/download/v${escapedVersion}/Audiorist-Setup-${escapedVersion}-x64\\.exe`),
+  `README.md must reference Audiorist-Setup-${cargoVersion}-x64.exe`,
 );
 assert.match(
   rootReadme,
-  new RegExp(`releases/download/v${escapedVersion}/AudLink-${escapedVersion}-win64-portable\\.zip`),
-  `README.md must reference AudLink-${cargoVersion}-win64-portable.zip`,
+  new RegExp(`releases/download/v${escapedVersion}/Audiorist-${escapedVersion}-win64-portable\\.zip`),
+  `README.md must reference Audiorist-${cargoVersion}-win64-portable.zip`,
 );
 
 const fundingYml = readRepoFile(".github/FUNDING.yml");

@@ -1,5 +1,5 @@
 <#
-.SYNOPSIS  Build AudLinkVAD.sys with MSBuild + WDK, Inf2Cat, and a dev test cert.
+.SYNOPSIS  Build AudioristVAD.sys with MSBuild + WDK, Inf2Cat, and a dev test cert.
 .DESCRIPTION  Auto-detects Visual Studio MSBuild and the Windows 10 SDK/WDK.
   If the WDK is missing it prints exactly what to install and exits 1.
   Signing here is for Test-Signing Mode only (bcdedit /set testsigning on);
@@ -8,11 +8,11 @@
 [CmdletBinding()]
 param(
   [ValidateSet('Debug','Release')] [string]$Configuration = 'Release',
-  [string]$CertPassword = 'AudLinkDev'
+  [string]$CertPassword = 'AudioristDev'
 )
 $ErrorActionPreference = 'Stop'
 $Here = Split-Path -Parent $MyInvocation.MyCommand.Path
-$Project = Join-Path $Here 'AudLinkVAD.vcxproj'
+$Project = Join-Path $Here 'AudioristVAD.vcxproj'
 $OutDir  = Join-Path $Here "x64\$Configuration"
 $BinDir  = Join-Path $Here 'bin'
 
@@ -72,33 +72,33 @@ Write-Host "Building $Configuration|x64 ..."
 & $msbuild $Project /t:Rebuild "/p:Configuration=$Configuration" /p:Platform=x64 /m /v:m
 if ($LASTEXITCODE -ne 0) { throw "MSBuild failed with exit code $LASTEXITCODE" }
 
-$sys = Join-Path $OutDir 'AudLinkVAD.sys'
+$sys = Join-Path $OutDir 'AudioristVAD.sys'
 if (-not (Test-Path $sys)) { throw "Expected $sys was not produced." }
 
 New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
-Copy-Item (Join-Path $Here 'AudLinkVAD.inf') $BinDir -Force
+Copy-Item (Join-Path $Here 'AudioristVAD.inf') $BinDir -Force
 Copy-Item $sys $BinDir -Force
 
 # Dev test certificate (Test-Signing Mode only -- never ship this).
 $cert = Get-ChildItem Cert:\CurrentUser\My -ErrorAction SilentlyContinue |
-        Where-Object { $_.Subject -eq 'CN=AudLink Dev Test' } | Select-Object -First 1
+        Where-Object { $_.Subject -eq 'CN=Audiorist Dev Test' } | Select-Object -First 1
 if (-not $cert) {
-  $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=AudLink Dev Test' `
+  $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=Audiorist Dev Test' `
             -CertStoreLocation Cert:\CurrentUser\My -NotAfter (Get-Date).AddYears(3) -KeyUsage DigitalSignature
   Write-Host "Created dev test certificate (thumbprint $($cert.Thumbprint))."
 } else { Write-Host "Reusing dev test certificate $($cert.Thumbprint)." }
 
-$pfx = Join-Path $BinDir 'AudLinkDevTest.pfx'
+$pfx = Join-Path $BinDir 'AudioristDevTest.pfx'
 $pwdSec = ConvertTo-SecureString $CertPassword -AsPlainText -Force
 Export-PfxCertificate -Cert $cert -FilePath $pfx -Password $pwdSec | Out-Null
-Export-Certificate -Cert $cert -FilePath (Join-Path $BinDir 'AudLinkDevTest.cer') | Out-Null
+Export-Certificate -Cert $cert -FilePath (Join-Path $BinDir 'AudioristDevTest.cer') | Out-Null
 
-& $signtool sign /fd SHA256 /f $pfx /p $CertPassword (Join-Path $BinDir 'AudLinkVAD.sys')
+& $signtool sign /fd SHA256 /f $pfx /p $CertPassword (Join-Path $BinDir 'AudioristVAD.sys')
 if ($LASTEXITCODE -ne 0) { throw "signtool failed ($LASTEXITCODE)" }
 
 & $inf2cat /driver:$BinDir /os:10_X64
 if ($LASTEXITCODE -ne 0) { throw "Inf2Cat failed ($LASTEXITCODE)" }
-& $signtool sign /fd SHA256 /f $pfx /p $CertPassword (Join-Path $BinDir 'AudLinkVAD.cat')
+& $signtool sign /fd SHA256 /f $pfx /p $CertPassword (Join-Path $BinDir 'AudioristVAD.cat')
 if ($LASTEXITCODE -ne 0) { throw "Catalog signing failed ($LASTEXITCODE)" }
 
 Write-Host ''

@@ -11,7 +11,7 @@ use crate::domain::models::{
     PluginDescriptor, PluginSlotState, MAX_CHANNEL_PLUGINS, MAX_IDENT_LEN,
 };
 use crate::domain::voicemeeter_import::{parse_bool_value, walk_xml_tags, XmlTag};
-use crate::error::{AudLinkError, Result};
+use crate::error::{AudioristError, Result};
 
 /// Guard against accidentally loading huge non-chain files.
 pub const MAX_VST_CHAIN_BYTES: usize = 2 * 1024 * 1024;
@@ -79,7 +79,7 @@ pub fn parse_vst_chain(
     file_name_hint: Option<&str>,
 ) -> Result<VstChainImportResult> {
     if content.len() > MAX_VST_CHAIN_BYTES {
-        return Err(AudLinkError::validation(
+        return Err(AudioristError::validation(
             "vst_chain",
             format!(
                 "file exceeds {} MiB limit",
@@ -89,7 +89,7 @@ pub fn parse_vst_chain(
     }
     let body = content.trim_start_matches('\u{feff}').trim();
     if body.is_empty() {
-        return Err(AudLinkError::validation("vst_chain", "file is empty"));
+        return Err(AudioristError::validation("vst_chain", "file is empty"));
     }
     let ext = file_name_hint
         .and_then(|n| Path::new(n).extension())
@@ -122,7 +122,7 @@ pub fn parse_vst_chain(
         "Light Host".to_owned()
     } else if body.starts_with('{') || body.starts_with('[') {
         let value: Value = serde_json::from_str(body)
-            .map_err(|e| AudLinkError::validation("vst_chain", format!("malformed JSON: {e}")))?;
+            .map_err(|e| AudioristError::validation("vst_chain", format!("malformed JSON: {e}")))?;
         let has_key = |keys: &[&str]| {
             value.as_object().is_some_and(|o| {
                 o.keys()
@@ -144,14 +144,14 @@ pub fn parse_vst_chain(
         collect_json(&value, top_ctx, 0, &mut out);
         host.to_owned()
     } else {
-        return Err(AudLinkError::validation(
+        return Err(AudioristError::validation(
             "vst_chain",
             "unrecognized format: expected a JSON or XML plugin chain",
         ));
     };
 
     if out.is_empty() {
-        return Err(AudLinkError::validation(
+        return Err(AudioristError::validation(
             "vst_chain",
             "no plugins found in file",
         ));

@@ -1,6 +1,6 @@
 //! Pure, zero-dependency Voicemeeter / Voicemeeter Banana / Potato (`.xml`) importer.
 //!
-//! Converts `<VBAudioVoicemeeterSettings>` exports into AudLink [`ChannelState`] strips and
+//! Converts `<VBAudioVoicemeeterSettings>` exports into Audiorist [`ChannelState`] strips and
 //! [`MasterBusState`] buses, fuzzy-matching hardware endpoints against enumerated WASAPI devices.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -22,12 +22,12 @@ use crate::domain::models::{
     MIN_GATE_RELEASE_MS, MIN_GATE_THRESHOLD_DB, MIN_LIMITER_CEILING_DB,
 };
 use crate::domain::presets::apply_simple_comp_gate;
-use crate::error::{AudLinkError, Result};
+use crate::error::{AudioristError, Result};
 
 /// Guard against accidentally loading huge non-settings files.
 pub const MAX_VOICEMEETER_XML_BYTES: usize = 2 * 1024 * 1024;
 
-/// Potato parametric strip EQ cells (mapped onto AudLink bands 1..=6).
+/// Potato parametric strip EQ cells (mapped onto Audiorist bands 1..=6).
 const VM_EQ_CELLS: usize = 6;
 
 /// 2-channel USB/XLR interfaces whose unused Ch 2 jack hums when a mono mic strip sums both.
@@ -64,7 +64,7 @@ pub struct VoicemeeterImportSummary {
     /// Mic `B1`/`B2` bus auto-wired into a detected two-way virtual cable for Discord/OBS.
     #[serde(default)]
     pub auto_wired_mic_output: Option<String>,
-    /// Strips that used Voicemeeter Patch Insert (external VSTs to re-add in AudLink).
+    /// Strips that used Voicemeeter Patch Insert (external VSTs to re-add in Audiorist).
     #[serde(default)]
     pub patch_insert_strips: Vec<String>,
 }
@@ -129,25 +129,25 @@ pub fn parse_voicemeeter_xml(
     devices: &[AudioDeviceInfo],
 ) -> Result<VoicemeeterImportResult> {
     if xml.len() > MAX_VOICEMEETER_XML_BYTES {
-        return Err(AudLinkError::validation(
+        return Err(AudioristError::validation(
             "xml",
             "Voicemeeter XML exceeds the 2 MiB size limit",
         ));
     }
     let trimmed = xml.trim_start_matches('\u{FEFF}').trim();
     if trimmed.is_empty() {
-        return Err(AudLinkError::validation("xml", "Voicemeeter XML is empty"));
+        return Err(AudioristError::validation("xml", "Voicemeeter XML is empty"));
     }
 
     let doc = parse_xml_document(trimmed)?;
     if !doc.has_vm_root {
-        return Err(AudLinkError::validation(
+        return Err(AudioristError::validation(
             "xml",
             "missing <VBAudioVoicemeeterSettings> root element",
         ));
     }
     if doc.strips.is_empty() && doc.buses.is_empty() {
-        return Err(AudLinkError::validation(
+        return Err(AudioristError::validation(
             "xml",
             "Voicemeeter XML contains no strips or buses",
         ));
@@ -594,7 +594,7 @@ pub fn parse_voicemeeter_xml(
 }
 
 /// Maps Voicemeeter strip DSP (Denoiser, Limit, Comp / Gate / Audibility, 3-band and Potato
-/// parametric EQ) onto `ch`, clamping every value to AudLink's canonical ranges.
+/// parametric EQ) onto `ch`, clamping every value to Audiorist's canonical ranges.
 fn apply_strip_dsp(attrs: &HashMap<String, String>, ch: &mut ChannelState) {
     let f = |keys: &[&str]| parse_f32_attr(attrs, keys);
     let has_any = |keys: &[&str]| keys.iter().any(|k| attrs.contains_key(*k));
@@ -1307,7 +1307,7 @@ pub(crate) fn walk_xml_tags(input: &str, mut on_tag: impl FnMut(XmlTag)) -> Resu
 
         if input[i..].starts_with("<!--") {
             let Some(end) = input[i + 4..].find("-->") else {
-                return Err(AudLinkError::validation(
+                return Err(AudioristError::validation(
                     "xml",
                     "malformed XML: unclosed comment",
                 ));
@@ -1317,7 +1317,7 @@ pub(crate) fn walk_xml_tags(input: &str, mut on_tag: impl FnMut(XmlTag)) -> Resu
         }
         if input[i..].starts_with("<?") {
             let Some(end) = input[i + 2..].find("?>") else {
-                return Err(AudLinkError::validation(
+                return Err(AudioristError::validation(
                     "xml",
                     "malformed XML: unclosed XML declaration",
                 ));
@@ -1327,7 +1327,7 @@ pub(crate) fn walk_xml_tags(input: &str, mut on_tag: impl FnMut(XmlTag)) -> Resu
         }
         if input[i..].starts_with("<![CDATA[") {
             let Some(end) = input[i + 9..].find("]]>") else {
-                return Err(AudLinkError::validation(
+                return Err(AudioristError::validation(
                     "xml",
                     "malformed XML: unclosed CDATA section",
                 ));
@@ -1337,7 +1337,7 @@ pub(crate) fn walk_xml_tags(input: &str, mut on_tag: impl FnMut(XmlTag)) -> Resu
         }
         if input[i..].starts_with("<!") {
             let Some(end) = input[i + 2..].find('>') else {
-                return Err(AudLinkError::validation(
+                return Err(AudioristError::validation(
                     "xml",
                     "malformed XML: unclosed declaration",
                 ));
@@ -1351,20 +1351,20 @@ pub(crate) fn walk_xml_tags(input: &str, mut on_tag: impl FnMut(XmlTag)) -> Resu
             let close_name = read_name(input, &mut i)?;
             skip_ws(bytes, &mut i);
             if bytes.get(i) != Some(&b'>') {
-                return Err(AudLinkError::validation(
+                return Err(AudioristError::validation(
                     "xml",
                     format!("malformed XML: expected '>' closing </{close_name}>"),
                 ));
             }
             i += 1;
             let expected = stack.pop().ok_or_else(|| {
-                AudLinkError::validation(
+                AudioristError::validation(
                     "xml",
                     format!("malformed XML: unexpected closing tag </{close_name}>"),
                 )
             })?;
             if !expected.eq_ignore_ascii_case(&close_name) {
-                return Err(AudLinkError::validation(
+                return Err(AudioristError::validation(
                     "xml",
                     format!("malformed XML: expected </{expected}>, found </{close_name}>"),
                 ));
@@ -1388,13 +1388,13 @@ pub(crate) fn walk_xml_tags(input: &str, mut on_tag: impl FnMut(XmlTag)) -> Resu
     }
 
     if !saw_any_tag {
-        return Err(AudLinkError::validation(
+        return Err(AudioristError::validation(
             "xml",
             "malformed XML: no elements found",
         ));
     }
     if let Some(unclosed) = stack.last() {
-        return Err(AudLinkError::validation(
+        return Err(AudioristError::validation(
             "xml",
             format!("malformed XML: unclosed tag <{unclosed}>"),
         ));
@@ -1410,7 +1410,7 @@ fn parse_open_tag(input: &str, i: &mut usize) -> Result<(RawTag, bool)> {
     loop {
         skip_ws(bytes, i);
         let Some(&b) = bytes.get(*i) else {
-            return Err(AudLinkError::validation(
+            return Err(AudioristError::validation(
                 "xml",
                 format!("malformed XML: unclosed tag <{name}>"),
             ));
@@ -1422,7 +1422,7 @@ fn parse_open_tag(input: &str, i: &mut usize) -> Result<(RawTag, bool)> {
         if b == b'/' {
             *i += 1;
             if bytes.get(*i) != Some(&b'>') {
-                return Err(AudLinkError::validation(
+                return Err(AudioristError::validation(
                     "xml",
                     format!("malformed XML: expected '/>' in <{name}>"),
                 ));
@@ -1434,7 +1434,7 @@ fn parse_open_tag(input: &str, i: &mut usize) -> Result<(RawTag, bool)> {
         let attr_name = read_name(input, i)?;
         skip_ws(bytes, i);
         if bytes.get(*i) != Some(&b'=') {
-            return Err(AudLinkError::validation(
+            return Err(AudioristError::validation(
                 "xml",
                 format!("malformed XML: expected '=' after attribute `{attr_name}`"),
             ));
@@ -1444,7 +1444,7 @@ fn parse_open_tag(input: &str, i: &mut usize) -> Result<(RawTag, bool)> {
         let quote = match bytes.get(*i).copied() {
             Some(q @ (b'\'' | b'"')) => q,
             _ => {
-                return Err(AudLinkError::validation(
+                return Err(AudioristError::validation(
                     "xml",
                     format!("malformed XML: expected quoted value for `{attr_name}`"),
                 ));
@@ -1453,7 +1453,7 @@ fn parse_open_tag(input: &str, i: &mut usize) -> Result<(RawTag, bool)> {
         *i += 1;
         let val_start = *i;
         let Some(rel_end) = input[*i..].find(quote as char) else {
-            return Err(AudLinkError::validation(
+            return Err(AudioristError::validation(
                 "xml",
                 format!("malformed XML: unclosed quote for attribute `{attr_name}`"),
             ));
@@ -1481,7 +1481,7 @@ fn read_name(input: &str, i: &mut usize) -> Result<String> {
         }
     }
     if *i == start {
-        return Err(AudLinkError::validation(
+        return Err(AudioristError::validation(
             "xml",
             "malformed XML: expected tag or attribute name",
         ));
@@ -1743,7 +1743,7 @@ mod tests {
         ] {
             let err = parse_voicemeeter_xml(bad, &[]).expect_err(&format!("must reject: {bad}"));
             assert!(
-                matches!(err, AudLinkError::Validation { .. }),
+                matches!(err, AudioristError::Validation { .. }),
                 "expected Validation error for `{bad}`, got {err:?}"
             );
         }

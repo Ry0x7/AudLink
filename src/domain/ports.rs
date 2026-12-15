@@ -8,7 +8,7 @@ use crate::domain::models::{
     EndpointAppSession, MeterSnapshot, MixerState, OutputBus, Profile, ProfileSummary,
     RecorderStatus, RecordingSource, SoundPad, WavBitDepth,
 };
-use crate::error::{AudLinkError, Result};
+use crate::error::{AudioristError, Result};
 
 /// Domain-owned audio hardware/mock adapter contract.
 ///
@@ -86,7 +86,7 @@ pub trait AudioBackend: Send + Sync {
         _source: RecordingSource,
         _bit_depth: WavBitDepth,
     ) -> Result<RecorderStatus> {
-        Err(AudLinkError::AudioBackend(format!(
+        Err(AudioristError::AudioBackend(format!(
             "recording is not supported by the `{}` backend",
             self.backend_name()
         )))
@@ -159,7 +159,7 @@ pub trait AudioBackend: Send + Sync {
     /// Switches the OS default playback endpoint (all roles) to `device_id`.
     /// Only ever called from an explicit user action, never automatically.
     fn set_default_playback_endpoint(&self, _device_id: &str) -> Result<()> {
-        Err(AudLinkError::AudioBackend(
+        Err(AudioristError::AudioBackend(
             "switching Windows default playback device is not supported by this backend".to_owned(),
         ))
     }
@@ -169,8 +169,8 @@ pub trait AudioBackend: Send + Sync {
     fn set_telemetry_power_mode(&self, _eco_mode: bool, _ui_hidden: bool) {}
 
     #[doc(hidden)]
-    fn unsupported(&self, what: &str) -> AudLinkError {
-        AudLinkError::AudioBackend(format!(
+    fn unsupported(&self, what: &str) -> AudioristError {
+        AudioristError::AudioBackend(format!(
             "{what} is not supported by the `{}` backend",
             self.backend_name()
         ))
