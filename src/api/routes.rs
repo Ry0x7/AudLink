@@ -479,7 +479,9 @@ pub async fn scan_plugins(State(service): SharedService) -> ApiResult<Json<Vec<P
     let dirs = service.plugin_scan_dirs();
     let catalog = tokio::task::spawn_blocking(move || scan_plugin_dirs(&dirs))
         .await
-        .map_err(|e| ApiError::from(AudioristError::Internal(format!("plugin scan failed: {e}"))))?;
+        .map_err(|e| {
+            ApiError::from(AudioristError::Internal(format!("plugin scan failed: {e}")))
+        })?;
     service.set_plugin_catalog(catalog.clone());
     Ok(Json(catalog))
 }

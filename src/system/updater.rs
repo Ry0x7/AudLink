@@ -694,13 +694,17 @@ mod tests {
     fn sha256sums_lookup_is_exact() {
         let a = "a".repeat(64);
         let b = "B".repeat(64);
-        let text =
-            format!("{a}  Audiorist-Setup-0.1.3-x64.exe\r\n{b} *audiorist.exe\nnothex  other.txt\n");
+        let text = format!(
+            "{a}  Audiorist-Setup-0.1.3-x64.exe\r\n{b} *audiorist.exe\nnothex  other.txt\n"
+        );
         assert_eq!(
             parse_sha256sums(&text, "Audiorist-Setup-0.1.3-x64.exe").as_deref(),
             Some(a.as_str())
         );
-        assert_eq!(parse_sha256sums(&text, "audiorist.exe"), Some("b".repeat(64)));
+        assert_eq!(
+            parse_sha256sums(&text, "audiorist.exe"),
+            Some("b".repeat(64))
+        );
         assert_eq!(parse_sha256sums(&text, "other.txt"), None);
         assert_eq!(parse_sha256sums(&text, "audiorist"), None);
     }
@@ -736,6 +740,8 @@ mod tests {
         );
         assert!(script.contains("Wait-Process -Id 42 -Timeout 15"));
         assert!(script.contains(r"-Destination 'D:\Tools\Bob''s Audiorist\audiorist.exe' -Force"));
-        assert!(script.contains(r"Start-Process -FilePath 'D:\Tools\Bob''s Audiorist\audiorist.exe'"));
+        assert!(
+            script.contains(r"Start-Process -FilePath 'D:\Tools\Bob''s Audiorist\audiorist.exe'")
+        );
     }
 }

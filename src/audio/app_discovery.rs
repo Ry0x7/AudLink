@@ -728,7 +728,9 @@ fn mutate_app_sessions(
 
     super::wasapi_backend::run_in_mta_thread(move || -> crate::Result<()> {
         let enumerator = wasapi::DeviceEnumerator::new().map_err(|e| {
-            crate::error::AudioristError::AudioBackend(format!("WASAPI DeviceEnumerator failed: {e}"))
+            crate::error::AudioristError::AudioBackend(format!(
+                "WASAPI DeviceEnumerator failed: {e}"
+            ))
         })?;
         let device = find_render_device(&enumerator, &endpoint_owned).ok_or_else(|| {
             crate::error::AudioristError::AudioBackend(format!(

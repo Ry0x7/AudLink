@@ -217,7 +217,9 @@ impl MixerView {
                         div()
                             .text_size(px(TEXT_CONTROL))
                             .text_color(p.text_secondary)
-                            .child("Everything Audiorist does, in plain English. Press F1 anytime."),
+                            .child(
+                                "Everything Audiorist does, in plain English. Press F1 anytime.",
+                            ),
                     ),
             );
 

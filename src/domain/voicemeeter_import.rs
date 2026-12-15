@@ -136,7 +136,10 @@ pub fn parse_voicemeeter_xml(
     }
     let trimmed = xml.trim_start_matches('\u{FEFF}').trim();
     if trimmed.is_empty() {
-        return Err(AudioristError::validation("xml", "Voicemeeter XML is empty"));
+        return Err(AudioristError::validation(
+            "xml",
+            "Voicemeeter XML is empty",
+        ));
     }
 
     let doc = parse_xml_document(trimmed)?;

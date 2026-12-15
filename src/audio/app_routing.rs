@@ -541,7 +541,10 @@ fn score_discord_output(device: &AudioDeviceInfo, provider: VirtualSinkProvider)
     }
     let base: u32 = match provider {
         VirtualSinkProvider::AudioristVad => {
-            if is_audiorist_mic || lower.contains("audiorist stream") || lower.contains("stream mix") {
+            if is_audiorist_mic
+                || lower.contains("audiorist stream")
+                || lower.contains("stream mix")
+            {
                 100
             } else {
                 65

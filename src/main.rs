@@ -22,7 +22,9 @@ use audiorist::domain::validation::{validate_engine_config, validate_mixer_snaps
 use audiorist::storage::{
     create_profile_repository, seed_default_profiles, InMemoryProfileRepository,
 };
-use audiorist::system::settings::{default_settings_path, load_settings, MixerLayout, UserSettings};
+use audiorist::system::settings::{
+    default_settings_path, load_settings, MixerLayout, UserSettings,
+};
 use audiorist::system::single_instance::{SingleInstanceGuard, SingleInstanceStatus};
 use audiorist::system::state_store::{
     default_profiles_dir, default_state_path, flush_mixer_state, load_mixer_state,
@@ -486,7 +488,8 @@ fn run() -> audiorist::Result<()> {
 }
 
 fn init_tracing(filter: &str) {
-    let env_filter = EnvFilter::try_new(filter).unwrap_or_else(|_| EnvFilter::new("audiorist=info"));
+    let env_filter =
+        EnvFilter::try_new(filter).unwrap_or_else(|_| EnvFilter::new("audiorist=info"));
     let _ = tracing_subscriber::fmt()
         .with_env_filter(env_filter)
         .with_target(false)

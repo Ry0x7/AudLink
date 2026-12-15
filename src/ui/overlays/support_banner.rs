@@ -43,7 +43,10 @@ impl MixerView {
                             .font_family(MONO_FONT_FAMILY)
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.text_muted)
-                            .child(format!("SUPPORT AUDIORIST · v{}", env!("CARGO_PKG_VERSION"))),
+                            .child(format!(
+                                "SUPPORT AUDIORIST · v{}",
+                                env!("CARGO_PKG_VERSION")
+                            )),
                     ),
             )
             .child(

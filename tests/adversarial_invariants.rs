@@ -350,7 +350,10 @@ fn json_file_profile_repository_adversarial_resilience() {
             "save_profile must reject `{bad}`"
         );
         assert!(
-            matches!(repo.get_profile(bad), Err(AudioristError::Validation { .. })),
+            matches!(
+                repo.get_profile(bad),
+                Err(AudioristError::Validation { .. })
+            ),
             "get_profile must reject `{bad}`"
         );
         assert!(
