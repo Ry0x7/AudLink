@@ -17,7 +17,7 @@ use crate::domain::models::{
     DEFAULT_SAMPLE_RATE, MAX_CHANNELS,
 };
 use crate::domain::ports::AudioBackend;
-use crate::error::{AudLinkError, Result};
+use crate::error::{AudioristError, Result};
 
 use super::app_discovery::process_stem;
 use super::extras::BackendExtras;
@@ -388,7 +388,7 @@ impl AudioBackend for MockAudioBackend {
         let clamped = if volume.is_finite() {
             volume.clamp(0.0, 1.0)
         } else {
-            return Err(AudLinkError::validation(
+            return Err(AudioristError::validation(
                 "volume",
                 "must be a finite number",
             ));
@@ -528,14 +528,14 @@ impl AudioBackend for MockAudioBackend {
     fn set_default_playback_endpoint(&self, device_id: &str) -> Result<()> {
         let id = device_id.trim();
         if id.is_empty() {
-            return Err(AudLinkError::validation("device_id", "must not be empty"));
+            return Err(AudioristError::validation("device_id", "must not be empty"));
         }
         let is_output = self
             .list_devices()?
             .iter()
             .any(|d| d.direction == AudioDirection::Output && d.id == id);
         if !is_output {
-            return Err(AudLinkError::not_found("output device", id));
+            return Err(AudioristError::not_found("output device", id));
         }
         self.inner
             .lock()

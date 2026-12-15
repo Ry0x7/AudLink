@@ -30,7 +30,7 @@ jobs:
           if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne "v$ver") {
             throw "Tag $env:GITHUB_REF_NAME does not match Cargo.toml version $ver"
           }
-          "AUDLINK_VERSION=$ver" >> $env:GITHUB_ENV
+          "AUDIORIST_VERSION=$ver" >> $env:GITHUB_ENV
 
       - name: Build release binary
         run: cargo build --release -j 2
@@ -39,19 +39,19 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $ver = $env:AUDLINK_VERSION
-          $info = (Get-Item target\release\audlink.exe).VersionInfo
-          if ($info.ProductName -ne 'AudLink') { throw "ProductName is '$($info.ProductName)', expected 'AudLink'" }
+          $ver = $env:AUDIORIST_VERSION
+          $info = (Get-Item target\release\audiorist.exe).VersionInfo
+          if ($info.ProductName -ne 'Audiorist') { throw "ProductName is '$($info.ProductName)', expected 'Audiorist'" }
           if (-not "$($info.FileVersion)".StartsWith($ver)) { throw "FileVersion '$($info.FileVersion)' does not start with $ver" }
-          Write-Host "audlink.exe ProductName=$($info.ProductName) FileVersion=$($info.FileVersion)"
-          python installer\verify-pe-icon.py --expect-gui target\release\audlink.exe
-          if ($LASTEXITCODE -ne 0) { throw 'audlink.exe is missing icon resources or is not a WINDOWS_GUI subsystem binary' }
+          Write-Host "audiorist.exe ProductName=$($info.ProductName) FileVersion=$($info.FileVersion)"
+          python installer\verify-pe-icon.py --expect-gui target\release\audiorist.exe
+          if ($LASTEXITCODE -ne 0) { throw 'audiorist.exe is missing icon resources or is not a WINDOWS_GUI subsystem binary' }
 
       - name: Build Windows Installer (Inno Setup)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $ver = $env:AUDLINK_VERSION
+          $ver = $env:AUDIORIST_VERSION
           function Find-Iscc {
             $c = @("${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe", "$env:ProgramFiles\Inno Setup 6\ISCC.exe") |
               Where-Object { Test-Path $_ } | Select-Object -First 1
@@ -65,40 +65,40 @@ jobs:
             $iscc = Find-Iscc
           }
           if (-not $iscc) { throw 'ISCC.exe not found' }
-          & $iscc "/DMyAppVersion=$ver" installer\AudLinkSetup.iss
+          & $iscc "/DMyAppVersion=$ver" installer\AudioristSetup.iss
           if ($LASTEXITCODE -ne 0) { throw "Inno Setup compile failed ($LASTEXITCODE)" }
 
-          $setup = "installer\dist\AudLink-Setup-$ver-x64.exe"
+          $setup = "installer\dist\Audiorist-Setup-$ver-x64.exe"
           python installer\verify-pe-icon.py $setup
           if ($LASTEXITCODE -ne 0) { throw "$setup is missing RT_ICON / RT_GROUP_ICON resources" }
           New-Item -ItemType Directory -Force -Path release-artifacts | Out-Null
-          Copy-Item $setup "release-artifacts\AudLink-Setup-$ver-x64.exe" -Force
+          Copy-Item $setup "release-artifacts\Audiorist-Setup-$ver-x64.exe" -Force
 
       - name: Package portable archive and checksums
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $ver = $env:AUDLINK_VERSION
-          $stage = Join-Path $PWD "release-stage\AudLink-$ver-win64-portable"
+          $ver = $env:AUDIORIST_VERSION
+          $stage = Join-Path $PWD "release-stage\Audiorist-$ver-win64-portable"
           $outDir = Join-Path $PWD 'release-artifacts'
           New-Item -ItemType Directory -Force -Path $stage, $outDir | Out-Null
 
-          $exe = Join-Path $PWD 'target\release\audlink.exe'
-          Copy-Item $exe (Join-Path $outDir 'audlink.exe') -Force
-          Copy-Item $exe (Join-Path $stage 'audlink.exe') -Force
-          Copy-Item (Join-Path $PWD 'installer\install-audlink.ps1') $stage -Force
-          Copy-Item (Join-Path $PWD 'installer\uninstall-audlink.ps1') $stage -Force
+          $exe = Join-Path $PWD 'target\release\audiorist.exe'
+          Copy-Item $exe (Join-Path $outDir 'audiorist.exe') -Force
+          Copy-Item $exe (Join-Path $stage 'audiorist.exe') -Force
+          Copy-Item (Join-Path $PWD 'installer\install-audiorist.ps1') $stage -Force
+          Copy-Item (Join-Path $PWD 'installer\uninstall-audiorist.ps1') $stage -Force
           Copy-Item (Join-Path $PWD 'installer\README.md') (Join-Path $stage 'README.md') -Force
           Copy-Item (Join-Path $PWD 'LICENSE') (Join-Path $stage 'LICENSE') -Force
 
-          $zipName = "AudLink-$ver-win64-portable.zip"
+          $zipName = "Audiorist-$ver-win64-portable.zip"
           $zipPath = Join-Path $outDir $zipName
           Compress-Archive -Path "$stage\*" -DestinationPath $zipPath -Force
 
           $hashes = @(
-            (Get-FileHash (Join-Path $outDir "AudLink-Setup-$ver-x64.exe") -Algorithm SHA256),
+            (Get-FileHash (Join-Path $outDir "Audiorist-Setup-$ver-x64.exe") -Algorithm SHA256),
             (Get-FileHash $zipPath -Algorithm SHA256),
-            (Get-FileHash (Join-Path $outDir 'audlink.exe') -Algorithm SHA256)
+            (Get-FileHash (Join-Path $outDir 'audiorist.exe') -Algorithm SHA256)
           ) | ForEach-Object {
             "$($_.Hash.ToLowerInvariant())  $(Split-Path -Leaf $_.Path)"
           }
@@ -112,7 +112,7 @@ jobs:
           generate_release_notes: true
           fail_on_unmatched_files: true
           files: |
-            release-artifacts/AudLink-Setup-*-x64.exe
-            release-artifacts/AudLink-*-win64-portable.zip
-            release-artifacts/audlink.exe
+            release-artifacts/Audiorist-Setup-*-x64.exe
+            release-artifacts/Audiorist-*-win64-portable.zip
+            release-artifacts/audiorist.exe
             release-artifacts/SHA256SUMS.txt

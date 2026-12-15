@@ -100,7 +100,7 @@ impl EffectsPopoverFilter {
     ];
 }
 
-/// AudLink's 9 built-in real-time DSP stages exposed in the `ChannelEffects` popover.
+/// Audiorist's 9 built-in real-time DSP stages exposed in the `ChannelEffects` popover.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BuiltinEffectKind {
     AntiFeedback,
@@ -2789,7 +2789,7 @@ impl MixerView {
                             .text_size(px(TEXT_CONTROL))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.text_primary)
-                            .child("Support AudLink"),
+                            .child("Support Audiorist"),
                     )
                     .child(
                         div()

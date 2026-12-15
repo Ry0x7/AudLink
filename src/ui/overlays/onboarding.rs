@@ -453,8 +453,8 @@ impl MixerView {
         let (step_icon, title, subtitle) = match wiz.step {
             0 => (
                 WAVE,
-                "Welcome to AudLink",
-                "Coming from Wave Link or Voicemeeter? Pick your path and AudLink sets up the rest.",
+                "Welcome to Audiorist",
+                "Coming from Wave Link or Voicemeeter? Pick your path and Audiorist sets up the rest.",
             ),
             1 => (
                 HEADPHONES,
@@ -1354,7 +1354,7 @@ impl MixerView {
                         )),
                 )
                 .when(wiz.setup_micfx, |d| {
-                    d.child(caption(format!("1. AudLink MicFX → {}", sink.name)))
+                    d.child(caption(format!("1. Audiorist MicFX → {}", sink.name)))
                         .child(caption(format!("2. Discord Input Device → {hint}")))
                 })
                 .child(

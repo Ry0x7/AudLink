@@ -64,7 +64,7 @@ const SYSTEM_PROCESSES: &[&str] = &[
     "dashost",
     "msmpeng",
     "securityhealthservice",
-    "audlink",
+    "audiorist",
     "audiorist",
 ];
 
@@ -350,7 +350,7 @@ pub fn resolve_pid(
 ///
 /// Running `PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE` on an ancestor
 /// (such as `explorer.exe`, a terminal, or a parent launcher) would capture
-/// AudLink's own render streams — including the user's mic — causing an instant loop.
+/// Audiorist's own render streams — including the user's mic — causing an instant loop.
 pub fn is_self_or_ancestor(processes: &[ProcessEntry], candidate_pid: u32, own_pid: u32) -> bool {
     if candidate_pid == 0 || own_pid == 0 {
         return false;
@@ -709,14 +709,14 @@ fn mutate_app_sessions(
 ) -> crate::Result<()> {
     let endpoint_owned = endpoint_id.trim().to_owned();
     if endpoint_owned.is_empty() {
-        return Err(crate::error::AudLinkError::validation(
+        return Err(crate::error::AudioristError::validation(
             "endpoint_id",
             "must not be empty",
         ));
     }
     let target_stem = process_stem(process_name);
     if target_stem.is_empty() && pid.is_none() {
-        return Err(crate::error::AudLinkError::validation(
+        return Err(crate::error::AudioristError::validation(
             "process_name",
             "must not be empty",
         ));
@@ -728,10 +728,12 @@ fn mutate_app_sessions(
 
     super::wasapi_backend::run_in_mta_thread(move || -> crate::Result<()> {
         let enumerator = wasapi::DeviceEnumerator::new().map_err(|e| {
-            crate::error::AudLinkError::AudioBackend(format!("WASAPI DeviceEnumerator failed: {e}"))
+            crate::error::AudioristError::AudioBackend(format!(
+                "WASAPI DeviceEnumerator failed: {e}"
+            ))
         })?;
         let device = find_render_device(&enumerator, &endpoint_owned).ok_or_else(|| {
-            crate::error::AudLinkError::AudioBackend(format!(
+            crate::error::AudioristError::AudioBackend(format!(
                 "render endpoint `{endpoint_owned}` unavailable"
             ))
         })?;
@@ -766,11 +768,11 @@ fn mutate_app_sessions(
                 Err(e) => last_err = Some(e.to_string()),
             }
         })
-        .map_err(crate::error::AudLinkError::AudioBackend)?;
+        .map_err(crate::error::AudioristError::AudioBackend)?;
 
         if applied == 0 {
             if let Some(err) = last_err {
-                return Err(crate::error::AudLinkError::AudioBackend(format!(
+                return Err(crate::error::AudioristError::AudioBackend(format!(
                     "failed to update audio session on `{endpoint_owned}`: {err}"
                 )));
             }
@@ -778,7 +780,7 @@ fn mutate_app_sessions(
         Ok(())
     })
     .unwrap_or_else(|| {
-        Err(crate::error::AudLinkError::AudioBackend(
+        Err(crate::error::AudioristError::AudioBackend(
             "failed to spawn WASAPI MTA session thread".to_owned(),
         ))
     })
@@ -858,7 +860,7 @@ mod tests {
             p(202, 200, "chrome.exe"),
             p(300, 1, "Spotify.exe"),
             p(400, 1, "Discord.exe"),
-            p(500, 1, "audlink.exe"),
+            p(500, 1, "audiorist.exe"),
             p(600, 1, "zz.exe"),
         ];
         let sessions: HashSet<u32> = [202, 400].into_iter().collect();
@@ -888,12 +890,12 @@ mod tests {
 
     #[test]
     fn self_and_ancestor_processes_are_excluded_from_app_list_and_tree_capture() {
-        // explorer(10) -> WindowsTerminal(20) -> audlink(30)
+        // explorer(10) -> WindowsTerminal(20) -> audiorist(30)
         // explorer(10) -> chrome(100) -> chrome(101 audio service)
         let procs = [
             p(10, 4, "explorer.exe"),
             p(20, 10, "WindowsTerminal.exe"),
-            p(30, 20, "audlink.exe"),
+            p(30, 20, "audiorist.exe"),
             p(100, 10, "chrome.exe"),
             p(101, 100, "chrome.exe"),
             p(200, 10, "Spotify.exe"),
@@ -904,14 +906,14 @@ mod tests {
         assert!(!is_self_or_ancestor(&procs, 100, 30));
         assert!(!is_self_or_ancestor(&procs, 101, 30));
 
-        // Ancestors (explorer, WindowsTerminal) and self (audlink) are omitted from the app picker.
+        // Ancestors (explorer, WindowsTerminal) and self (audiorist) are omitted from the app picker.
         let sessions: HashSet<u32> = [101, 200].into_iter().collect();
         let apps = build_app_list(&procs, &sessions, 30);
         let names: Vec<_> = apps.iter().map(|a| a.display_name.as_str()).collect();
         assert_eq!(names, ["Chrome", "Spotify"]);
 
         // `resolve_app_tree_pid` promotes Chrome's audio child (101) to Chrome's own root (100)
-        // without climbing into explorer (10), and strictly refuses any ancestor of audlink.
+        // without climbing into explorer (10), and strictly refuses any ancestor of audiorist.
         assert_eq!(
             resolve_app_tree_pid(&procs, "chrome.exe", Some(101), 30),
             Some(100)
@@ -925,7 +927,7 @@ mod tests {
             None
         );
         assert_eq!(
-            resolve_app_tree_pid(&procs, "audlink.exe", Some(30), 30),
+            resolve_app_tree_pid(&procs, "audiorist.exe", Some(30), 30),
             None
         );
     }
@@ -936,7 +938,7 @@ mod tests {
         //                                  -> crashpad_handler(9999)
         let procs = [
             p(10, 4, "explorer.exe"),
-            p(30, 10, "audlink.exe"),
+            p(30, 10, "audiorist.exe"),
             p(20388, 10, "spotifast.exe"),
             p(6104, 20388, "soloist.exe"),
             p(2112, 6104, "soloist.exe"),
@@ -961,7 +963,7 @@ mod tests {
         let procs = [
             p(4, 0, "System"),
             p(10, 4, "explorer.exe"),
-            p(30, 10, "audlink.exe"),
+            p(30, 10, "audiorist.exe"),
             p(40, 10, "audiorist.exe"),
             p(50, 10, "svchost.exe"),
             p(200, 10, "chrome.exe"),

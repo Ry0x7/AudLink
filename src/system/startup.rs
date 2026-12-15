@@ -11,10 +11,10 @@ mod imp {
         HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ,
     };
 
-    use crate::error::{AudLinkError, Result};
+    use crate::error::{AudioristError, Result};
 
     const RUN_KEY: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
-    const VALUE_NAME: PCWSTR = w!("AudLink");
+    const VALUE_NAME: PCWSTR = w!("Audiorist");
 
     /// Closes the registry key on drop.
     struct Key(HKEY);
@@ -34,7 +34,7 @@ mod imp {
         if status == ERROR_SUCCESS {
             Ok(Key(hkey))
         } else {
-            Err(AudLinkError::Internal(format!(
+            Err(AudioristError::Internal(format!(
                 "cannot open Run registry key: {status:?}"
             )))
         }
@@ -68,20 +68,20 @@ mod imp {
         if status == ERROR_SUCCESS || (command.is_none() && status == ERROR_FILE_NOT_FOUND) {
             Ok(())
         } else {
-            Err(AudLinkError::Internal(format!(
+            Err(AudioristError::Internal(format!(
                 "cannot update startup registry value: {status:?}"
             )))
         }
     }
 }
 
-/// Run-key command line: `"C:\path\audlink.exe"` plus ` --minimized` when requested.
+/// Run-key command line: `"C:\path\audiorist.exe"` plus ` --minimized` when requested.
 pub fn startup_command(exe: &std::path::Path, start_minimized: bool) -> String {
     let flag = if start_minimized { " --minimized" } else { "" };
     format!("\"{}\"{flag}", exe.display())
 }
 
-/// Whether the `AudLink` Run value exists for the current user.
+/// Whether the `Audiorist` Run value exists for the current user.
 #[cfg(windows)]
 pub fn is_startup_enabled() -> bool {
     imp::is_enabled()
@@ -92,7 +92,7 @@ pub fn is_startup_enabled() -> bool {
 pub fn set_startup_enabled(enabled: bool, start_minimized: bool) -> Result<()> {
     if enabled {
         let exe = std::env::current_exe().map_err(|e| {
-            crate::error::AudLinkError::Internal(format!("cannot resolve current exe: {e}"))
+            crate::error::AudioristError::Internal(format!("cannot resolve current exe: {e}"))
         })?;
         imp::set_enabled(Some(&startup_command(&exe, start_minimized)))
     } else {
@@ -118,14 +118,14 @@ mod tests {
 
     #[test]
     fn startup_command_appends_minimized_flag_only_when_requested() {
-        let exe = Path::new(r"C:\Program Files\AudLink\audlink.exe");
+        let exe = Path::new(r"C:\Program Files\Audiorist\audiorist.exe");
         assert_eq!(
             startup_command(exe, false),
-            r#""C:\Program Files\AudLink\audlink.exe""#
+            r#""C:\Program Files\Audiorist\audiorist.exe""#
         );
         assert_eq!(
             startup_command(exe, true),
-            r#""C:\Program Files\AudLink\audlink.exe" --minimized"#
+            r#""C:\Program Files\Audiorist\audiorist.exe" --minimized"#
         );
     }
 }

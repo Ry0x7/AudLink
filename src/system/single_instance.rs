@@ -9,10 +9,10 @@ use tokio::sync::mpsc;
 
 use crate::error::Result;
 
-pub const DEFAULT_MUTEX_NAME: &str = r"Local\AudLink.SingleInstance.v1";
-pub const DEFAULT_EVENT_NAME: &str = r"Local\AudLink.ActivateWindow.v1";
+pub const DEFAULT_MUTEX_NAME: &str = r"Local\Audiorist.SingleInstance.v1";
+pub const DEFAULT_EVENT_NAME: &str = r"Local\Audiorist.ActivateWindow.v1";
 
-/// Result of attempting to claim the AudLink GUI single-instance lock.
+/// Result of attempting to claim the Audiorist GUI single-instance lock.
 pub enum SingleInstanceStatus {
     /// This process is the primary instance; `activate_rx` fires whenever a
     /// secondary launch asks us to show and foreground the main window.
@@ -33,7 +33,7 @@ pub struct SingleInstanceGuard {
 }
 
 impl SingleInstanceGuard {
-    /// Claims the default AudLink single-instance lock or wakes the existing instance.
+    /// Claims the default Audiorist single-instance lock or wakes the existing instance.
     pub fn acquire() -> Result<SingleInstanceStatus> {
         Self::acquire_named(DEFAULT_MUTEX_NAME, DEFAULT_EVENT_NAME)
     }
@@ -81,7 +81,7 @@ mod imp {
     };
     use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, ASFW_ANY};
 
-    use crate::error::{AudLinkError, Result};
+    use crate::error::{AudioristError, Result};
 
     /// RAII Win32 kernel handle closed on drop.
     struct OwnedHandle(HANDLE);
@@ -140,7 +140,7 @@ mod imp {
         // SAFETY: NUL-terminated wide string; last error is read immediately after CreateMutexW.
         let (mutex, already_exists) = unsafe {
             let handle = CreateMutexW(None, false, PCWSTR(mutex_w.as_ptr())).map_err(|e| {
-                AudLinkError::Internal(format!("CreateMutexW({mutex_name}) failed: {e}"))
+                AudioristError::Internal(format!("CreateMutexW({mutex_name}) failed: {e}"))
             })?;
             let exists = GetLastError() == ERROR_ALREADY_EXISTS;
             (OwnedHandle(handle), exists)
@@ -163,20 +163,20 @@ mod imp {
         // SAFETY: auto-reset named activation event + manual-reset unnamed shutdown event.
         let activate_event = unsafe {
             let h = CreateEventW(None, false, false, PCWSTR(event_w.as_ptr())).map_err(|e| {
-                AudLinkError::Internal(format!("CreateEventW({event_name}) failed: {e}"))
+                AudioristError::Internal(format!("CreateEventW({event_name}) failed: {e}"))
             })?;
             OwnedHandle(h)
         };
         let stop_event = unsafe {
             let h = CreateEventW(None, true, false, PCWSTR::null())
-                .map_err(|e| AudLinkError::Internal(format!("CreateEventW(stop) failed: {e}")))?;
+                .map_err(|e| AudioristError::Internal(format!("CreateEventW(stop) failed: {e}")))?;
             OwnedHandle(h)
         };
 
         let activate_raw = activate_event.raw();
         let stop_raw = stop_event.raw();
         let thread = std::thread::Builder::new()
-            .name("audlink-single-instance".to_owned())
+            .name("audiorist-single-instance".to_owned())
             .spawn(move || {
                 let handles = [
                     HANDLE(activate_raw as *mut c_void),
@@ -195,7 +195,7 @@ mod imp {
                 }
             })
             .map_err(|e| {
-                AudLinkError::Internal(format!("failed to spawn single-instance listener: {e}"))
+                AudioristError::Internal(format!("failed to spawn single-instance listener: {e}"))
             })?;
 
         Ok(Some(Guard {
@@ -218,8 +218,8 @@ mod tests {
     #[test]
     fn secondary_instance_wakes_primary_and_releases_cleanly_on_drop() {
         let suffix = Uuid::new_v4();
-        let mutex_name = format!(r"Local\AudLink.TestSingleInstance.{suffix}");
-        let event_name = format!(r"Local\AudLink.TestActivate.{suffix}");
+        let mutex_name = format!(r"Local\Audiorist.TestSingleInstance.{suffix}");
+        let event_name = format!(r"Local\Audiorist.TestActivate.{suffix}");
 
         let (guard, mut rx) = match SingleInstanceGuard::acquire_named(&mutex_name, &event_name)
             .expect("primary acquire")

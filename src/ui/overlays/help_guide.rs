@@ -211,13 +211,15 @@ impl MixerView {
                         div()
                             .text_size(px(TEXT_PAGE_TITLE))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("AudLink Guide"),
+                            .child("Audiorist Guide"),
                     )
                     .child(
                         div()
                             .text_size(px(TEXT_CONTROL))
                             .text_color(p.text_secondary)
-                            .child("Everything AudLink does, in plain English. Press F1 anytime."),
+                            .child(
+                                "Everything Audiorist does, in plain English. Press F1 anytime.",
+                            ),
                     ),
             );
 

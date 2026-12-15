@@ -2,7 +2,7 @@
 //!
 //! All values carry sane local-first defaults so the binary runs with zero
 //! environment setup and zero secrets. Every variable is validated; invalid
-//! values produce [`AudLinkError::Validation`] instead of panicking.
+//! values produce [`AudioristError::Validation`] instead of panicking.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -13,32 +13,32 @@ use crate::domain::models::{
     MIN_BUFFER_FRAMES, SUPPORTED_SAMPLE_RATES,
 };
 use crate::domain::ports::ProfileRepository;
-use crate::error::{AudLinkError, Result};
+use crate::error::{AudioristError, Result};
 use crate::storage::create_profile_repository;
 
 const DEFAULT_BIND_ADDR: &str = "127.0.0.1:1824";
-const DEFAULT_LOG_FILTER: &str = "audlink=info,tower_http=info";
+const DEFAULT_LOG_FILTER: &str = "audiorist=info,tower_http=info";
 
-/// Runtime configuration for the AudLink binary (audio backend, embedded
+/// Runtime configuration for the Audiorist binary (audio backend, embedded
 /// HTTP API bind address, profile storage location, engine parameters).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppConfig {
-    /// Local control API bind address (`AUDLINK_BIND_ADDR`).
+    /// Local control API bind address (`AUDIORIST_BIND_ADDR`).
     pub bind_addr: SocketAddr,
-    /// Audio backend selector: `"auto" | "wasapi" | "mock"` (`AUDLINK_AUDIO_BACKEND`).
+    /// Audio backend selector: `"auto" | "wasapi" | "mock"` (`AUDIORIST_AUDIO_BACKEND`).
     pub audio_backend: String,
-    /// Directory for JSON profile files (`AUDLINK_PROFILES_DIR`).
+    /// Directory for JSON profile files (`AUDIORIST_PROFILES_DIR`).
     ///
     /// `None` selects the in-memory profile repository; `Some(dir)` selects
     /// the atomic JSON-file repository rooted at `dir`.
     pub profiles_dir: Option<PathBuf>,
-    /// Runs without the GPUI desktop window when `true` (`AUDLINK_HEADLESS`).
+    /// Runs without the GPUI desktop window when `true` (`AUDIORIST_HEADLESS`).
     pub headless: bool,
-    /// Audio engine sample rate in Hz (`AUDLINK_SAMPLE_RATE`).
+    /// Audio engine sample rate in Hz (`AUDIORIST_SAMPLE_RATE`).
     pub sample_rate: u32,
-    /// Audio engine buffer size in frames (`AUDLINK_BUFFER_FRAMES`).
+    /// Audio engine buffer size in frames (`AUDIORIST_BUFFER_FRAMES`).
     pub buffer_frames: u32,
-    /// `tracing_subscriber` env-filter directive (`AUDLINK_LOG_FILTER`).
+    /// `tracing_subscriber` env-filter directive (`AUDIORIST_LOG_FILTER`).
     pub log_filter: String,
 }
 
@@ -60,33 +60,33 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
-    /// Builds configuration from `AUDLINK_*` environment variables,
+    /// Builds configuration from `AUDIORIST_*` environment variables,
     /// falling back to [`Default`] values for unset variables.
     ///
     /// Invalid values (unparseable bind address, unsupported sample rate,
     /// out-of-range buffer size, unknown backend, malformed boolean) return
-    /// [`AudLinkError::Validation`] naming the offending variable.
+    /// [`AudioristError::Validation`] naming the offending variable.
     pub fn from_env() -> Result<Self> {
         let defaults = Self::default();
 
-        let bind_addr = match env_non_empty("AUDLINK_BIND_ADDR") {
+        let bind_addr = match env_non_empty("AUDIORIST_BIND_ADDR") {
             Some(raw) => raw.parse::<SocketAddr>().map_err(|err| {
-                AudLinkError::validation(
-                    "AUDLINK_BIND_ADDR",
+                AudioristError::validation(
+                    "AUDIORIST_BIND_ADDR",
                     format!("must be a valid socket address (got `{raw}`): {err}"),
                 )
             })?,
             None => defaults.bind_addr,
         };
 
-        let audio_backend = match env_non_empty("AUDLINK_AUDIO_BACKEND") {
+        let audio_backend = match env_non_empty("AUDIORIST_AUDIO_BACKEND") {
             Some(raw) => {
                 let normalized = raw.trim().to_ascii_lowercase();
                 if matches!(normalized.as_str(), "auto" | "wasapi" | "mock") {
                     normalized
                 } else {
-                    return Err(AudLinkError::validation(
-                        "AUDLINK_AUDIO_BACKEND",
+                    return Err(AudioristError::validation(
+                        "AUDIORIST_AUDIO_BACKEND",
                         format!("must be one of `auto`, `wasapi`, or `mock` (got `{raw}`)"),
                     ));
                 }
@@ -94,24 +94,24 @@ impl AppConfig {
             None => defaults.audio_backend,
         };
 
-        let profiles_dir = env_non_empty("AUDLINK_PROFILES_DIR").map(PathBuf::from);
+        let profiles_dir = env_non_empty("AUDIORIST_PROFILES_DIR").map(PathBuf::from);
 
-        let headless = match env_non_empty("AUDLINK_HEADLESS") {
-            Some(raw) => parse_bool_env("AUDLINK_HEADLESS", &raw)?,
+        let headless = match env_non_empty("AUDIORIST_HEADLESS") {
+            Some(raw) => parse_bool_env("AUDIORIST_HEADLESS", &raw)?,
             None => defaults.headless,
         };
 
-        let sample_rate = match env_non_empty("AUDLINK_SAMPLE_RATE") {
+        let sample_rate = match env_non_empty("AUDIORIST_SAMPLE_RATE") {
             Some(raw) => {
                 let parsed: u32 = raw.trim().parse().map_err(|err| {
-                    AudLinkError::validation(
-                        "AUDLINK_SAMPLE_RATE",
+                    AudioristError::validation(
+                        "AUDIORIST_SAMPLE_RATE",
                         format!("must be an unsigned integer (got `{raw}`): {err}"),
                     )
                 })?;
                 if !SUPPORTED_SAMPLE_RATES.contains(&parsed) {
-                    return Err(AudLinkError::validation(
-                        "AUDLINK_SAMPLE_RATE",
+                    return Err(AudioristError::validation(
+                        "AUDIORIST_SAMPLE_RATE",
                         format!("must be one of {SUPPORTED_SAMPLE_RATES:?} (got {parsed})"),
                     ));
                 }
@@ -120,17 +120,17 @@ impl AppConfig {
             None => defaults.sample_rate,
         };
 
-        let buffer_frames = match env_non_empty("AUDLINK_BUFFER_FRAMES") {
+        let buffer_frames = match env_non_empty("AUDIORIST_BUFFER_FRAMES") {
             Some(raw) => {
                 let parsed: u32 = raw.trim().parse().map_err(|err| {
-                    AudLinkError::validation(
-                        "AUDLINK_BUFFER_FRAMES",
+                    AudioristError::validation(
+                        "AUDIORIST_BUFFER_FRAMES",
                         format!("must be an unsigned integer (got `{raw}`): {err}"),
                     )
                 })?;
                 if !(MIN_BUFFER_FRAMES..=MAX_BUFFER_FRAMES).contains(&parsed) {
-                    return Err(AudLinkError::validation(
-                        "AUDLINK_BUFFER_FRAMES",
+                    return Err(AudioristError::validation(
+                        "AUDIORIST_BUFFER_FRAMES",
                         format!(
                             "must be between {MIN_BUFFER_FRAMES} and {MAX_BUFFER_FRAMES} (got {parsed})"
                         ),
@@ -141,7 +141,7 @@ impl AppConfig {
             None => defaults.buffer_frames,
         };
 
-        let log_filter = env_non_empty("AUDLINK_LOG_FILTER").unwrap_or(defaults.log_filter);
+        let log_filter = env_non_empty("AUDIORIST_LOG_FILTER").unwrap_or(defaults.log_filter);
 
         Ok(Self {
             bind_addr,
@@ -198,7 +198,7 @@ fn parse_bool_env(field: &str, raw: &str) -> Result<bool> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "true" | "1" | "yes" | "on" => Ok(true),
         "false" | "0" | "no" | "off" => Ok(false),
-        _ => Err(AudLinkError::validation(
+        _ => Err(AudioristError::validation(
             field,
             format!("must be a boolean such as `true` or `false` (got `{raw}`)"),
         )),
@@ -218,7 +218,7 @@ mod tests {
         assert!(!config.headless);
         assert_eq!(config.sample_rate, 48_000);
         assert_eq!(config.buffer_frames, 256);
-        assert_eq!(config.log_filter, "audlink=info,tower_http=info");
+        assert_eq!(config.log_filter, "audiorist=info,tower_http=info");
         assert!(!config.uses_file_profiles());
         assert_eq!(config.audio_engine_config().sample_rate, 48_000);
         assert_eq!(config.audio_engine_config().buffer_frames, 256);
@@ -228,25 +228,25 @@ mod tests {
     fn from_env_parses_valid_and_rejects_invalid_values() {
         // Single test touching process env to avoid cross-test races.
         let keys = [
-            "AUDLINK_BIND_ADDR",
-            "AUDLINK_AUDIO_BACKEND",
-            "AUDLINK_PROFILES_DIR",
-            "AUDLINK_HEADLESS",
-            "AUDLINK_SAMPLE_RATE",
-            "AUDLINK_BUFFER_FRAMES",
-            "AUDLINK_LOG_FILTER",
+            "AUDIORIST_BIND_ADDR",
+            "AUDIORIST_AUDIO_BACKEND",
+            "AUDIORIST_PROFILES_DIR",
+            "AUDIORIST_HEADLESS",
+            "AUDIORIST_SAMPLE_RATE",
+            "AUDIORIST_BUFFER_FRAMES",
+            "AUDIORIST_LOG_FILTER",
         ];
         for key in keys {
             std::env::remove_var(key);
         }
 
-        std::env::set_var("AUDLINK_BIND_ADDR", "127.0.0.1:9000");
-        std::env::set_var("AUDLINK_AUDIO_BACKEND", "Mock");
-        std::env::set_var("AUDLINK_HEADLESS", "true");
-        std::env::set_var("AUDLINK_SAMPLE_RATE", "96000");
-        std::env::set_var("AUDLINK_BUFFER_FRAMES", "512");
-        std::env::set_var("AUDLINK_PROFILES_DIR", "profiles");
-        std::env::set_var("AUDLINK_LOG_FILTER", "audlink=debug");
+        std::env::set_var("AUDIORIST_BIND_ADDR", "127.0.0.1:9000");
+        std::env::set_var("AUDIORIST_AUDIO_BACKEND", "Mock");
+        std::env::set_var("AUDIORIST_HEADLESS", "true");
+        std::env::set_var("AUDIORIST_SAMPLE_RATE", "96000");
+        std::env::set_var("AUDIORIST_BUFFER_FRAMES", "512");
+        std::env::set_var("AUDIORIST_PROFILES_DIR", "profiles");
+        std::env::set_var("AUDIORIST_LOG_FILTER", "audiorist=debug");
 
         let config = AppConfig::from_env().expect("valid env parses");
         assert_eq!(config.bind_addr.to_string(), "127.0.0.1:9000");
@@ -255,17 +255,17 @@ mod tests {
         assert_eq!(config.sample_rate, 96_000);
         assert_eq!(config.buffer_frames, 512);
         assert_eq!(config.profiles_dir, Some(PathBuf::from("profiles")));
-        assert_eq!(config.log_filter, "audlink=debug");
+        assert_eq!(config.log_filter, "audiorist=debug");
         assert!(config.uses_file_profiles());
 
         for (key, bad) in [
-            ("AUDLINK_BIND_ADDR", "not-an-address"),
-            ("AUDLINK_AUDIO_BACKEND", "alsa"),
-            ("AUDLINK_HEADLESS", "maybe"),
-            ("AUDLINK_SAMPLE_RATE", "12345"),
-            ("AUDLINK_SAMPLE_RATE", "loud"),
-            ("AUDLINK_BUFFER_FRAMES", "16"),
-            ("AUDLINK_BUFFER_FRAMES", "99999"),
+            ("AUDIORIST_BIND_ADDR", "not-an-address"),
+            ("AUDIORIST_AUDIO_BACKEND", "alsa"),
+            ("AUDIORIST_HEADLESS", "maybe"),
+            ("AUDIORIST_SAMPLE_RATE", "12345"),
+            ("AUDIORIST_SAMPLE_RATE", "loud"),
+            ("AUDIORIST_BUFFER_FRAMES", "16"),
+            ("AUDIORIST_BUFFER_FRAMES", "99999"),
         ] {
             std::env::set_var(key, bad);
             let err = AppConfig::from_env().expect_err("invalid env must be rejected");

@@ -1,5 +1,5 @@
 /**
- * AudLink Flagship Showcase — Three.js 3D Acoustic Stage, Scroll Choreography & Live Studio Console
+ * Audiorist Flagship Showcase — Three.js 3D Acoustic Stage, Scroll Choreography & Live Studio Console
  * Pure math helpers are exported at top-level so they can be verified deterministically in Node.
  */
 
@@ -12,7 +12,7 @@ const THREE_CDN_URL = "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.mo
 const MIN_GAIN_DB = -96.0;
 const MAX_GAIN_DB = 12.0;
 
-/** Exact AudLink piecewise fader taper from src/ui/theme.rs (unity 0 dB = 0.80). */
+/** Exact Audiorist piecewise fader taper from src/ui/theme.rs (unity 0 dB = 0.80). */
 const TAPER_KNOTS = [
   [MIN_GAIN_DB, 0.0],
   [-48.0, 0.15],
@@ -70,7 +70,7 @@ export function formatHz(hz) {
 }
 
 /**
- * Evaluates AudLink's 8-band studio EQ transfer curve in dB at frequency `freqHz`.
+ * Evaluates Audiorist's 8-band studio EQ transfer curve in dB at frequency `freqHz`.
  * Band 0 acts as a 12 dB/oct HPF; Band 7 acts as a smooth high shelf; Bands 1..6 are peaking bells.
  */
 export function evaluateEqCurveDb(freqHz, bands) {
@@ -170,7 +170,7 @@ export function formatClockSec(totalSec) {
 
 export const SUPPORT_SPONSORS_URL = "https://github.com/sponsors/Ry0x7";
 export const SUPPORT_KOFI_URL = "https://ko-fi.com/ry0x7";
-export const SUPPORT_POPUP_STORAGE_KEY = "audlink.supportPopup.v1";
+export const SUPPORT_POPUP_STORAGE_KEY = "audiorist.supportPopup.v1";
 export const SUPPORT_POPUP_DELAY_MS = 25_000;
 export const SUPPORT_POPUP_MIN_INTERACTION_MS = 8_000;
 export const SUPPORT_POPUP_SNOOZE_MS = 7 * 24 * 60 * 60 * 1000;
@@ -1005,7 +1005,7 @@ function initInstallAndCopy() {
 }
 
 // ============================================================================
-// Interactive Live AudLink Studio Console
+// Interactive Live Audiorist Studio Console
 // ============================================================================
 
 function initStudioConsole(appState) {
@@ -1025,7 +1025,7 @@ function initStudioConsole(appState) {
     return { tick() {}, onUserInput() {} };
   }
 
-  // Theme Switcher (8 curated AudLink themes)
+  // Theme Switcher (8 curated Audiorist themes)
   document.querySelectorAll("#theme-pills [data-theme]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const theme = btn.dataset.theme;

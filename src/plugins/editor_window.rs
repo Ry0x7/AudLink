@@ -13,7 +13,7 @@ use std::time::Duration;
 use uuid::Uuid;
 
 use super::PluginEditor;
-use crate::error::{AudLinkError, Result};
+use crate::error::{AudioristError, Result};
 
 /// Control-side handle to the STA plugin GUI thread.
 pub struct EditorThread {
@@ -44,7 +44,7 @@ impl EditorThread {
         let (tx, rx) = mpsc::channel();
         let (ready_tx, ready_rx) = mpsc::channel();
         let join = std::thread::Builder::new()
-            .name("audlink-plugin-gui".into())
+            .name("audiorist-plugin-gui".into())
             .spawn(move || imp::run(rx, ready_tx))
             .map_err(|e| e.to_string())?;
         let ctrl_hwnd = ready_rx
@@ -67,7 +67,7 @@ impl EditorThread {
             let _ = reply.send(f());
         })));
         rx.recv_timeout(REPLY_TIMEOUT).map_err(|_| {
-            AudLinkError::AudioBackend("plugin host: GUI thread did not respond".into())
+            AudioristError::AudioBackend("plugin host: GUI thread did not respond".into())
         })
     }
 
@@ -82,8 +82,8 @@ impl EditorThread {
         });
         match rx.recv_timeout(REPLY_TIMEOUT) {
             Ok(Ok(())) => Ok(()),
-            Ok(Err(e)) => Err(AudLinkError::AudioBackend(format!("plugin editor: {e}"))),
-            Err(_) => Err(AudLinkError::AudioBackend(
+            Ok(Err(e)) => Err(AudioristError::AudioBackend(format!("plugin editor: {e}"))),
+            Err(_) => Err(AudioristError::AudioBackend(
                 "plugin editor: GUI thread did not respond".into(),
             )),
         }
@@ -199,8 +199,8 @@ mod imp {
         // SAFETY: standard Win32 STA message-loop thread; every call is made on this thread.
         unsafe {
             let com_ok = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
-            let editor_class = w!("AudLinkPluginEditor");
-            let ctrl_class = w!("AudLinkPluginCtrl");
+            let editor_class = w!("AudioristPluginEditor");
+            let ctrl_class = w!("AudioristPluginCtrl");
             let hinstance = match GetModuleHandleW(None) {
                 Ok(h) => h,
                 Err(e) => {
@@ -227,7 +227,7 @@ mod imp {
             let ctrl_hwnd = match CreateWindowExW(
                 WINDOW_EX_STYLE(0),
                 ctrl_class,
-                w!("AudLinkPluginCtrl"),
+                w!("AudioristPluginCtrl"),
                 WINDOW_STYLE(0),
                 0,
                 0,
@@ -270,7 +270,7 @@ mod imp {
     }
 
     unsafe fn drain_commands() {
-        let editor_class = w!("AudLinkPluginEditor");
+        let editor_class = w!("AudioristPluginEditor");
         loop {
             // Release the `CMD_RX` borrow before running each command so nested message pumps
             // inside plugin `load`/`open`/`close` can safely process further `WM_WAKE` events.

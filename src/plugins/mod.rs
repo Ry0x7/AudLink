@@ -26,7 +26,7 @@ use crate::domain::models::{
     ChannelId, MixerState, PluginDescriptor, PluginFormat, PluginParamValue, PluginSlotState,
 };
 use crate::dsp::sanitize_sample;
-use crate::error::{AudLinkError, Result};
+use crate::error::{AudioristError, Result};
 
 pub use scanner::{default_scan_dirs, scan_plugins};
 
@@ -92,8 +92,8 @@ pub fn load_plugin(
     }
 }
 
-pub(crate) fn plugin_error(path: &str, msg: impl std::fmt::Display) -> AudLinkError {
-    AudLinkError::AudioBackend(format!("plugin {path}: {msg}"))
+pub(crate) fn plugin_error(path: &str, msg: impl std::fmt::Display) -> AudioristError {
+    AudioristError::AudioBackend(format!("plugin {path}: {msg}"))
 }
 
 struct RackEntry {
@@ -494,22 +494,22 @@ impl PluginHostManager {
         self.editors
             .get_or_init(editor_window::EditorThread::spawn)
             .as_ref()
-            .map_err(|e| AudLinkError::AudioBackend(format!("plugin editor thread: {e}")))
+            .map_err(|e| AudioristError::AudioBackend(format!("plugin editor thread: {e}")))
     }
 
-    /// Opens (or focuses) the slot's native editor window titled `AudLink — <name>`.
+    /// Opens (or focuses) the slot's native editor window titled `Audiorist — <name>`.
     pub fn open_plugin_editor(&self, channel_id: ChannelId, slot_id: Uuid) -> Result<()> {
         let (title, editor) = {
             let mut entries = self.rack.entries.lock();
             let entry = entries
                 .iter_mut()
                 .find(|e| e.channel_id == channel_id && e.slot.slot_id == slot_id)
-                .ok_or_else(|| AudLinkError::not_found("plugin slot", slot_id.to_string()))?;
+                .ok_or_else(|| AudioristError::not_found("plugin slot", slot_id.to_string()))?;
             let editor = entry
                 .instance
                 .editor()
-                .ok_or_else(|| AudLinkError::validation("plugin", "this plugin has no editor"))?;
-            (format!("AudLink \u{2014} {}", entry.slot.name), editor)
+                .ok_or_else(|| AudioristError::validation("plugin", "this plugin has no editor"))?;
+            (format!("Audiorist \u{2014} {}", entry.slot.name), editor)
         };
         self.editor_thread()?.open(slot_id, title, editor)
     }

@@ -26,7 +26,7 @@ use crate::domain::models::{
     RecordingFileInfo, RecordingSource, RoutingDiagnostics, SoundPad, SpatialConfig, WavBitDepth,
 };
 use crate::domain::MixerService;
-use crate::error::AudLinkError;
+use crate::error::AudioristError;
 use crate::plugins::scan_plugins as scan_plugin_dirs;
 
 type SharedService = State<Arc<MixerService>>;
@@ -36,7 +36,7 @@ type SharedService = State<Arc<MixerService>>;
 /// so clients always see `400` + `{error:{code,message,field}}`.
 fn json_body<T>(payload: Result<Json<T>, JsonRejection>) -> ApiResult<T> {
     payload.map(|Json(value)| value).map_err(|rejection| {
-        ApiError::from(AudLinkError::validation(
+        ApiError::from(AudioristError::validation(
             "body",
             format!("invalid JSON body: {rejection}"),
         ))
@@ -49,7 +49,7 @@ fn parse_channel_id(raw: &str) -> ApiResult<ChannelId> {
 
 fn parse_mix_id(raw: &str) -> ApiResult<MixId> {
     MixId::parse_str(raw.trim()).map_err(|_| {
-        ApiError::from(AudLinkError::validation(
+        ApiError::from(AudioristError::validation(
             "mix_id",
             format!("invalid mix id: {raw}"),
         ))
@@ -323,7 +323,7 @@ pub async fn start_recording(
         RecorderStartRequest::default()
     } else {
         serde_json::from_slice(&body)
-            .map_err(|e| ApiError::from(AudLinkError::validation("body", e.to_string())))?
+            .map_err(|e| ApiError::from(AudioristError::validation("body", e.to_string())))?
     };
     let source = req
         .source
@@ -346,7 +346,7 @@ pub async fn set_audition(
         return Ok(Json(service.set_audition_custom_mix(mix_id)?));
     }
     let bus = request.bus.ok_or_else(|| {
-        ApiError::from(AudLinkError::validation(
+        ApiError::from(AudioristError::validation(
             "bus",
             "must provide `bus` (`monitor`, `stream`, `both`) or `custom_mix_id`",
         ))
@@ -413,7 +413,7 @@ pub async fn delete_profile(
 
 fn parse_slot_id(raw: &str) -> ApiResult<uuid::Uuid> {
     uuid::Uuid::parse_str(raw.trim()).map_err(|_| {
-        ApiError::from(AudLinkError::validation(
+        ApiError::from(AudioristError::validation(
             "slot_id",
             format!("invalid plugin slot id: {raw}"),
         ))
@@ -479,7 +479,9 @@ pub async fn scan_plugins(State(service): SharedService) -> ApiResult<Json<Vec<P
     let dirs = service.plugin_scan_dirs();
     let catalog = tokio::task::spawn_blocking(move || scan_plugin_dirs(&dirs))
         .await
-        .map_err(|e| ApiError::from(AudLinkError::Internal(format!("plugin scan failed: {e}"))))?;
+        .map_err(|e| {
+            ApiError::from(AudioristError::Internal(format!("plugin scan failed: {e}")))
+        })?;
     service.set_plugin_catalog(catalog.clone());
     Ok(Json(catalog))
 }

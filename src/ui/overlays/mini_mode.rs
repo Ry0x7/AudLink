@@ -100,7 +100,7 @@ impl MixerView {
                         div()
                             .text_size(px(TEXT_CONTROL))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("AudLink"),
+                            .child("Audiorist"),
                     )
                     .child(div().size(px(5.5)).rounded(px(RADIUS_PILL)).bg(if running {
                         p.success

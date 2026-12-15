@@ -37,7 +37,7 @@ pub const FULL_WINDOW_HEIGHT_PX: f32 = 780.0;
 pub const MINI_WINDOW_WIDTH_PX: f32 = 400.0;
 pub const MINI_WINDOW_HEIGHT_PX: f32 = 560.0;
 
-/// The AudLink studio design system: Fluent's elevation/interaction/animation rules with the
+/// The Audiorist studio design system: Fluent's elevation/interaction/animation rules with the
 /// studio radii, 4px spacing grid, and Segoe UI Variable type scale layered on top.
 pub fn studio() -> &'static DesignSystem {
     static STUDIO: LazyLock<DesignSystem> = LazyLock::new(|| DesignSystem {

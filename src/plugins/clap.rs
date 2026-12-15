@@ -420,7 +420,7 @@ impl ClapPlugin {
         let host = Box::new(ClapHost {
             version: HOST_VERSION,
             host_data: null_mut(),
-            name: c"AudLink".as_ptr(),
+            name: c"Audiorist".as_ptr(),
             vendor: c"Chryypt".as_ptr(),
             url: c"".as_ptr(),
             host_version: c"0.1.0".as_ptr(),

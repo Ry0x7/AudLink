@@ -19,13 +19,13 @@ use crate::domain::models::{
     MIN_LIMITER_RELEASE_MS, MIN_SPATIAL_AZIMUTH_DEG, MIN_SPATIAL_CROSSFEED, MIN_SPATIAL_DEPTH,
     MIN_SPATIAL_ORBIT_RATE_HZ, MIN_SPATIAL_WIDTH, SUPPORTED_SAMPLE_RATES,
 };
-use crate::error::{AudLinkError, Result};
+use crate::error::{AudioristError, Result};
 
 pub fn validate_finite(field: &str, value: f32) -> Result<()> {
     if value.is_finite() {
         Ok(())
     } else {
-        Err(AudLinkError::validation(
+        Err(AudioristError::validation(
             field,
             "must be a finite number (NaN/Inf rejected)",
         ))
@@ -37,7 +37,7 @@ pub fn validate_range(field: &str, value: f32, min: f32, max: f32) -> Result<()>
     if (min..=max).contains(&value) {
         Ok(())
     } else {
-        Err(AudLinkError::validation(
+        Err(AudioristError::validation(
             field,
             format!("must be between {min} and {max}"),
         ))
@@ -51,16 +51,16 @@ pub fn validate_gain_db(field: &str, gain_db: f32) -> Result<()> {
 pub fn validate_name(field: &str, raw: &str) -> Result<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err(AudLinkError::validation(field, "must not be empty"));
+        return Err(AudioristError::validation(field, "must not be empty"));
     }
     if trimmed.chars().count() > MAX_NAME_LEN {
-        return Err(AudLinkError::validation(
+        return Err(AudioristError::validation(
             field,
             format!("must be at most {MAX_NAME_LEN} characters"),
         ));
     }
     if trimmed.chars().any(|c| c.is_control()) {
-        return Err(AudLinkError::validation(
+        return Err(AudioristError::validation(
             field,
             "must not contain control characters",
         ));
@@ -72,7 +72,7 @@ pub fn validate_name(field: &str, raw: &str) -> Result<String> {
 pub fn validate_profile_name(raw: &str) -> Result<String> {
     let name = validate_name("profile_name", raw)?;
     if name.contains('/') || name.contains('\\') || name.contains("..") || name == "." {
-        return Err(AudLinkError::validation(
+        return Err(AudioristError::validation(
             "profile_name",
             "must not contain path separators or traversal segments",
         ));
@@ -84,10 +84,10 @@ pub fn validate_profile_name(raw: &str) -> Result<String> {
 pub fn validate_ident(field: &str, raw: &str) -> Result<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err(AudLinkError::validation(field, "must not be empty"));
+        return Err(AudioristError::validation(field, "must not be empty"));
     }
     if trimmed.chars().count() > MAX_IDENT_LEN || trimmed.chars().any(char::is_control) {
-        return Err(AudLinkError::validation(
+        return Err(AudioristError::validation(
             field,
             format!("must be at most {MAX_IDENT_LEN} printable characters"),
         ));
@@ -111,7 +111,7 @@ pub fn validate_audio_source(source: &AudioSource) -> Result<AudioSource> {
             isolated_device_name,
         } => {
             if *pid == Some(0) {
-                return Err(AudLinkError::validation(
+                return Err(AudioristError::validation(
                     "source.pid",
                     "must not be the idle process",
                 ));
@@ -168,7 +168,7 @@ pub fn validate_plugin_slot(slot: &PluginSlotState) -> Result<()> {
     validate_ident("plugin.name", &slot.name)?;
     validate_ident("plugin.path", &slot.path)?;
     if slot.parameters.len() > MAX_PLUGIN_PARAMS {
-        return Err(AudLinkError::LimitExceeded {
+        return Err(AudioristError::LimitExceeded {
             resource: "plugin parameters",
             max: MAX_PLUGIN_PARAMS,
         });
@@ -191,7 +191,7 @@ pub fn validate_color_accent(field: &str, raw: &str) -> Result<String> {
     if valid {
         Ok(trimmed.to_ascii_uppercase())
     } else {
-        Err(AudLinkError::validation(
+        Err(AudioristError::validation(
             field,
             "must be a 6-digit hex color like #3B82F6",
         ))
@@ -398,7 +398,7 @@ pub fn validate_sound_pad(pad: &SoundPad) -> Result<()> {
     match (&pad.file_path, &pad.builtin_synth) {
         (Some(path), None) => validate_ident("sound_pad.file_path", path).map(|_| ()),
         (None, Some(synth)) => validate_ident("sound_pad.builtin_synth", synth).map(|_| ()),
-        _ => Err(AudLinkError::validation(
+        _ => Err(AudioristError::validation(
             "sound_pad",
             "exactly one of file_path or builtin_synth must be set",
         )),
@@ -421,13 +421,13 @@ pub fn validate_simple_fx(config: &SimpleFxConfig) -> Result<()> {
 
 pub fn validate_engine_config(config: &AudioEngineConfig) -> Result<()> {
     if !SUPPORTED_SAMPLE_RATES.contains(&config.sample_rate) {
-        return Err(AudLinkError::validation(
+        return Err(AudioristError::validation(
             "engine.sample_rate",
             format!("must be one of {SUPPORTED_SAMPLE_RATES:?}"),
         ));
     }
     if !(MIN_BUFFER_FRAMES..=MAX_BUFFER_FRAMES).contains(&config.buffer_frames) {
-        return Err(AudLinkError::validation(
+        return Err(AudioristError::validation(
             "engine.buffer_frames",
             format!("must be between {MIN_BUFFER_FRAMES} and {MAX_BUFFER_FRAMES}"),
         ));
@@ -506,7 +506,7 @@ pub fn validate_channel_state(channel: &ChannelState) -> Result<()> {
         .iter()
         .try_for_each(validate_mix_send)?;
     if channel.plugins.len() > MAX_CHANNEL_PLUGINS {
-        return Err(AudLinkError::LimitExceeded {
+        return Err(AudioristError::LimitExceeded {
             resource: "channel plugins",
             max: MAX_CHANNEL_PLUGINS,
         });
@@ -526,7 +526,7 @@ pub fn validate_master_bus(master: &MasterBusState) -> Result<()> {
     ] {
         if let Some(raw) = label.map(str::trim).filter(|s| !s.is_empty()) {
             if raw.chars().count() > 40 || raw.chars().any(char::is_control) {
-                return Err(AudLinkError::validation(
+                return Err(AudioristError::validation(
                     field,
                     "must be at most 40 printable characters",
                 ));
@@ -538,7 +538,7 @@ pub fn validate_master_bus(master: &MasterBusState) -> Result<()> {
 
 pub fn validate_mixer_snapshot(snapshot: &MixerSnapshot) -> Result<()> {
     if snapshot.channels.len() > MAX_CHANNELS {
-        return Err(AudLinkError::LimitExceeded {
+        return Err(AudioristError::LimitExceeded {
             resource: "channels",
             max: MAX_CHANNELS,
         });
@@ -546,7 +546,7 @@ pub fn validate_mixer_snapshot(snapshot: &MixerSnapshot) -> Result<()> {
     let mut seen: HashSet<ChannelId> = HashSet::with_capacity(snapshot.channels.len());
     for ch in &snapshot.channels {
         if !seen.insert(ch.id) {
-            return Err(AudLinkError::Conflict(format!(
+            return Err(AudioristError::Conflict(format!(
                 "duplicate channel id `{}`",
                 ch.id
             )));
@@ -556,7 +556,7 @@ pub fn validate_mixer_snapshot(snapshot: &MixerSnapshot) -> Result<()> {
     validate_master_bus(&snapshot.master)?;
     validate_engine_config(&snapshot.engine)?;
     if snapshot.custom_mixes.len() > MAX_CUSTOM_MIXES {
-        return Err(AudLinkError::LimitExceeded {
+        return Err(AudioristError::LimitExceeded {
             resource: "custom mixes",
             max: MAX_CUSTOM_MIXES,
         });
@@ -564,7 +564,7 @@ pub fn validate_mixer_snapshot(snapshot: &MixerSnapshot) -> Result<()> {
     let mut mix_ids = HashSet::with_capacity(snapshot.custom_mixes.len());
     for mix in &snapshot.custom_mixes {
         if !mix_ids.insert(mix.id) {
-            return Err(AudLinkError::Conflict(format!(
+            return Err(AudioristError::Conflict(format!(
                 "duplicate mix id `{}`",
                 mix.id
             )));

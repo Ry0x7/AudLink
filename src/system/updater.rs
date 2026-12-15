@@ -8,23 +8,23 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
-use crate::error::{AudLinkError, Result};
+use crate::error::{AudioristError, Result};
 
-const LATEST_RELEASE_API: &str = "https://api.github.com/repos/Ry0x7/AudLink/releases/latest";
+const LATEST_RELEASE_API: &str = "https://api.github.com/repos/Ry0x7/Audiorist/releases/latest";
 const ALLOWED_HOSTS: [&str; 4] = [
     "github.com",
     "api.github.com",
     "objects.githubusercontent.com",
     "release-assets.githubusercontent.com",
 ];
-const PORTABLE_EXE_NAME: &str = "audlink.exe";
+const PORTABLE_EXE_NAME: &str = "audiorist.exe";
 const SHA256SUMS_NAME: &str = "SHA256SUMS.txt";
 const MAX_API_BYTES: usize = 1 << 20;
 const MAX_SUMS_BYTES: usize = 64 << 10;
 const MAX_ASSET_BYTES: usize = 256 << 20;
 
-fn update_err(message: impl Into<String>) -> AudLinkError {
-    AudLinkError::Internal(format!("update: {}", message.into()))
+fn update_err(message: impl Into<String>) -> AudioristError {
+    AudioristError::Internal(format!("update: {}", message.into()))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -111,7 +111,7 @@ pub fn parse_github_release_json(json: &str) -> Result<ReleaseInfo> {
     };
     Ok(ReleaseInfo {
         version: version.to_string(),
-        installer_url: asset_url(&|n| n.starts_with("AudLink-Setup-") && n.ends_with("-x64.exe")),
+        installer_url: asset_url(&|n| n.starts_with("Audiorist-Setup-") && n.ends_with("-x64.exe")),
         portable_exe_url: asset_url(&|n| n == PORTABLE_EXE_NAME),
         sha256sums_url: asset_url(&|n| n == SHA256SUMS_NAME),
         notes_summary: release
@@ -323,7 +323,7 @@ pub fn download_and_apply_update(release: &ReleaseInfo) -> Result<PreparedUpdate
     validate_release_url(sums_url)?;
     let name = asset_file_name(url).ok_or_else(|| update_err("unexpected asset name"))?;
 
-    let dir = std::env::temp_dir().join("audlink-update");
+    let dir = std::env::temp_dir().join("audiorist-update");
     fs::create_dir_all(&dir).map_err(|e| update_err(format!("temp dir: {e}")))?;
     let file = dir.join(name);
     let _ = fs::remove_file(&file);
@@ -463,7 +463,7 @@ mod net {
         validate_release_url(url)?;
         let (host, path) = split_https_url(url).ok_or_else(|| update_err("bad URL"))?;
         let net_err = |what: &str, e: windows::core::Error| update_err(format!("{what}: {e}"));
-        let agent = wide(&format!("AudLink/{}", env!("CARGO_PKG_VERSION")));
+        let agent = wide(&format!("Audiorist/{}", env!("CARGO_PKG_VERSION")));
         let host = wide(host);
         let path = wide(path);
         let verb = wide("GET");
@@ -626,8 +626,8 @@ mod tests {
     #[test]
     fn url_allowlist_is_strict() {
         for ok in [
-            "https://github.com/Ry0x7/AudLink/releases/tag/v0.1.3",
-            "https://api.github.com/repos/Ry0x7/AudLink/releases/latest",
+            "https://github.com/Ry0x7/Audiorist/releases/tag/v0.1.3",
+            "https://api.github.com/repos/Ry0x7/Audiorist/releases/latest",
             "https://objects.githubusercontent.com/x?sig=1",
             "https://release-assets.githubusercontent.com/y",
         ] {
@@ -651,13 +651,13 @@ mod tests {
 
     const RELEASE_JSON: &str = r#"{
         "tag_name": "v0.1.3",
-        "html_url": "https://github.com/Ry0x7/AudLink/releases/tag/v0.1.3",
+        "html_url": "https://github.com/Ry0x7/Audiorist/releases/tag/v0.1.3",
         "body": "Faster meters.\n\nFixes.",
         "assets": [
-            {"name": "AudLink-0.1.3-win64-portable.zip", "browser_download_url": "https://github.com/Ry0x7/AudLink/releases/download/v0.1.3/AudLink-0.1.3-win64-portable.zip"},
-            {"name": "AudLink-Setup-0.1.3-x64.exe", "browser_download_url": "https://github.com/Ry0x7/AudLink/releases/download/v0.1.3/AudLink-Setup-0.1.3-x64.exe"},
-            {"name": "audlink.exe", "browser_download_url": "https://evil.example/audlink.exe"},
-            {"name": "SHA256SUMS.txt", "browser_download_url": "https://github.com/Ry0x7/AudLink/releases/download/v0.1.3/SHA256SUMS.txt"}
+            {"name": "Audiorist-0.1.3-win64-portable.zip", "browser_download_url": "https://github.com/Ry0x7/Audiorist/releases/download/v0.1.3/Audiorist-0.1.3-win64-portable.zip"},
+            {"name": "Audiorist-Setup-0.1.3-x64.exe", "browser_download_url": "https://github.com/Ry0x7/Audiorist/releases/download/v0.1.3/Audiorist-Setup-0.1.3-x64.exe"},
+            {"name": "audiorist.exe", "browser_download_url": "https://evil.example/audiorist.exe"},
+            {"name": "SHA256SUMS.txt", "browser_download_url": "https://github.com/Ry0x7/Audiorist/releases/download/v0.1.3/SHA256SUMS.txt"}
         ]
     }"#;
 
@@ -670,7 +670,7 @@ mod tests {
             .installer_url
             .as_deref()
             .unwrap()
-            .ends_with("AudLink-Setup-0.1.3-x64.exe"));
+            .ends_with("Audiorist-Setup-0.1.3-x64.exe"));
         assert_eq!(rel.portable_exe_url, None, "off-allowlist asset is dropped");
         assert!(rel.sha256sums_url.is_some());
         assert_eq!(rel.notes_summary, "Faster meters.\n\nFixes.");
@@ -694,30 +694,34 @@ mod tests {
     fn sha256sums_lookup_is_exact() {
         let a = "a".repeat(64);
         let b = "B".repeat(64);
-        let text =
-            format!("{a}  AudLink-Setup-0.1.3-x64.exe\r\n{b} *audlink.exe\nnothex  other.txt\n");
+        let text = format!(
+            "{a}  Audiorist-Setup-0.1.3-x64.exe\r\n{b} *audiorist.exe\nnothex  other.txt\n"
+        );
         assert_eq!(
-            parse_sha256sums(&text, "AudLink-Setup-0.1.3-x64.exe").as_deref(),
+            parse_sha256sums(&text, "Audiorist-Setup-0.1.3-x64.exe").as_deref(),
             Some(a.as_str())
         );
-        assert_eq!(parse_sha256sums(&text, "audlink.exe"), Some("b".repeat(64)));
+        assert_eq!(
+            parse_sha256sums(&text, "audiorist.exe"),
+            Some("b".repeat(64))
+        );
         assert_eq!(parse_sha256sums(&text, "other.txt"), None);
-        assert_eq!(parse_sha256sums(&text, "audlink"), None);
+        assert_eq!(parse_sha256sums(&text, "audiorist"), None);
     }
 
     #[test]
     fn install_mode_and_asset_names() {
         let dir = tempfile::tempdir().unwrap();
-        let exe = dir.path().join("audlink.exe");
+        let exe = dir.path().join("audiorist.exe");
         assert_eq!(detect_install_mode(&exe), InstallMode::Portable);
         fs::write(dir.path().join("unins000.exe"), b"").unwrap();
         assert_eq!(detect_install_mode(&exe), InstallMode::InnoSetup);
 
         assert_eq!(
             asset_file_name(
-                "https://github.com/o/r/releases/download/v1/AudLink-Setup-1.0.0-x64.exe"
+                "https://github.com/o/r/releases/download/v1/Audiorist-Setup-1.0.0-x64.exe"
             ),
-            Some("AudLink-Setup-1.0.0-x64.exe")
+            Some("Audiorist-Setup-1.0.0-x64.exe")
         );
         assert_eq!(
             asset_file_name("https://github.com/o/r/..%2f..%2fx.exe"),
@@ -730,12 +734,14 @@ mod tests {
     fn portable_script_quotes_paths() {
         let script = portable_swap_script(
             42,
-            Path::new(r"C:\Temp\audlink-update\audlink.exe"),
-            Path::new(r"D:\Tools\Bob's AudLink\audlink.exe"),
-            Path::new(r"C:\Temp\audlink-update"),
+            Path::new(r"C:\Temp\audiorist-update\audiorist.exe"),
+            Path::new(r"D:\Tools\Bob's Audiorist\audiorist.exe"),
+            Path::new(r"C:\Temp\audiorist-update"),
         );
         assert!(script.contains("Wait-Process -Id 42 -Timeout 15"));
-        assert!(script.contains(r"-Destination 'D:\Tools\Bob''s AudLink\audlink.exe' -Force"));
-        assert!(script.contains(r"Start-Process -FilePath 'D:\Tools\Bob''s AudLink\audlink.exe'"));
+        assert!(script.contains(r"-Destination 'D:\Tools\Bob''s Audiorist\audiorist.exe' -Force"));
+        assert!(
+            script.contains(r"Start-Process -FilePath 'D:\Tools\Bob''s Audiorist\audiorist.exe'")
+        );
     }
 }

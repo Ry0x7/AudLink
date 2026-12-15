@@ -17,7 +17,7 @@ build/
 # Local runtime state & profiles
 data/
 state/
-.audlink-data/
+.audiorist-data/
 *.state.json
 *.local.json
 
@@ -36,3 +36,6 @@ graphify-out/
 HANDOFF.md
 docs/REA_WAVELINK_FINDINGS.md
 docs/REA_*_FINDINGS.md
+
+# Local recordings
+.audlink-data/

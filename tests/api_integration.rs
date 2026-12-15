@@ -17,13 +17,13 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tower::ServiceExt;
 
-use audlink::api::{build_router, serve_listener, WsCommand};
-use audlink::audio::MockAudioBackend;
-use audlink::domain::ports::{AudioBackend, ProfileRepository};
-use audlink::domain::{
+use audiorist::api::{build_router, serve_listener, WsCommand};
+use audiorist::audio::MockAudioBackend;
+use audiorist::domain::ports::{AudioBackend, ProfileRepository};
+use audiorist::domain::{
     ChannelConfig, ChannelId, ChannelKind, MixerService, MixerState, OutputBus, Profile,
 };
-use audlink::storage::{InMemoryProfileRepository, JsonFileProfileRepository};
+use audiorist::storage::{InMemoryProfileRepository, JsonFileProfileRepository};
 
 fn make_service(state: MixerState, profiles: Arc<dyn ProfileRepository>) -> Arc<MixerService> {
     let backend = Arc::new(MockAudioBackend::new());

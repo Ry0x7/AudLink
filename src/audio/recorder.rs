@@ -19,11 +19,11 @@ use rtrb::{Consumer, Producer, RingBuffer};
 use crate::domain::models::{
     MixId, OutputBus, RecorderStatus, RecordingSource, WavBitDepth, DEFAULT_SAMPLE_RATE,
 };
-use crate::error::{AudLinkError, Result};
+use crate::error::{AudioristError, Result};
 
 /// Interleaved stereo ring capacity (~0.68 s at 48 kHz).
 pub const RECORDER_RING_SAMPLES: usize = 65_536;
-pub const DEFAULT_RECORDINGS_DIR: &str = ".audlink-data/recordings";
+pub const DEFAULT_RECORDINGS_DIR: &str = ".audiorist-data/recordings";
 
 const WAV_HEADER_LEN: u64 = 44;
 const WRITER_WAKE: Duration = Duration::from_millis(10);
@@ -248,20 +248,20 @@ impl RecorderController {
     ) -> Result<RecorderStatus> {
         let mut ctl = self.control.lock().unwrap_or_else(|e| e.into_inner());
         if ctl.session.is_some() {
-            return Err(AudLinkError::Conflict(
+            return Err(AudioristError::Conflict(
                 "recorder is already recording".into(),
             ));
         }
         let mut consumer = ctl
             .consumer
             .take()
-            .ok_or_else(|| AudLinkError::Internal("recorder ring unavailable".into()))?;
+            .ok_or_else(|| AudioristError::Internal("recorder ring unavailable".into()))?;
         let sample_rate = sample_rate.max(1);
         let (path, file) = match create_wav(&self.dir, sample_rate, bit_depth) {
             Ok(v) => v,
             Err(err) => {
                 ctl.consumer = Some(consumer);
-                return Err(AudLinkError::Storage(format!(
+                return Err(AudioristError::Storage(format!(
                     "cannot create recording in `{}`: {err}",
                     self.dir.display()
                 )));
@@ -280,13 +280,13 @@ impl RecorderController {
 
         let shared = Arc::clone(&self.shared);
         let spawned = std::thread::Builder::new()
-            .name("audlink-recorder".into())
+            .name("audiorist-recorder".into())
             .spawn(move || writer_main(consumer, file, sample_rate, bit_depth, &shared));
         let handle = match spawned {
             Ok(h) => h,
             Err(err) => {
                 self.shared.active.store(false, Ordering::Release);
-                return Err(AudLinkError::Internal(format!(
+                return Err(AudioristError::Internal(format!(
                     "cannot spawn recorder thread: {err}"
                 )));
             }
@@ -309,9 +309,9 @@ impl RecorderController {
         let result = match session.handle.join() {
             Ok((consumer, io_result)) => {
                 ctl.consumer = Some(consumer);
-                io_result.map_err(|e| AudLinkError::Storage(format!("recording failed: {e}")))
+                io_result.map_err(|e| AudioristError::Storage(format!("recording failed: {e}")))
             }
-            Err(_) => Err(AudLinkError::Internal("recorder thread panicked".into())),
+            Err(_) => Err(AudioristError::Internal("recorder thread panicked".into())),
         };
         ctl.last_file = Some(session.path);
         result.map(|()| self.status_locked(&ctl))
@@ -352,9 +352,9 @@ fn create_wav(
         .unwrap_or(0);
     for n in 0u32.. {
         let name = if n == 0 {
-            format!("audlink-{stamp}.wav")
+            format!("audiorist-{stamp}.wav")
         } else {
-            format!("audlink-{stamp}-{n}.wav")
+            format!("audiorist-{stamp}-{n}.wav")
         };
         let path = dir.join(name);
         match OpenOptions::new().write(true).create_new(true).open(&path) {
@@ -498,7 +498,7 @@ mod tests {
         assert!(st.is_recording && st.active_file.is_some());
         assert!(matches!(
             rec.start(OutputBus::Monitor, 44_100),
-            Err(AudLinkError::Conflict(_))
+            Err(AudioristError::Conflict(_))
         ));
         for i in 0..1_000 {
             let s = (i as f32 / 1_000.0) - 0.5;

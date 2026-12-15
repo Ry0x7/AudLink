@@ -2627,16 +2627,16 @@ impl MixerView {
 
     pub(crate) fn open_driver_folder(&mut self, cx: &mut Context<Self>) {
         let candidates = [
-            PathBuf::from("drivers").join("audlink-vad"),
+            PathBuf::from("drivers").join("audiorist-vad"),
             std::env::current_exe()
                 .ok()
-                .and_then(|p| p.parent().map(|d| d.join("drivers").join("audlink-vad")))
+                .and_then(|p| p.parent().map(|d| d.join("drivers").join("audiorist-vad")))
                 .unwrap_or_else(|| PathBuf::from("drivers")),
         ];
         let dir = candidates
             .into_iter()
             .find(|p| p.is_dir())
-            .unwrap_or_else(|| PathBuf::from("drivers/audlink-vad"));
+            .unwrap_or_else(|| PathBuf::from("drivers/audiorist-vad"));
         open_path_in_shell(&dir, "driver folder", self, cx);
     }
 
@@ -2700,7 +2700,7 @@ impl MixerView {
         self.popover = None;
         self.save_user_settings();
         self.push_toast(
-            format!("Opened {platform} in your browser. Thank you for supporting AudLink!"),
+            format!("Opened {platform} in your browser. Thank you for supporting Audiorist!"),
             ToastKind::Info,
             cx,
         );
@@ -3976,7 +3976,7 @@ impl MixerView {
                 self.save_user_settings();
                 self.push_toast(
                     if enabled {
-                        "AudLink will launch at Windows startup"
+                        "Audiorist will launch at Windows startup"
                     } else {
                         "Removed from Windows startup"
                     },
@@ -4741,7 +4741,7 @@ mod tests {
         let mut state = MixerState::default_studio();
         let mut devices = vec![
             out("hp", "Headphones (Realtek)", true),
-            out("sys", "System (AudLink Virtual Audio)", false),
+            out("sys", "System (Audiorist Virtual Audio)", false),
         ];
         // Unpinned My Mix follows the default: same endpoint, so not isolated.
         assert!(!system_loopback_isolated(&devices, &state));
@@ -4780,7 +4780,7 @@ mod tests {
         let devices = vec![
             out("vm", "Voicemeeter Input (VB-Audio Voicemeeter VAIO)", false),
             out("spk", "Speakers (Realtek)", true),
-            out("sys", "System (AudLink Virtual Audio)", false),
+            out("sys", "System (Audiorist Virtual Audio)", false),
         ];
         // Unpinned: pick the default physical output.
         assert_eq!(
@@ -4800,7 +4800,7 @@ mod tests {
             Some("spk")
         );
         // Only virtual sinks present: refuse.
-        let virtual_only = vec![out("sys", "System (AudLink Virtual Audio)", true)];
+        let virtual_only = vec![out("sys", "System (Audiorist Virtual Audio)", true)];
         pin_my_mix(&mut state, None);
         assert_eq!(
             my_mix_target_for_isolation(&virtual_only, &state, "sys"),
@@ -4812,7 +4812,7 @@ mod tests {
     fn restore_prefers_physical_my_mix_pin_then_any_physical_output() {
         let mut state = MixerState::default_studio();
         let devices = vec![
-            out("sys", "System (AudLink Virtual Audio)", true),
+            out("sys", "System (Audiorist Virtual Audio)", true),
             out("spk", "Speakers (Realtek)", false),
             out("hp", "Headphones (USB)", false),
         ];

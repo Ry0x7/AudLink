@@ -10,11 +10,11 @@ use http_body_util::BodyExt;
 use serde_json::Value;
 use tower::ServiceExt;
 
-use audlink::api::build_router;
-use audlink::audio::MockAudioBackend;
-use audlink::domain::ports::AudioBackend;
-use audlink::domain::{MixerService, MixerState};
-use audlink::storage::InMemoryProfileRepository;
+use audiorist::api::build_router;
+use audiorist::audio::MockAudioBackend;
+use audiorist::domain::ports::AudioBackend;
+use audiorist::domain::{MixerService, MixerState};
+use audiorist::storage::InMemoryProfileRepository;
 
 fn service_with(backend: Arc<MockAudioBackend>) -> Arc<MixerService> {
     let state = MixerState::default_studio();

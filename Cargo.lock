@@ -486,7 +486,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "audlink"
+name = "audiorist"
 version = "0.2.4"
 dependencies = [
  "axum",
