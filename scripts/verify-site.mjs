@@ -272,12 +272,20 @@ assert.match(popupBlock, /id="support-popup-later"/);
 assert.match(popupBlock, /id="support-popup-never"/);
 assert.match(popupBlock, /id="support-popup-close"/);
 
-const ogCardSvg = readRepoFile("site/assets/og-card.svg");
-assert.match(
-  ogCardSvg,
-  new RegExp(`>${versionTag.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}<`),
-  `site/assets/og-card.svg must display ${versionTag}`,
-);
+const ogCardPath = path.join(repoRoot, "site/assets/og-card.png");
+assert.ok(fs.existsSync(ogCardPath), "site/assets/og-card.png must exist");
+const ogCard = fs.readFileSync(ogCardPath);
+assert.equal(ogCard.readUInt32BE(16), 1200, "site/assets/og-card.png must be 1200 px wide");
+assert.equal(ogCard.readUInt32BE(20), 630, "site/assets/og-card.png must be 630 px tall");
+for (const tag of [
+  /<meta\s+property="og:image"\s+content="https:\/\/[^"]+\/assets\/og-card\.png"/,
+  /<meta\s+property="og:image:width"\s+content="1200"/,
+  /<meta\s+property="og:image:height"\s+content="630"/,
+  /<meta\s+name="twitter:card"\s+content="summary_large_image"/,
+  /<meta\s+name="twitter:image"\s+content="https:\/\/[^"]+\/assets\/og-card\.png"/,
+]) {
+  assert.match(indexHtml, tag, `site/index.html must contain ${tag}`);
+}
 
 const innoIss = readRepoFile("installer/AudLinkSetup.iss");
 assert.match(
