@@ -445,7 +445,7 @@ pub(crate) fn prefers_exclusive_isolation(source: OutputSource, state: &MixerSta
             .custom_mixes
             .iter()
             .any(|m| m.id == id && m.kind == MixKind::Virtual),
-        OutputSource::Bus(BananaBus::B2) => true,
+        OutputSource::Bus(BananaBus::B1 | BananaBus::B2) => true,
         OutputSource::Bus(_) => false,
     }
 }
@@ -952,5 +952,22 @@ mod tests {
             vec![RefusedOutputLoopback]
         );
         assert!(!slot_is_unresolved(false, &output_loop, true));
+    }
+
+    #[test]
+    fn virtual_b1_prefers_exclusive_isolation() {
+        let state = MixerState::default_studio();
+        assert!(prefers_exclusive_isolation(
+            OutputSource::Bus(BananaBus::B1),
+            &state
+        ));
+        assert!(prefers_exclusive_isolation(
+            OutputSource::Bus(BananaBus::B2),
+            &state
+        ));
+        assert!(!prefers_exclusive_isolation(
+            OutputSource::Bus(BananaBus::A1),
+            &state
+        ));
     }
 }

@@ -2025,14 +2025,17 @@ fn run_stream(
 
     let enumerator = DeviceEnumerator::new().map_err(|e| e.to_string())?;
     let mut primary_req = state.master.monitor.output_device_id.clone();
-    let prefer_excl = |cfg: &AudioEngineConfig| cfg.exclusive_mode;
+    let mut prev_discord_safe = state.master.discord_stream_safe;
+    let prefer_excl = |cfg: &AudioEngineConfig, st: &MixerState| {
+        cfg.exclusive_mode || (st.master.discord_stream_safe && !cfg.safe_buffer_mode)
+    };
     let (mut primary, mut event, mut is_combo_laptop) = open_primary(
         &enumerator,
         primary_req.as_deref(),
         config,
         &format,
         buffer_hns,
-        prefer_excl(config),
+        prefer_excl(config, state),
     )?;
     telemetry.set_primary(primary.wire_format.label(), primary.exclusive);
     let mut safe_laptop_mode = config.safe_buffer_mode || is_combo_laptop;
@@ -2159,8 +2162,11 @@ fn run_stream(
             *state = s;
             engine.set_state(state);
             let mut outputs_changed = false;
-            if state.master.monitor.output_device_id != primary_req {
+            if state.master.monitor.output_device_id != primary_req
+                || state.master.discord_stream_safe != prev_discord_safe
+            {
                 primary_req = state.master.monitor.output_device_id.clone();
+                prev_discord_safe = state.master.discord_stream_safe;
                 monitor_spec_dirty = true;
                 // On failure keep playing on the current endpoint; BackgroundMonitor reattaches when ready.
                 if let Ok((p, e, combo)) = open_primary(
@@ -2169,11 +2175,11 @@ fn run_stream(
                     config,
                     &ctx.format,
                     buffer_hns,
-                    prefer_excl(config),
+                    prefer_excl(config, state),
                 ) {
                     is_combo_laptop = combo;
                     safe_laptop_mode = config.safe_buffer_mode || is_combo_laptop;
-                    if p.device_id != ctx.primary_id {
+                    if p.device_id != ctx.primary_id || p.exclusive != primary.exclusive {
                         outputs_changed = true;
                         install_primary(
                             p,
@@ -2230,7 +2236,7 @@ fn run_stream(
                     config,
                     &ctx.format,
                     buffer_hns,
-                    prefer_excl(config),
+                    prefer_excl(config, state),
                 ) {
                     is_combo_laptop = combo;
                     safe_laptop_mode = config.safe_buffer_mode || is_combo_laptop;

@@ -12,18 +12,20 @@ use axum::http::StatusCode;
 use axum::Json;
 
 use crate::api::dto::{
-    AddPluginRequest, ApiError, ApiResult, AuditionRequest, CreateMixRequest, DualOutputRequest,
-    HealthResponse, MixSendRequest, PlayRecordingRequest, PluginPatchRequest, PresetRequest,
-    RecorderStartRequest, ReorderRequest, SaveProfileRequest,
+    AddPluginRequest, ApiError, ApiResult, AuditionRequest, CreateMixRequest,
+    DiscordStreamSafeRequest, DualOutputRequest, HealthResponse, MixSendRequest,
+    PlayRecordingRequest, PluginPatchRequest, PresetRequest, RecorderStartRequest, ReorderRequest,
+    SaveProfileRequest,
 };
 use crate::audio::soundboard::{delete_recording as remove_recording_file, recording_path};
 use crate::audio::{list_recordings as list_recording_files, DEFAULT_RECORDINGS_DIR};
 use crate::domain::models::{
     AntiFeedbackConfig, AudioAppInfo, AudioDeviceInfo, AudioEngineConfig, AudioEngineStatus,
     AudioSource, AutoSeparateSummary, BananaBus, BusPatch, ChannelConfig, ChannelId, ChannelPatch,
-    ChannelState, CustomMixPatch, CustomMixState, DspChainConfig, EndpointAppSession,
-    MasterBusState, MixId, MixerState, PluginDescriptor, ProfileSummary, RecorderStatus,
-    RecordingFileInfo, RecordingSource, RoutingDiagnostics, SoundPad, SpatialConfig, WavBitDepth,
+    ChannelState, CustomMixPatch, CustomMixState, DiscordStreamSafeSummary, DspChainConfig,
+    EndpointAppSession, MasterBusState, MixId, MixerState, PluginDescriptor, ProfileSummary,
+    RecorderStatus, RecordingFileInfo, RecordingSource, RoutingDiagnostics, SoundPad,
+    SpatialConfig, WavBitDepth,
 };
 use crate::domain::MixerService;
 use crate::error::AudTatoError;
@@ -137,6 +139,19 @@ pub async fn apply_voicemeeter_potato_preset(
     State(service): SharedService,
 ) -> ApiResult<Json<MixerState>> {
     Ok(Json(service.apply_voicemeeter_potato_preset()?))
+}
+
+pub async fn set_discord_stream_safe(
+    State(service): SharedService,
+    body: axum::body::Bytes,
+) -> ApiResult<Json<DiscordStreamSafeSummary>> {
+    let req: DiscordStreamSafeRequest = if body.iter().all(u8::is_ascii_whitespace) {
+        DiscordStreamSafeRequest::default()
+    } else {
+        serde_json::from_slice(&body)
+            .map_err(|e| ApiError::from(AudTatoError::validation("body", e.to_string())))?
+    };
+    Ok(Json(service.set_discord_stream_safe(req.enabled)?))
 }
 
 pub async fn routing_diagnostics(

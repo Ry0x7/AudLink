@@ -1636,6 +1636,11 @@ pub struct MasterBusState {
     pub hide_stream_mix: bool,
     #[serde(default)]
     pub voicemeeter_mode: bool,
+    /// When enabled, protects Discord calls and game streams against mic/voice feedback
+    /// and hides Discord voices during whole-screen captures (prefers Exclusive Monitor when
+    /// available, or keeps Discord on direct passthrough on Shared-only headsets).
+    #[serde(default)]
+    pub discord_stream_safe: bool,
 }
 
 impl Default for MasterBusState {
@@ -1656,6 +1661,7 @@ impl Default for MasterBusState {
             hide_monitor_mix: false,
             hide_stream_mix: false,
             voicemeeter_mode: false,
+            discord_stream_safe: false,
         }
     }
 }
@@ -2125,6 +2131,25 @@ pub struct RoutingDiagnostics {
     pub system_overlap_warning: bool,
     pub duplicate_loopback_channels: Vec<ChannelId>,
     pub output_loopback_conflicts: Vec<ChannelId>,
+    #[serde(default)]
+    pub discord_feedback_risk: bool,
+    #[serde(default)]
+    pub discord_screenshare_voice_leak_risk: bool,
+    #[serde(default)]
+    pub discord_stream_safe_active: bool,
+    #[serde(default)]
+    pub primary_exclusive_active: bool,
+}
+
+/// Summary returned by the one-click Discord Stream Safe routing helper.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct DiscordStreamSafeSummary {
+    pub enabled: bool,
+    pub exclusive_monitor_active: bool,
+    pub direct_discord_passthrough: bool,
+    pub voice_channels_protected: usize,
+    pub system_overlap_resolved: bool,
+    pub notes: Vec<String>,
 }
 
 /// Result summary of one-click `auto_separate_apps`.
