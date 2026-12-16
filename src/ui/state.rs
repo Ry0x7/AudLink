@@ -3432,26 +3432,6 @@ impl MixerView {
         .detach();
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn set_voicemeeter_mode(&mut self, enabled: bool, cx: &mut Context<Self>) {
-        if enabled {
-            self.switch_to_voicemeeter_workspace(cx);
-        } else {
-            self.switch_to_wavelink_workspace(cx);
-        }
-        if self.state.master.voicemeeter_mode == enabled {
-            self.push_toast(
-                if enabled {
-                    "Voicemeeter Console Grouping enabled (independent A1-A5 / B1-B3 buses)"
-                } else {
-                    "Voicemeeter Console Grouping disabled"
-                },
-                ToastKind::Info,
-                cx,
-            );
-        }
-    }
-
     pub(crate) fn set_auto_separate_apps_on_launch(
         &mut self,
         enabled: bool,
@@ -3836,7 +3816,6 @@ impl MixerView {
         }
     }
 
-    #[allow(dead_code)]
     pub(crate) fn set_ui_mode(&mut self, mode: UiMode, cx: &mut Context<Self>) {
         let pro = mode == UiMode::Pro;
         let changed = self.prefs.ui_mode != mode || self.settings.pro_mode != pro;

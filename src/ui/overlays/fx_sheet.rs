@@ -266,7 +266,7 @@ impl MixerView {
             || ch.dsp_chain.voice_enhancer.enabled
             || ch.dsp_chain.audio_enhancer.enabled;
 
-        // 5 one-click presets
+        // 7 one-click presets
         let mut preset_row = div().flex().flex_wrap().gap(px(8.0));
         for (preset, label) in VOICE_PRESETS {
             let active = dsp_engaged && ch.simple_fx.preset == preset;
