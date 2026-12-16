@@ -84,6 +84,8 @@ fn reading_changed(a: &MeterReading, b: &MeterReading) -> bool {
         || db_diff(a.rms_left_db, b.rms_left_db)
         || db_diff(a.rms_right_db, b.rms_right_db)
         || (a.comp_gain_reduction_db - b.comp_gain_reduction_db).abs() >= GR_DB_EPSILON
+        || (a.agc_gain_db - b.agc_gain_db).abs() >= GR_DB_EPSILON
+        || (a.duck_gain_reduction_db - b.duck_gain_reduction_db).abs() >= GR_DB_EPSILON
 }
 
 #[cfg(any(windows, test))]
@@ -2586,6 +2588,7 @@ mod tests {
                     clipping: clip,
                     gate_open: false,
                     comp_gain_reduction_db: gr,
+                    ..MeterReading::default()
                 },
             }],
             monitor_master: MeterReading::default(),

@@ -22,6 +22,8 @@ pub struct Compressor {
     makeup_linear: f32,
     makeup_db: f32,
     min_gr_linear: f32,
+    knee_db: f32,
+    knee_start_linear: f32,
     attack_coeff: f32,
     release_coeff: f32,
     gain: f32,
@@ -45,6 +47,8 @@ impl Compressor {
             makeup_linear: 1.0,
             makeup_db: 0.0,
             min_gr_linear: db_to_linear(-96.0),
+            knee_db: 6.0,
+            knee_start_linear: db_to_linear(-21.0),
             attack_coeff: 0.0,
             release_coeff: 0.0,
             gain: 1.0,
@@ -73,6 +77,12 @@ impl Compressor {
             1.0
         };
         self.slope = 1.0 - 1.0 / self.ratio;
+        self.knee_db = if cfg.knee_db.is_finite() {
+            cfg.knee_db.clamp(0.0, 24.0)
+        } else {
+            6.0
+        };
+        self.knee_start_linear = db_to_linear(self.threshold_db - self.knee_db * 0.5).max(1e-12);
         self.makeup_linear = db_to_linear(cfg.makeup_gain_db.max(0.0));
         if self.makeup_linear == 0.0 {
             self.makeup_linear = 1.0;
@@ -116,11 +126,28 @@ impl Compressor {
             return (l, r);
         }
         let peak = l.abs().max(r.abs());
-        let target_gain = if peak > self.threshold_linear && self.slope > 0.0 {
-            let gr_lin = (peak * self.inv_threshold_linear)
-                .powf(-self.slope)
-                .max(self.min_gr_linear);
-            gr_lin * self.makeup_linear
+        let target_gain = if self.slope <= 0.0 {
+            self.makeup_linear
+        } else if self.knee_db <= 0.1 {
+            if peak > self.threshold_linear {
+                let gr_lin = (peak * self.inv_threshold_linear)
+                    .powf(-self.slope)
+                    .max(self.min_gr_linear);
+                gr_lin * self.makeup_linear
+            } else {
+                self.makeup_linear
+            }
+        } else if peak > self.knee_start_linear {
+            let peak_db = 20.0 * peak.log10();
+            let half_knee = 0.5 * self.knee_db;
+            let over = peak_db - self.threshold_db;
+            let gr_db = if over > half_knee {
+                -self.slope * over
+            } else {
+                let x = over + half_knee;
+                -self.slope * (x * x) / (2.0 * self.knee_db)
+            };
+            db_to_linear(gr_db.max(-96.0)).max(self.min_gr_linear) * self.makeup_linear
         } else {
             self.makeup_linear
         };
@@ -162,6 +189,7 @@ mod tests {
             attack_ms: 1.0,
             release_ms: 50.0,
             makeup_gain_db: 0.0,
+            knee_db: 0.0,
         }
     }
 
@@ -205,5 +233,34 @@ mod tests {
         comp.process_block(&mut l, &mut r);
         assert!(comp.gain_reduction_db().abs() < 0.05);
         assert!(l[4799] > 0.85);
+    }
+
+    #[test]
+    fn soft_knee_compresses_smoothly_before_threshold() {
+        let sr = 48_000u32;
+        let mut hard = Compressor::new(sr);
+        hard.set_config(&cfg(4.0), sr);
+        let mut soft = Compressor::new(sr);
+        soft.set_config(
+            &CompressorConfig {
+                knee_db: 12.0,
+                ..cfg(4.0)
+            },
+            sr,
+        );
+
+        let level = db_to_linear(-22.0);
+        let mut hl = vec![level; 1_000];
+        let mut hr = hl.clone();
+        let mut sl = hl.clone();
+        let mut sr_buf = hr.clone();
+        hard.process_block(&mut hl, &mut hr);
+        soft.process_block(&mut sl, &mut sr_buf);
+        assert!(hard.gain_reduction_db() > -0.05);
+        assert!(
+            soft.gain_reduction_db() < -0.25,
+            "soft knee should compress smoothly inside knee region, got {} dB",
+            soft.gain_reduction_db()
+        );
     }
 }

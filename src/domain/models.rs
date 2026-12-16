@@ -35,6 +35,10 @@ pub const MIN_GATE_HOLD_MS: f32 = 0.0;
 pub const MAX_GATE_HOLD_MS: f32 = 2_000.0;
 pub const MIN_GATE_RELEASE_MS: f32 = 5.0;
 pub const MAX_GATE_RELEASE_MS: f32 = 2_000.0;
+pub const MIN_GATE_HYSTERESIS_DB: f32 = 0.0;
+pub const MAX_GATE_HYSTERESIS_DB: f32 = 18.0;
+pub const MIN_GATE_RANGE_DB: f32 = -80.0;
+pub const MAX_GATE_RANGE_DB: f32 = 0.0;
 
 pub const MIN_COMP_THRESHOLD_DB: f32 = -60.0;
 pub const MAX_COMP_THRESHOLD_DB: f32 = 0.0;
@@ -46,6 +50,15 @@ pub const MIN_COMP_RELEASE_MS: f32 = 5.0;
 pub const MAX_COMP_RELEASE_MS: f32 = 2_000.0;
 pub const MIN_COMP_MAKEUP_DB: f32 = 0.0;
 pub const MAX_COMP_MAKEUP_DB: f32 = 24.0;
+pub const MIN_COMP_KNEE_DB: f32 = 0.0;
+pub const MAX_COMP_KNEE_DB: f32 = 24.0;
+
+pub const MIN_AGC_TARGET_LUFS: f32 = -30.0;
+pub const MAX_AGC_TARGET_LUFS: f32 = -6.0;
+pub const MAX_AGC_BOOST_DB: f32 = 30.0;
+pub const MAX_AGC_CUT_DB: f32 = 24.0;
+pub const MIN_AGC_FLOOR_DB: f32 = -80.0;
+pub const MAX_AGC_FLOOR_DB: f32 = -25.0;
 
 pub const MIN_LIMITER_CEILING_DB: f32 = -24.0;
 pub const MAX_LIMITER_CEILING_DB: f32 = 0.0;
@@ -558,7 +571,34 @@ pub enum VoicePreset {
     PodcastWarm,
     CrispClear,
     QuietRoom,
+    StudioAutoLevel,
+    GamingComms,
     Custom,
+}
+
+impl VoicePreset {
+    pub const ALL: [VoicePreset; 7] = [
+        VoicePreset::Natural,
+        VoicePreset::Broadcast,
+        VoicePreset::PodcastWarm,
+        VoicePreset::CrispClear,
+        VoicePreset::QuietRoom,
+        VoicePreset::StudioAutoLevel,
+        VoicePreset::GamingComms,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            VoicePreset::Natural => "Natural",
+            VoicePreset::Broadcast => "Broadcast",
+            VoicePreset::PodcastWarm => "Podcast Warm",
+            VoicePreset::CrispClear => "Crisp Clear",
+            VoicePreset::QuietRoom => "Quiet Room",
+            VoicePreset::StudioAutoLevel => "Studio Auto-Level",
+            VoicePreset::GamingComms => "Gaming Comms",
+            VoicePreset::Custom => "Custom",
+        }
+    }
 }
 
 /// Simple voice FX macros: preset label + 1-knob Comp and Gate amounts in `[0.0, 1.0]`.
@@ -743,6 +783,23 @@ pub struct NoiseGateConfig {
     pub attack_ms: f32,
     pub hold_ms: f32,
     pub release_ms: f32,
+    /// Open-minus-close threshold hysteresis width in dB (`[0.0, 18.0]`).
+    #[serde(default = "default_gate_hysteresis")]
+    pub hysteresis_db: f32,
+    /// Maximum attenuation depth when closed (`[-80.0, 0.0]` dB; `-60` = deep cut, `-14` = smooth expander).
+    #[serde(default = "default_gate_range")]
+    pub range_db: f32,
+    /// Applies a ~120 Hz sidechain high-pass filter to the detector so desk bumps do not chatter the gate.
+    #[serde(default = "default_true")]
+    pub sidechain_hpf: bool,
+}
+
+const fn default_gate_hysteresis() -> f32 {
+    4.0
+}
+
+const fn default_gate_range() -> f32 {
+    -60.0
 }
 
 impl Default for NoiseGateConfig {
@@ -753,6 +810,9 @@ impl Default for NoiseGateConfig {
             attack_ms: 5.0,
             hold_ms: 50.0,
             release_ms: 120.0,
+            hysteresis_db: default_gate_hysteresis(),
+            range_db: default_gate_range(),
+            sidechain_hpf: true,
         }
     }
 }
@@ -766,6 +826,13 @@ pub struct CompressorConfig {
     pub attack_ms: f32,
     pub release_ms: f32,
     pub makeup_gain_db: f32,
+    /// Soft-knee transition width in dB (`0.0` = hard knee, `[0.0, 24.0]`).
+    #[serde(default = "default_comp_knee")]
+    pub knee_db: f32,
+}
+
+const fn default_comp_knee() -> f32 {
+    6.0
 }
 
 impl Default for CompressorConfig {
@@ -777,8 +844,54 @@ impl Default for CompressorConfig {
             attack_ms: 10.0,
             release_ms: 100.0,
             makeup_gain_db: 0.0,
+            knee_db: default_comp_knee(),
         }
     }
+}
+
+/// Speech-aware microphone Auto-Gain (AGC) leveller with noise-floor freeze.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AutoGainConfig {
+    pub enabled: bool,
+    /// Target speech loudness in LUFS (`[-30.0, -6.0]`, default `-18.0`).
+    pub target_lufs: f32,
+    /// Maximum automatic boost applied to quiet speech in dB (`[0.0, 30.0]`).
+    pub max_boost_db: f32,
+    /// Maximum automatic attenuation on loud shouting in dB (`[0.0, 24.0]`).
+    pub max_cut_db: f32,
+    /// Below this detector RMS (dBFS), AGC holds steady instead of boosting background fan hiss.
+    pub noise_floor_db: f32,
+    /// Adaptation responsiveness in `[0.0, 1.0]` (`0.0` slow broadcast leveller .. `1.0` snappy gaming comms).
+    pub speed: f32,
+}
+
+impl Default for AutoGainConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            target_lufs: -18.0,
+            max_boost_db: 18.0,
+            max_cut_db: 12.0,
+            noise_floor_db: -52.0,
+            speed: 0.5,
+        }
+    }
+}
+
+/// Broadcast microphone enhancement stage: plosive pop reducer, breath control, warmth & presence.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VoiceEnhancerConfig {
+    pub enabled: bool,
+    /// Dynamic sub-160 Hz P/B pop suppression in `[0.0, 1.0]`.
+    pub plosive_reduction: f32,
+    /// Gentle high-band unvoiced inhale breath reduction in `[0.0, 1.0]`.
+    pub breath_control: f32,
+    /// Low-mid body/chest warmth (~200 Hz) in `[0.0, 1.0]`.
+    pub warmth: f32,
+    /// Upper-mid vocal clarity & air (~4 kHz) in `[0.0, 1.0]`.
+    pub presence: f32,
 }
 
 /// Brickwall peak limiter stage configuration.
@@ -1036,6 +1149,10 @@ pub struct DspChainConfig {
     pub spatial: SpatialConfig,
     #[serde(default)]
     pub anti_feedback: AntiFeedbackConfig,
+    #[serde(default)]
+    pub auto_gain: AutoGainConfig,
+    #[serde(default)]
+    pub voice_enhancer: VoiceEnhancerConfig,
 }
 
 /// Where a channel strip pulls live audio from.
@@ -2011,6 +2128,10 @@ pub struct MeterReading {
     pub clipping: bool,
     pub gate_open: bool,
     pub comp_gain_reduction_db: f32,
+    #[serde(default)]
+    pub agc_gain_db: f32,
+    #[serde(default)]
+    pub duck_gain_reduction_db: f32,
 }
 
 impl Default for MeterReading {
@@ -2023,6 +2144,8 @@ impl Default for MeterReading {
             clipping: false,
             gate_open: false,
             comp_gain_reduction_db: 0.0,
+            agc_gain_db: 0.0,
+            duck_gain_reduction_db: 0.0,
         }
     }
 }

@@ -88,11 +88,13 @@ impl DeEsser {
 
     #[inline]
     pub fn process_sample(&mut self, l: f32, r: f32) -> (f32, f32) {
+        let l = sanitize_sample(l);
+        let r = sanitize_sample(r);
         if !self.enabled {
             return (l, r);
         }
-        let sl = self.detector[0].process(l).abs();
-        let sr = self.detector[1].process(r).abs();
+        let sl = sanitize_sample(self.detector[0].process(l)).abs();
+        let sr = sanitize_sample(self.detector[1].process(r)).abs();
         let side = sl.max(sr);
         let coef = if side > self.envelope {
             self.attack
@@ -101,7 +103,7 @@ impl DeEsser {
         };
         self.envelope = sanitize_sample(coef * self.envelope + (1.0 - coef) * side);
 
-        // 4:1 above threshold (slope 0.75), capped at `range_db`.
+        // 4:1 above threshold (slope 0.75), capped at `range_db`, with smooth gain transition.
         let g = if self.envelope > self.threshold_linear && self.range_db > 0.0 {
             (self.envelope * self.inv_threshold_linear)
                 .powf(-0.75)
@@ -109,11 +111,20 @@ impl DeEsser {
         } else {
             1.0
         };
-        self.gain_linear = g;
+        let gain_coef = if g < self.gain_linear {
+            self.attack
+        } else {
+            self.release
+        };
+        self.gain_linear = sanitize_sample(gain_coef * self.gain_linear + (1.0 - gain_coef) * g)
+            .clamp(self.min_gain_linear, 1.0);
 
-        let low_l = self.split_lp[0].process(l);
-        let low_r = self.split_lp[1].process(r);
-        (low_l + (l - low_l) * g, low_r + (r - low_r) * g)
+        let low_l = sanitize_sample(self.split_lp[0].process(l));
+        let low_r = sanitize_sample(self.split_lp[1].process(r));
+        (
+            sanitize_sample(low_l + (l - low_l) * self.gain_linear),
+            sanitize_sample(low_r + (r - low_r) * self.gain_linear),
+        )
     }
 
     pub fn process_block(&mut self, left: &mut [f32], right: &mut [f32]) {

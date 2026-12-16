@@ -188,6 +188,14 @@ impl MeterStore {
                         comp_gain_reduction_db: a
                             .comp_gain_reduction_db
                             .min(b.comp_gain_reduction_db),
+                        agc_gain_db: if a.agc_gain_db.abs() >= b.agc_gain_db.abs() {
+                            a.agc_gain_db
+                        } else {
+                            b.agc_gain_db
+                        },
+                        duck_gain_reduction_db: a
+                            .duck_gain_reduction_db
+                            .min(b.duck_gain_reduction_db),
                     }
                 }
                 RecordingSource::Custom { id } => self.reading_for_custom_mix(id),

@@ -5,6 +5,7 @@
 //! coefficient updates happen in `update_config` (control rate), preserving filter state.
 
 pub mod anti_feedback;
+pub mod auto_gain;
 pub mod biquad;
 pub mod compressor;
 pub mod de_esser;
@@ -15,8 +16,10 @@ pub mod meter;
 pub mod noise_suppressor;
 pub mod spatial;
 pub mod spectrum;
+pub mod voice_enhancer;
 
 pub use anti_feedback::AntiFeedbackProcessor;
+pub use auto_gain::AutoGainProcessor;
 pub use biquad::{sanitize_sample, Biquad, BiquadCoefficients};
 pub use compressor::Compressor;
 pub use de_esser::DeEsser;
@@ -27,6 +30,7 @@ pub use meter::StereoMeter;
 pub use noise_suppressor::NoiseSuppressor;
 pub use spatial::SpatialProcessor;
 pub use spectrum::{band_center_hz, SpectrumAnalyzer};
+pub use voice_enhancer::VoiceEnhancerProcessor;
 
 use crate::domain::models::{
     DspChainConfig, EqBandKind, EqConfig, MeterReading, ParametricEqBand, EQ_BAND_COUNT,
@@ -89,8 +93,10 @@ pub struct ChannelDspProcessor {
     bands: [StereoBand; EQ_BAND_COUNT],
     anti_feedback: AntiFeedbackProcessor,
     noise: NoiseSuppressor,
+    voice_enhancer: VoiceEnhancerProcessor,
     de_esser: DeEsser,
     gate: NoiseGate,
+    auto_gain: AutoGainProcessor,
     compressor: Compressor,
     spatial: SpatialProcessor,
     limiter: Limiter,
@@ -129,8 +135,10 @@ impl ChannelDspProcessor {
             bands: [band; EQ_BAND_COUNT],
             anti_feedback: AntiFeedbackProcessor::new(sr),
             noise: NoiseSuppressor::new(sr),
+            voice_enhancer: VoiceEnhancerProcessor::new(sr),
             de_esser: DeEsser::new(sr),
             gate: NoiseGate::new(sr),
+            auto_gain: AutoGainProcessor::new(sr),
             compressor: Compressor::new(sr),
             spatial: SpatialProcessor::new(sr),
             limiter: Limiter::new(sr),
@@ -188,8 +196,11 @@ impl ChannelDspProcessor {
         self.anti_feedback.set_config(&config.anti_feedback, sr_u32);
         self.noise.set_sample_rate(sr_u32);
         self.noise.set_config(&config.noise_suppression);
+        self.voice_enhancer
+            .set_config(&config.voice_enhancer, sr_u32);
         self.de_esser.set_config(&config.de_esser, sr_u32);
         self.gate.set_config(&config.noise_gate, sr_u32);
+        self.auto_gain.set_config(&config.auto_gain, sr_u32);
         self.compressor.set_config(&config.compressor, sr_u32);
         self.spatial.set_config(&config.spatial, sr_u32);
         self.limiter.set_config(&config.limiter, sr_u32);
@@ -286,8 +297,10 @@ impl ChannelDspProcessor {
         }
         if self.hpf_enabled
             || self.bands.iter().any(|b| b.enabled)
+            || self.voice_enhancer.is_enabled()
             || self.de_esser.is_enabled()
             || self.gate.is_enabled()
+            || self.auto_gain.is_enabled()
             || self.compressor.is_enabled()
             || self.limiter.is_enabled()
         {
@@ -307,7 +320,8 @@ impl ChannelDspProcessor {
                 || ((!self.compressor.is_enabled() || self.compressor.gain_reduction_db() > -0.05)
                     && (!self.de_esser.is_enabled() || self.de_esser.gain_reduction_db() > -0.05)
                     && (!self.gate.is_enabled()
-                        || (!self.gate.is_open() && self.gate.current_gain() < 1e-4))
+                        || (!self.gate.is_open()
+                            && (self.gate.current_gain() - self.gate.floor_gain()).abs() < 1e-4))
                     && (!self.limiter.is_enabled() || self.limiter_release_remaining == 0)))
     }
 
@@ -322,6 +336,11 @@ impl ChannelDspProcessor {
         self.meter.set_gate_open(false);
         self.meter.set_gain_reduction_db(0.0);
         self.last_reading = self.meter.reading();
+        self.last_reading.agc_gain_db = if self.bypass {
+            0.0
+        } else {
+            self.auto_gain.current_gain_db()
+        };
     }
 
     /// Advances a silent block of `frames` samples, draining active DSP tails if still ringing
@@ -358,8 +377,10 @@ impl ChannelDspProcessor {
         }
         self.anti_feedback.reset();
         self.noise.reset();
+        self.voice_enhancer.reset();
         self.de_esser.reset();
         self.gate.reset();
+        self.auto_gain.reset();
         self.compressor.reset();
         self.spatial.reset();
         self.limiter.reset();
@@ -425,20 +446,28 @@ impl ChannelDspProcessor {
         if self.noise.is_active() {
             self.noise.process_block(&mut left[..n], &mut right[..n]);
         }
-        if self.eq_enabled {
-            if self.hpf_enabled {
-                self.hpf_left.process_block(&mut left[..n]);
-                self.hpf_right.process_block(&mut right[..n]);
-            }
-            for band in &mut self.bands {
-                band.process_block(&mut left[..n], &mut right[..n]);
-            }
+        if self.eq_enabled && self.hpf_enabled {
+            self.hpf_left.process_block(&mut left[..n]);
+            self.hpf_right.process_block(&mut right[..n]);
+        }
+        if self.voice_enhancer.is_enabled() {
+            self.voice_enhancer
+                .process_block(&mut left[..n], &mut right[..n]);
+        }
+        if self.gate.is_enabled() {
+            self.gate.process_block(&mut left[..n], &mut right[..n]);
         }
         if self.de_esser.is_enabled() {
             self.de_esser.process_block(&mut left[..n], &mut right[..n]);
         }
-        if self.gate.is_enabled() {
-            self.gate.process_block(&mut left[..n], &mut right[..n]);
+        if self.eq_enabled {
+            for band in &mut self.bands {
+                band.process_block(&mut left[..n], &mut right[..n]);
+            }
+        }
+        if self.auto_gain.is_enabled() {
+            self.auto_gain
+                .process_block(&mut left[..n], &mut right[..n]);
         }
         if self.compressor.is_enabled() {
             self.compressor
@@ -473,6 +502,7 @@ impl ChannelDspProcessor {
         self.meter
             .set_gain_reduction_db(self.compressor.gain_reduction_db());
         self.last_reading = self.meter.reading();
+        self.last_reading.agc_gain_db = self.auto_gain.current_gain_db();
     }
 }
 
