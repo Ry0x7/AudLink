@@ -5,6 +5,7 @@
 //! coefficient updates happen in `update_config` (control rate), preserving filter state.
 
 pub mod anti_feedback;
+pub mod audio_enhancer;
 pub mod auto_gain;
 pub mod biquad;
 pub mod compressor;
@@ -19,6 +20,7 @@ pub mod spectrum;
 pub mod voice_enhancer;
 
 pub use anti_feedback::AntiFeedbackProcessor;
+pub use audio_enhancer::AudioEnhancerProcessor;
 pub use auto_gain::AutoGainProcessor;
 pub use biquad::{sanitize_sample, Biquad, BiquadCoefficients};
 pub use compressor::Compressor;
@@ -97,6 +99,7 @@ pub struct ChannelDspProcessor {
     de_esser: DeEsser,
     gate: NoiseGate,
     auto_gain: AutoGainProcessor,
+    audio_enhancer: AudioEnhancerProcessor,
     compressor: Compressor,
     spatial: SpatialProcessor,
     limiter: Limiter,
@@ -139,6 +142,7 @@ impl ChannelDspProcessor {
             de_esser: DeEsser::new(sr),
             gate: NoiseGate::new(sr),
             auto_gain: AutoGainProcessor::new(sr),
+            audio_enhancer: AudioEnhancerProcessor::new(sr),
             compressor: Compressor::new(sr),
             spatial: SpatialProcessor::new(sr),
             limiter: Limiter::new(sr),
@@ -201,6 +205,8 @@ impl ChannelDspProcessor {
         self.de_esser.set_config(&config.de_esser, sr_u32);
         self.gate.set_config(&config.noise_gate, sr_u32);
         self.auto_gain.set_config(&config.auto_gain, sr_u32);
+        self.audio_enhancer
+            .set_config(&config.audio_enhancer, sr_u32);
         self.compressor.set_config(&config.compressor, sr_u32);
         self.spatial.set_config(&config.spatial, sr_u32);
         self.limiter.set_config(&config.limiter, sr_u32);
@@ -301,6 +307,7 @@ impl ChannelDspProcessor {
             || self.de_esser.is_enabled()
             || self.gate.is_enabled()
             || self.auto_gain.is_enabled()
+            || self.audio_enhancer.is_enabled()
             || self.compressor.is_enabled()
             || self.limiter.is_enabled()
         {
@@ -381,6 +388,7 @@ impl ChannelDspProcessor {
         self.de_esser.reset();
         self.gate.reset();
         self.auto_gain.reset();
+        self.audio_enhancer.reset();
         self.compressor.reset();
         self.spatial.reset();
         self.limiter.reset();
@@ -464,6 +472,10 @@ impl ChannelDspProcessor {
             for band in &mut self.bands {
                 band.process_block(&mut left[..n], &mut right[..n]);
             }
+        }
+        if self.audio_enhancer.is_enabled() {
+            self.audio_enhancer
+                .process_block(&mut left[..n], &mut right[..n]);
         }
         if self.auto_gain.is_enabled() {
             self.auto_gain

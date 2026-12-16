@@ -1,27 +1,29 @@
 use std::collections::HashSet;
 
 use crate::domain::models::{
-    AntiFeedbackConfig, AudioEngineConfig, AudioSource, AutoGainConfig, BusPatch, ChannelConfig,
-    ChannelId, ChannelMixSend, ChannelPatch, ChannelState, CompressorConfig, CustomMixPatch,
-    CustomMixState, DeEsserConfig, DspChainConfig, EqConfig, HighPassFilterConfig,
-    IntellipanConfig, LimiterConfig, MasterBusState, MixerSnapshot, NoiseGateConfig,
-    NoiseSuppressionConfig, ParametricEqBand, PluginSlotState, SimpleFxConfig, SoundPad,
-    SpatialConfig, VoiceEnhancerConfig, MAX_AGC_BOOST_DB, MAX_AGC_CUT_DB, MAX_AGC_FLOOR_DB,
-    MAX_AGC_TARGET_LUFS, MAX_ANTI_FEEDBACK_SHIFT_HZ, MAX_BUFFER_FRAMES, MAX_CHANNELS,
-    MAX_CHANNEL_PLUGINS, MAX_COMP_ATTACK_MS, MAX_COMP_KNEE_DB, MAX_COMP_MAKEUP_DB, MAX_COMP_RATIO,
-    MAX_COMP_RELEASE_MS, MAX_COMP_THRESHOLD_DB, MAX_CUSTOM_MIXES, MAX_EQ_FREQ_HZ, MAX_EQ_GAIN_DB,
-    MAX_EQ_Q, MAX_GAIN_DB, MAX_GATE_ATTACK_MS, MAX_GATE_HOLD_MS, MAX_GATE_HYSTERESIS_DB,
-    MAX_GATE_RANGE_DB, MAX_GATE_RELEASE_MS, MAX_GATE_THRESHOLD_DB, MAX_IDENT_LEN,
-    MAX_INPUT_TRIM_DB, MAX_LIMITER_CEILING_DB, MAX_LIMITER_RELEASE_MS, MAX_NAME_LEN,
-    MAX_PLUGIN_PARAMS, MAX_SPATIAL_AZIMUTH_DEG, MAX_SPATIAL_CROSSFEED, MAX_SPATIAL_DEPTH,
-    MAX_SPATIAL_ORBIT_RATE_HZ, MAX_SPATIAL_WIDTH, MIN_AGC_FLOOR_DB, MIN_AGC_TARGET_LUFS,
-    MIN_ANTI_FEEDBACK_SHIFT_HZ, MIN_BUFFER_FRAMES, MIN_COMP_ATTACK_MS, MIN_COMP_KNEE_DB,
-    MIN_COMP_MAKEUP_DB, MIN_COMP_RATIO, MIN_COMP_RELEASE_MS, MIN_COMP_THRESHOLD_DB, MIN_EQ_FREQ_HZ,
-    MIN_EQ_GAIN_DB, MIN_EQ_Q, MIN_GAIN_DB, MIN_GATE_ATTACK_MS, MIN_GATE_HOLD_MS,
-    MIN_GATE_HYSTERESIS_DB, MIN_GATE_RANGE_DB, MIN_GATE_RELEASE_MS, MIN_GATE_THRESHOLD_DB,
-    MIN_INPUT_TRIM_DB, MIN_LIMITER_CEILING_DB, MIN_LIMITER_RELEASE_MS, MIN_SPATIAL_AZIMUTH_DEG,
-    MIN_SPATIAL_CROSSFEED, MIN_SPATIAL_DEPTH, MIN_SPATIAL_ORBIT_RATE_HZ, MIN_SPATIAL_WIDTH,
-    SUPPORTED_SAMPLE_RATES,
+    AntiFeedbackConfig, AudioEngineConfig, AudioEnhancerConfig, AudioSource, AutoGainConfig,
+    BusPatch, ChannelConfig, ChannelId, ChannelMixSend, ChannelPatch, ChannelState,
+    CompressorConfig, CustomMixPatch, CustomMixState, DeEsserConfig, DspChainConfig, EqConfig,
+    HighPassFilterConfig, IntellipanConfig, LimiterConfig, MasterBusState, MixerSnapshot,
+    NoiseGateConfig, NoiseSuppressionConfig, ParametricEqBand, PluginSlotState,
+    SidechainDuckConfig, SimpleFxConfig, SoundPad, SpatialConfig, VoiceEnhancerConfig,
+    MAX_AGC_BOOST_DB, MAX_AGC_CUT_DB, MAX_AGC_FLOOR_DB, MAX_AGC_TARGET_LUFS,
+    MAX_ANTI_FEEDBACK_SHIFT_HZ, MAX_BUFFER_FRAMES, MAX_CHANNELS, MAX_CHANNEL_PLUGINS,
+    MAX_COMP_ATTACK_MS, MAX_COMP_KNEE_DB, MAX_COMP_MAKEUP_DB, MAX_COMP_RATIO, MAX_COMP_RELEASE_MS,
+    MAX_COMP_THRESHOLD_DB, MAX_CUSTOM_MIXES, MAX_DUCK_ATTACK_MS, MAX_DUCK_DEPTH_DB,
+    MAX_DUCK_RELEASE_MS, MAX_DUCK_THRESHOLD_DB, MAX_EQ_FREQ_HZ, MAX_EQ_GAIN_DB, MAX_EQ_Q,
+    MAX_GAIN_DB, MAX_GATE_ATTACK_MS, MAX_GATE_HOLD_MS, MAX_GATE_HYSTERESIS_DB, MAX_GATE_RANGE_DB,
+    MAX_GATE_RELEASE_MS, MAX_GATE_THRESHOLD_DB, MAX_IDENT_LEN, MAX_INPUT_TRIM_DB,
+    MAX_LIMITER_CEILING_DB, MAX_LIMITER_RELEASE_MS, MAX_NAME_LEN, MAX_PLUGIN_PARAMS,
+    MAX_SPATIAL_AZIMUTH_DEG, MAX_SPATIAL_CROSSFEED, MAX_SPATIAL_DEPTH, MAX_SPATIAL_ORBIT_RATE_HZ,
+    MAX_SPATIAL_WIDTH, MIN_AGC_FLOOR_DB, MIN_AGC_TARGET_LUFS, MIN_ANTI_FEEDBACK_SHIFT_HZ,
+    MIN_BUFFER_FRAMES, MIN_COMP_ATTACK_MS, MIN_COMP_KNEE_DB, MIN_COMP_MAKEUP_DB, MIN_COMP_RATIO,
+    MIN_COMP_RELEASE_MS, MIN_COMP_THRESHOLD_DB, MIN_DUCK_ATTACK_MS, MIN_DUCK_DEPTH_DB,
+    MIN_DUCK_RELEASE_MS, MIN_DUCK_THRESHOLD_DB, MIN_EQ_FREQ_HZ, MIN_EQ_GAIN_DB, MIN_EQ_Q,
+    MIN_GAIN_DB, MIN_GATE_ATTACK_MS, MIN_GATE_HOLD_MS, MIN_GATE_HYSTERESIS_DB, MIN_GATE_RANGE_DB,
+    MIN_GATE_RELEASE_MS, MIN_GATE_THRESHOLD_DB, MIN_INPUT_TRIM_DB, MIN_LIMITER_CEILING_DB,
+    MIN_LIMITER_RELEASE_MS, MIN_SPATIAL_AZIMUTH_DEG, MIN_SPATIAL_CROSSFEED, MIN_SPATIAL_DEPTH,
+    MIN_SPATIAL_ORBIT_RATE_HZ, MIN_SPATIAL_WIDTH, SUPPORTED_SAMPLE_RATES,
 };
 use crate::error::{AudTatoError, Result};
 
@@ -442,6 +444,61 @@ pub fn validate_voice_enhancer(ve: &VoiceEnhancerConfig) -> Result<()> {
     validate_range("dsp_chain.voice_enhancer.presence", ve.presence, 0.0, 1.0)
 }
 
+pub fn validate_audio_enhancer(ae: &AudioEnhancerConfig) -> Result<()> {
+    validate_range(
+        "dsp_chain.audio_enhancer.bass_boost",
+        ae.bass_boost,
+        0.0,
+        1.0,
+    )?;
+    validate_range("dsp_chain.audio_enhancer.clarity", ae.clarity, 0.0, 1.0)?;
+    validate_range(
+        "dsp_chain.audio_enhancer.stereo_width",
+        ae.stereo_width,
+        0.0,
+        MAX_SPATIAL_WIDTH,
+    )?;
+    validate_range(
+        "dsp_chain.audio_enhancer.loudness_mode",
+        ae.loudness_mode,
+        0.0,
+        1.0,
+    )?;
+    validate_range(
+        "dsp_chain.audio_enhancer.footsteps_boost",
+        ae.footsteps_boost,
+        0.0,
+        1.0,
+    )
+}
+
+pub fn validate_sidechain_duck(sd: &SidechainDuckConfig) -> Result<()> {
+    validate_range(
+        "dsp_chain.sidechain_duck.depth_db",
+        sd.depth_db,
+        MIN_DUCK_DEPTH_DB,
+        MAX_DUCK_DEPTH_DB,
+    )?;
+    validate_range(
+        "dsp_chain.sidechain_duck.threshold_db",
+        sd.threshold_db,
+        MIN_DUCK_THRESHOLD_DB,
+        MAX_DUCK_THRESHOLD_DB,
+    )?;
+    validate_range(
+        "dsp_chain.sidechain_duck.attack_ms",
+        sd.attack_ms,
+        MIN_DUCK_ATTACK_MS,
+        MAX_DUCK_ATTACK_MS,
+    )?;
+    validate_range(
+        "dsp_chain.sidechain_duck.release_ms",
+        sd.release_ms,
+        MIN_DUCK_RELEASE_MS,
+        MAX_DUCK_RELEASE_MS,
+    )
+}
+
 pub fn validate_dsp_chain(dsp: &DspChainConfig) -> Result<()> {
     validate_eq(&dsp.eq)?;
     validate_noise_gate(&dsp.noise_gate)?;
@@ -452,7 +509,9 @@ pub fn validate_dsp_chain(dsp: &DspChainConfig) -> Result<()> {
     validate_spatial(&dsp.spatial)?;
     validate_anti_feedback(&dsp.anti_feedback)?;
     validate_auto_gain(&dsp.auto_gain)?;
-    validate_voice_enhancer(&dsp.voice_enhancer)
+    validate_voice_enhancer(&dsp.voice_enhancer)?;
+    validate_audio_enhancer(&dsp.audio_enhancer)?;
+    validate_sidechain_duck(&dsp.sidechain_duck)
 }
 
 /// Validates a soundboard pad; exactly one of `file_path` / `builtin_synth` must be set.
@@ -687,5 +746,20 @@ mod tests {
         assert_eq!(legacy_gate.hysteresis_db, 4.0);
         assert_eq!(legacy_gate.range_db, -60.0);
         assert!(legacy_gate.sidechain_hpf);
+
+        dsp.audio_enhancer.stereo_width = 3.5;
+        assert_eq!(
+            validate_dsp_chain(&dsp).unwrap_err().field(),
+            Some("dsp_chain.audio_enhancer.stereo_width")
+        );
+        dsp.audio_enhancer = AudioEnhancerConfig::default();
+
+        dsp.sidechain_duck.depth_db = 30.0;
+        assert_eq!(
+            validate_dsp_chain(&dsp).unwrap_err().field(),
+            Some("dsp_chain.sidechain_duck.depth_db")
+        );
+        dsp.sidechain_duck = SidechainDuckConfig::default();
+        validate_dsp_chain(&dsp).unwrap();
     }
 }

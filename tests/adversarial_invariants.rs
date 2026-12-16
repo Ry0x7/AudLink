@@ -7,7 +7,8 @@ use std::thread;
 use audtato::audio::elgato::{is_elgato_virtual, suggested_channel_kind};
 use audtato::audio::{AudioMixerEngine, MockAudioBackend};
 use audtato::domain::models::{
-    db_to_linear, AudioEngineConfig, ChannelKind, DspChainConfig, MixerState, OutputBus, Profile,
+    db_to_linear, AudioEngineConfig, AudioEnhancerConfig, AudioEnhancerPreset, ChannelKind,
+    DspChainConfig, MixerState, OutputBus, Profile,
 };
 use audtato::domain::ports::{AudioBackend, ProfileRepository};
 use audtato::domain::service::MixerService;
@@ -54,6 +55,15 @@ fn extreme_dsp_config() -> DspChainConfig {
     cfg.voice_enhancer.breath_control = 1.0;
     cfg.voice_enhancer.warmth = 1.0;
     cfg.voice_enhancer.presence = 1.0;
+    cfg.audio_enhancer = AudioEnhancerConfig {
+        enabled: true,
+        preset: AudioEnhancerPreset::Custom,
+        bass_boost: 1.0,
+        clarity: 1.0,
+        stereo_width: 2.0,
+        loudness_mode: 1.0,
+        footsteps_boost: 1.0,
+    };
     cfg.limiter.enabled = true;
     cfg.limiter.ceiling_db = -1.0;
     cfg.limiter.release_ms = 30.0;

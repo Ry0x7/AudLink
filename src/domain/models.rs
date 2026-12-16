@@ -60,6 +60,15 @@ pub const MAX_AGC_CUT_DB: f32 = 24.0;
 pub const MIN_AGC_FLOOR_DB: f32 = -80.0;
 pub const MAX_AGC_FLOOR_DB: f32 = -25.0;
 
+pub const MIN_DUCK_DEPTH_DB: f32 = 1.0;
+pub const MAX_DUCK_DEPTH_DB: f32 = 24.0;
+pub const MIN_DUCK_THRESHOLD_DB: f32 = -60.0;
+pub const MAX_DUCK_THRESHOLD_DB: f32 = -6.0;
+pub const MIN_DUCK_ATTACK_MS: f32 = 2.0;
+pub const MAX_DUCK_ATTACK_MS: f32 = 100.0;
+pub const MIN_DUCK_RELEASE_MS: f32 = 40.0;
+pub const MAX_DUCK_RELEASE_MS: f32 = 2_000.0;
+
 pub const MIN_LIMITER_CEILING_DB: f32 = -24.0;
 pub const MAX_LIMITER_CEILING_DB: f32 = 0.0;
 pub const MIN_LIMITER_RELEASE_MS: f32 = 5.0;
@@ -736,16 +745,18 @@ pub enum EqPreset {
     BassBoost,
     DeHarsh,
     Podcast,
+    FpsFootsteps,
 }
 
 impl EqPreset {
-    pub const ALL: [EqPreset; 6] = [
+    pub const ALL: [EqPreset; 7] = [
         EqPreset::Flat,
         EqPreset::VoiceClarity,
         EqPreset::BroadcastWarmth,
         EqPreset::BassBoost,
         EqPreset::DeHarsh,
         EqPreset::Podcast,
+        EqPreset::FpsFootsteps,
     ];
 
     /// Per-band gains (dB) for the default 8-band layout, plus HPF enable.
@@ -757,6 +768,7 @@ impl EqPreset {
             EqPreset::BassBoost => ([6.0, 3.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], false),
             EqPreset::DeHarsh => ([0.0, 0.0, 0.0, 0.0, -1.5, -3.5, -4.0, -2.0], false),
             EqPreset::Podcast => ([1.5, 1.0, -3.0, -1.0, 1.0, 2.5, 1.0, 0.0], true),
+            EqPreset::FpsFootsteps => ([-3.5, -2.0, -1.0, 0.5, 4.5, 4.0, 2.0, 0.0], true),
         }
     }
 
@@ -875,6 +887,163 @@ impl Default for AutoGainConfig {
             max_cut_db: 12.0,
             noise_floor_db: -52.0,
             speed: 0.5,
+        }
+    }
+}
+
+/// One-click playback/gaming audio enhancement profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioEnhancerPreset {
+    #[default]
+    Off,
+    WarmBass,
+    MusicClarity,
+    CinemaWide,
+    NightMode,
+    FpsFootsteps,
+    Custom,
+}
+
+impl AudioEnhancerPreset {
+    pub const ALL: [AudioEnhancerPreset; 6] = [
+        AudioEnhancerPreset::Off,
+        AudioEnhancerPreset::WarmBass,
+        AudioEnhancerPreset::MusicClarity,
+        AudioEnhancerPreset::CinemaWide,
+        AudioEnhancerPreset::NightMode,
+        AudioEnhancerPreset::FpsFootsteps,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            AudioEnhancerPreset::Off => "Off",
+            AudioEnhancerPreset::WarmBass => "Warm Bass",
+            AudioEnhancerPreset::MusicClarity => "Music Clarity",
+            AudioEnhancerPreset::CinemaWide => "Cinema Wide",
+            AudioEnhancerPreset::NightMode => "Night Mode",
+            AudioEnhancerPreset::FpsFootsteps => "FPS Footsteps",
+            AudioEnhancerPreset::Custom => "Custom",
+        }
+    }
+
+    pub const fn to_config(self) -> AudioEnhancerConfig {
+        match self {
+            AudioEnhancerPreset::Off => AudioEnhancerConfig {
+                enabled: false,
+                preset: AudioEnhancerPreset::Off,
+                bass_boost: 0.0,
+                clarity: 0.0,
+                stereo_width: 1.0,
+                loudness_mode: 0.0,
+                footsteps_boost: 0.0,
+            },
+            AudioEnhancerPreset::WarmBass => AudioEnhancerConfig {
+                enabled: true,
+                preset: AudioEnhancerPreset::WarmBass,
+                bass_boost: 0.65,
+                clarity: 0.2,
+                stereo_width: 1.15,
+                loudness_mode: 0.15,
+                footsteps_boost: 0.0,
+            },
+            AudioEnhancerPreset::MusicClarity => AudioEnhancerConfig {
+                enabled: true,
+                preset: AudioEnhancerPreset::MusicClarity,
+                bass_boost: 0.25,
+                clarity: 0.65,
+                stereo_width: 1.25,
+                loudness_mode: 0.2,
+                footsteps_boost: 0.0,
+            },
+            AudioEnhancerPreset::CinemaWide => AudioEnhancerConfig {
+                enabled: true,
+                preset: AudioEnhancerPreset::CinemaWide,
+                bass_boost: 0.5,
+                clarity: 0.45,
+                stereo_width: 1.55,
+                loudness_mode: 0.3,
+                footsteps_boost: 0.0,
+            },
+            AudioEnhancerPreset::NightMode => AudioEnhancerConfig {
+                enabled: true,
+                preset: AudioEnhancerPreset::NightMode,
+                bass_boost: 0.15,
+                clarity: 0.35,
+                stereo_width: 1.05,
+                loudness_mode: 0.85,
+                footsteps_boost: 0.0,
+            },
+            AudioEnhancerPreset::FpsFootsteps => AudioEnhancerConfig {
+                enabled: true,
+                preset: AudioEnhancerPreset::FpsFootsteps,
+                bass_boost: 0.0,
+                clarity: 0.4,
+                stereo_width: 1.2,
+                loudness_mode: 0.25,
+                footsteps_boost: 0.8,
+            },
+            AudioEnhancerPreset::Custom => AudioEnhancerConfig {
+                enabled: true,
+                preset: AudioEnhancerPreset::Custom,
+                bass_boost: 0.3,
+                clarity: 0.3,
+                stereo_width: 1.15,
+                loudness_mode: 0.0,
+                footsteps_boost: 0.0,
+            },
+        }
+    }
+}
+
+/// Playback / gaming audio enhancer stage: Bass Boost, Clarity Exciter, FPS Footsteps,
+/// Stereo Widener with `< 120 Hz` bass mono anchor, and Loudness / Night Mode.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AudioEnhancerConfig {
+    pub enabled: bool,
+    pub preset: AudioEnhancerPreset,
+    /// Low-end punch & sub-harmonic weight in `[0.0, 1.0]`.
+    pub bass_boost: f32,
+    /// High-frequency sparkle & transient clarity in `[0.0, 1.0]`.
+    pub clarity: f32,
+    /// M/S stereo width above `120 Hz` in `[0.0, 2.0]` (`1.0` = neutral).
+    pub stereo_width: f32,
+    /// Upward night-listening levelling & explosion peak control in `[0.0, 1.0]`.
+    pub loudness_mode: f32,
+    /// Competitive game footsteps cue lift (`2–5 kHz`) + sub-rumble trim in `[0.0, 1.0]`.
+    pub footsteps_boost: f32,
+}
+
+impl Default for AudioEnhancerConfig {
+    fn default() -> Self {
+        AudioEnhancerPreset::Off.to_config()
+    }
+}
+
+/// Zero-latency channel auto-ducking triggered by active Microphone channels (`ChannelKind::Mic`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SidechainDuckConfig {
+    pub enabled: bool,
+    /// Attenuation depth in dB when mic speech crosses `threshold_db` (`[1.0, 24.0]`).
+    pub depth_db: f32,
+    /// Mic trigger threshold in dBFS (`[-60.0, -6.0]`).
+    pub threshold_db: f32,
+    /// Duck attack time constant in milliseconds (`[2.0, 100.0]`).
+    pub attack_ms: f32,
+    /// Duck recovery time constant in milliseconds (`[40.0, 2000.0]`).
+    pub release_ms: f32,
+}
+
+impl Default for SidechainDuckConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            depth_db: 8.0,
+            threshold_db: -32.0,
+            attack_ms: 15.0,
+            release_ms: 250.0,
         }
     }
 }
@@ -1153,6 +1322,10 @@ pub struct DspChainConfig {
     pub auto_gain: AutoGainConfig,
     #[serde(default)]
     pub voice_enhancer: VoiceEnhancerConfig,
+    #[serde(default)]
+    pub audio_enhancer: AudioEnhancerConfig,
+    #[serde(default)]
+    pub sidechain_duck: SidechainDuckConfig,
 }
 
 /// Where a channel strip pulls live audio from.

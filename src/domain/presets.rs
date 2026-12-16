@@ -306,6 +306,8 @@ pub fn apply_voice_preset(
         anti_feedback: current_dsp.anti_feedback,
         auto_gain: s.auto_gain,
         voice_enhancer: s.voice_enhancer,
+        audio_enhancer: current_dsp.audio_enhancer,
+        sidechain_duck: current_dsp.sidechain_duck,
     };
     dsp.compressor.attack_ms = s.attack_ms;
     dsp.compressor.release_ms = s.release_ms;

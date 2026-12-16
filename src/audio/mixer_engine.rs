@@ -5,7 +5,7 @@
 
 use crate::domain::models::{
     db_to_linear, AudioEngineConfig, AudioSource, AuditionMode, BananaBus, BusState, ChannelId,
-    DspChainConfig, InputChannelMode, IntellipanConfig, LimiterConfig, MasterBusState,
+    ChannelKind, DspChainConfig, InputChannelMode, IntellipanConfig, LimiterConfig, MasterBusState,
     MeterReading, MeterSnapshot, MixId, MixMeter, MixerState, OutputBus, SpectrumData,
     MAX_CHANNELS, MAX_CUSTOM_MIXES,
 };
@@ -86,6 +86,12 @@ fn gain_smooth_coeff(sample_rate: u32) -> f32 {
 }
 
 #[inline]
+fn duck_exp_coeff(ms: f32, sample_rate: u32) -> f32 {
+    let samples = (ms.max(1.0) / 1000.0 * sample_rate.max(1) as f32).max(1.0);
+    (-1.0f32 / samples).exp()
+}
+
+#[inline]
 fn block_is_zero(l: &[f32], r: &[f32]) -> bool {
     l.iter().all(|&x| x == 0.0) && r.iter().all(|&x| x == 0.0)
 }
@@ -155,6 +161,11 @@ pub struct AudioMixerEngine {
     next_ref_r: Vec<f32>,
     anti_feedback_on: [bool; MAX_CHANNELS],
     any_anti_feedback: bool,
+    channel_is_mic: [bool; MAX_CHANNELS],
+    mic_duck_env: Vec<f32>,
+    duck_env: [f32; MAX_CHANNELS],
+    duck_gain_lin: [f32; MAX_CHANNELS],
+    any_duck_enabled: bool,
     // Flattened per-channel control targets (updated by `set_state`, control rate).
     channel_ids: Vec<Option<ChannelId>>,
     channel_source_active: [bool; MAX_CHANNELS],
@@ -241,6 +252,11 @@ impl AudioMixerEngine {
             next_ref_r: vec![0.0; frames],
             anti_feedback_on: [false; MAX_CHANNELS],
             any_anti_feedback: false,
+            channel_is_mic: [false; MAX_CHANNELS],
+            mic_duck_env: vec![0.0; frames],
+            duck_env: [0.0; MAX_CHANNELS],
+            duck_gain_lin: [1.0; MAX_CHANNELS],
+            any_duck_enabled: false,
             channel_ids: vec![None; MAX_CHANNELS],
             channel_source_active: [false; MAX_CHANNELS],
             channel_has_plugins: [false; MAX_CHANNELS],
@@ -366,6 +382,8 @@ impl AudioMixerEngine {
         self.prev_speaker_ref_zeroed = true;
         self.next_ref_l.resize(frames, 0.0);
         self.next_ref_r.resize(frames, 0.0);
+        self.mic_duck_env.resize(frames, 0.0);
+        self.mic_duck_env.fill(0.0);
     }
 
     /// Adopts a new mixer state. DSP coefficients are only recomputed when a
@@ -393,10 +411,12 @@ impl AudioMixerEngine {
             self.pan_l[i] = 1.0;
             self.pan_r[i] = 1.0;
             self.anti_feedback_on[i] = false;
+            self.channel_is_mic[i] = false;
             for aux in self.aux.iter_mut().chain(self.custom.iter_mut()) {
                 aux.target[i] = 0.0;
             }
         }
+        let mut any_duck = false;
         self.custom_ids = [None; MAX_CUSTOM_MIXES];
         self.custom_count = state.custom_mixes.len().min(MAX_CUSTOM_MIXES);
         for k in 0..MAX_CUSTOM_MIXES {
@@ -440,6 +460,8 @@ impl AudioMixerEngine {
                 self.monitor_smooth[i] = 0.0;
                 self.stream_smooth[i] = 0.0;
                 self.both_smooth[i] = 0.0;
+                self.duck_env[i] = 0.0;
+                self.duck_gain_lin[i] = 1.0;
                 for aux in self.aux.iter_mut().chain(self.custom.iter_mut()) {
                     aux.smooth[i] = 0.0;
                 }
@@ -448,6 +470,8 @@ impl AudioMixerEngine {
                     self.dsp[i].reset();
                     self.intellipan[i].reset();
                     self.intellipan_silent_frames[i] = 0;
+                    self.duck_env[i] = 0.0;
+                    self.duck_gain_lin[i] = 1.0;
                 }
                 if self.dsp_configs[i] != ch.dsp_chain {
                     self.dsp[i].update_config(&ch.dsp_chain);
@@ -456,6 +480,14 @@ impl AudioMixerEngine {
                 if *self.intellipan[i].config() != ch.intellipan {
                     self.intellipan[i].set_config(&ch.intellipan, self.sample_rate);
                 }
+            }
+            let is_mic = ch.kind == ChannelKind::Mic;
+            self.channel_is_mic[i] = is_mic;
+            if is_mic || ch.dsp_chain.dsp_bypass || !ch.dsp_chain.sidechain_duck.enabled {
+                self.duck_env[i] = 0.0;
+                self.duck_gain_lin[i] = 1.0;
+            } else {
+                any_duck = true;
             }
             self.anti_feedback_on[i] =
                 !ch.dsp_chain.dsp_bypass && ch.dsp_chain.anti_feedback.enabled;
@@ -517,12 +549,15 @@ impl AudioMixerEngine {
                 self.monitor_smooth[i] = 0.0;
                 self.stream_smooth[i] = 0.0;
                 self.both_smooth[i] = 0.0;
+                self.duck_env[i] = 0.0;
+                self.duck_gain_lin[i] = 1.0;
                 for aux in self.aux.iter_mut().chain(self.custom.iter_mut()) {
                     aux.smooth[i] = 0.0;
                 }
             }
         }
         self.any_anti_feedback = self.anti_feedback_on[..self.balance].iter().any(|&v| v);
+        self.any_duck_enabled = any_duck;
         self.master = state.master.clone();
         if self.selected_spectrum_channel != state.selected_spectrum_channel {
             self.selected_spectrum_channel = state.selected_spectrum_channel;
@@ -734,311 +769,398 @@ impl AudioMixerEngine {
         let mut stream_has_signal = false;
         let mut both_has_signal = false;
         let mut next_ref_has_audio = false;
+        let any_duck = self.any_duck_enabled;
+        if any_duck {
+            self.mic_duck_env[..n].fill(0.0);
+        }
+        let num_passes = if any_duck { 2u8 } else { 1u8 };
 
-        for i in 0..balance {
-            let (in_l, in_r): (&[f32], &[f32]) = match inputs.get(i) {
-                Some(pair) => (pair.0, pair.1),
-                None => (&[], &[]),
-            };
-            let in_l_n = &in_l[..in_l.len().min(n)];
-            let in_r_n = &in_r[..in_r.len().min(n)];
-            let in_silent = block_is_zero(in_l_n, in_r_n);
-            if in_silent {
-                self.intellipan_silent_frames[i] =
-                    self.intellipan_silent_frames[i].saturating_add(n);
-            } else {
-                self.intellipan_silent_frames[i] = 0;
-            }
+        for pass in 0..num_passes {
+            for i in 0..balance {
+                if any_duck && ((pass == 0) != self.channel_is_mic[i]) {
+                    continue;
+                }
+                let (in_l, in_r): (&[f32], &[f32]) = match inputs.get(i) {
+                    Some(pair) => (pair.0, pair.1),
+                    None => (&[], &[]),
+                };
+                let in_l_n = &in_l[..in_l.len().min(n)];
+                let in_r_n = &in_r[..in_r.len().min(n)];
+                let in_silent = block_is_zero(in_l_n, in_r_n);
+                if in_silent {
+                    self.intellipan_silent_frames[i] =
+                        self.intellipan_silent_frames[i].saturating_add(n);
+                } else {
+                    self.intellipan_silent_frames[i] = 0;
+                }
 
-            let mon_target = if self.monitor_on[i] {
-                self.monitor_targets[i]
-            } else {
-                0.0
-            };
-            let str_target = if self.stream_on[i] {
-                self.stream_targets[i]
-            } else {
-                0.0
-            };
-            // Non-doubling union of Monitor + Stream: channels active on BOTH buses take
-            // the single higher effective linear gain instead of being summed twice.
-            let both_target =
-                (mon_target * monitor_master_target).max(str_target * stream_master_target);
+                let mon_target = if self.monitor_on[i] {
+                    self.monitor_targets[i]
+                } else {
+                    0.0
+                };
+                let str_target = if self.stream_on[i] {
+                    self.stream_targets[i]
+                } else {
+                    0.0
+                };
+                // Non-doubling union of Monitor + Stream: channels active on BOTH buses take
+                // the single higher effective linear gain instead of being summed twice.
+                let both_target =
+                    (mon_target * monitor_master_target).max(str_target * stream_master_target);
 
-            let pan_settled =
-                !self.intellipan[i].is_active() || self.intellipan_silent_frames[i] >= 1024;
-            let has_active_plugin = rack_has_plugins && self.channel_has_plugins[i];
-            let afb_ok = !self.anti_feedback_on[i] || prev_ref_silent;
+                let pan_settled =
+                    !self.intellipan[i].is_active() || self.intellipan_silent_frames[i] >= 1024;
+                let has_active_plugin = rack_has_plugins && self.channel_has_plugins[i];
+                let afb_ok = !self.anti_feedback_on[i] || prev_ref_silent;
 
-            if in_silent
-                && pan_settled
-                && afb_ok
-                && !has_active_plugin
-                && self.dsp[i].is_settled_silent()
-            {
-                self.dsp[i].process_silence(n);
-                channel_readings[i] = self.dsp[i].meter_reading();
+                if in_silent
+                    && pan_settled
+                    && afb_ok
+                    && !has_active_plugin
+                    && self.dsp[i].is_settled_silent()
+                {
+                    self.dsp[i].process_silence(n);
+                    channel_readings[i] = self.dsp[i].meter_reading();
+                    if any_duck
+                        && !self.channel_is_mic[i]
+                        && self.dsp_configs[i].sidechain_duck.enabled
+                        && !self.dsp_configs[i].dsp_bypass
+                    {
+                        let sd = self.dsp_configs[i].sidechain_duck;
+                        let thr = db_to_linear(sd.threshold_db);
+                        let floor = db_to_linear(-sd.depth_db.clamp(1.0, 24.0));
+                        let att = duck_exp_coeff(sd.attack_ms, self.sample_rate);
+                        let rel = duck_exp_coeff(sd.release_ms, self.sample_rate);
+                        let mut env = self.duck_env[i];
+                        let mut g = self.duck_gain_lin[i];
+                        if env > 1e-6
+                            || (1.0 - g).abs() > 1e-5
+                            || !block_is_zero(&self.mic_duck_env[..n], &[])
+                        {
+                            for &m in &self.mic_duck_env[..n] {
+                                let c = if m > env { att } else { rel };
+                                env = sanitize_sample(c * env + (1.0 - c) * m);
+                                let target = if env > thr { floor } else { 1.0 };
+                                let dc = if target < g { att } else { rel };
+                                g = sanitize_sample(dc * g + (1.0 - dc) * target).clamp(floor, 1.0);
+                            }
+                            self.duck_env[i] = env;
+                            self.duck_gain_lin[i] = g;
+                        }
+                        channel_readings[i].duck_gain_reduction_db = if g < 0.9999 {
+                            (20.0 * g.log10()).min(0.0)
+                        } else {
+                            0.0
+                        };
+                    }
+                    if spectrum_hop.is_some()
+                        && self.channel_ids[i].is_some()
+                        && self.channel_ids[i] == self.selected_spectrum_channel
+                    {
+                        if let Some(spec) = self.selected_spectrum.as_mut() {
+                            if !spec.is_settled_floor() {
+                                for _ in 0..n {
+                                    spec.push_stereo(0.0, 0.0);
+                                }
+                                selected_fed = true;
+                            }
+                        }
+                    }
+                    advance_smoother_silent(
+                        &mut self.monitor_smooth[i],
+                        mon_target,
+                        smooth_coeff,
+                        &mut smooth_pow_n,
+                        n,
+                    );
+                    advance_smoother_silent(
+                        &mut self.stream_smooth[i],
+                        str_target,
+                        smooth_coeff,
+                        &mut smooth_pow_n,
+                        n,
+                    );
+                    advance_smoother_silent(
+                        &mut self.both_smooth[i],
+                        both_target,
+                        smooth_coeff,
+                        &mut smooth_pow_n,
+                        n,
+                    );
+                    for (aux_idx, aux) in self
+                        .aux
+                        .iter_mut()
+                        .chain(&mut self.custom[..active_custom])
+                        .enumerate()
+                    {
+                        if aux_maybe_active[aux_idx] {
+                            let target = aux.target[i];
+                            advance_smoother_silent(
+                                &mut aux.smooth[i],
+                                target,
+                                smooth_coeff,
+                                &mut smooth_pow_n,
+                                n,
+                            );
+                        }
+                    }
+                    continue;
+                }
+
+                let scratch_l = &mut self.scratch_l[i][..n];
+                let scratch_r = &mut self.scratch_r[i][..n];
+                let input_mode = self.input_mode[i];
+                let mono = self.mono[i];
+                let trim = self.input_trim_signed[i];
+                let pan_l = self.pan_l[i];
+                let pan_r = self.pan_r[i];
+                let pan = &mut self.intellipan[i];
+                let pan_active = pan.is_active();
+                let unity_passthrough = input_mode == InputChannelMode::Stereo
+                    && !mono
+                    && !pan_active
+                    && (trim - 1.0).abs() < 1e-6
+                    && (pan_l - 1.0).abs() < 1e-6
+                    && (pan_r - 1.0).abs() < 1e-6;
+                if unity_passthrough && in_l.len() >= n && in_r.len() >= n {
+                    for j in 0..n {
+                        scratch_l[j] = sanitize_sample(in_l[j]);
+                        scratch_r[j] = sanitize_sample(in_r[j]);
+                    }
+                } else {
+                    for j in 0..n {
+                        let l = in_l.get(j).copied().map_or(0.0, sanitize_sample);
+                        let r = in_r.get(j).copied().map_or(0.0, sanitize_sample);
+                        let (l, r) = match input_mode {
+                            InputChannelMode::Stereo => (l, r),
+                            InputChannelMode::MonoLeft => (l, l),
+                            InputChannelMode::MonoRight => (r, r),
+                            InputChannelMode::MonoSum => mono_downmix(l, r),
+                        };
+                        let (l, r) = if mono { mono_downmix(l, r) } else { (l, r) };
+                        let (l, r) = (sanitize_sample(l * trim), sanitize_sample(r * trim));
+                        let (l, r) = if pan_active {
+                            pan.process_sample(l, r)
+                        } else {
+                            (l, r)
+                        };
+                        scratch_l[j] = l * pan_l;
+                        scratch_r[j] = r * pan_r;
+                    }
+                }
+                if self.anti_feedback_on[i] {
+                    self.dsp[i].process_block_with_ref(
+                        scratch_l,
+                        scratch_r,
+                        Some(&self.prev_speaker_ref[..n]),
+                    );
+                } else {
+                    self.dsp[i].process_block(scratch_l, scratch_r);
+                }
+                // Scoped strictly to this channel's plugin step (lock-free when no plugins are active).
+                if let (Some(rack), Some(id)) = (self.plugin_rack.as_ref(), self.channel_ids[i]) {
+                    rack.try_process_channel(id, scratch_l, scratch_r);
+                }
+                if any_duck {
+                    if self.channel_is_mic[i] {
+                        for j in 0..n {
+                            let m = scratch_l[j].abs().max(scratch_r[j].abs());
+                            if m > self.mic_duck_env[j] {
+                                self.mic_duck_env[j] = m;
+                            }
+                        }
+                    } else if self.dsp_configs[i].sidechain_duck.enabled
+                        && !self.dsp_configs[i].dsp_bypass
+                    {
+                        let sd = self.dsp_configs[i].sidechain_duck;
+                        let thr = db_to_linear(sd.threshold_db);
+                        let floor = db_to_linear(-sd.depth_db.clamp(1.0, 24.0));
+                        let att = duck_exp_coeff(sd.attack_ms, self.sample_rate);
+                        let rel = duck_exp_coeff(sd.release_ms, self.sample_rate);
+                        let mut env = self.duck_env[i];
+                        let mut g = self.duck_gain_lin[i];
+                        let mut min_g = 1.0f32;
+                        for j in 0..n {
+                            let m = self.mic_duck_env[j];
+                            let c = if m > env { att } else { rel };
+                            env = sanitize_sample(c * env + (1.0 - c) * m);
+                            let target = if env > thr { floor } else { 1.0 };
+                            let dc = if target < g { att } else { rel };
+                            g = sanitize_sample(dc * g + (1.0 - dc) * target).clamp(floor, 1.0);
+                            scratch_l[j] = sanitize_sample(scratch_l[j] * g);
+                            scratch_r[j] = sanitize_sample(scratch_r[j] * g);
+                            if g < min_g {
+                                min_g = g;
+                            }
+                        }
+                        self.duck_env[i] = env;
+                        self.duck_gain_lin[i] = g;
+                        channel_readings[i].duck_gain_reduction_db = if min_g < 0.9999 {
+                            (20.0 * min_g.log10()).min(0.0)
+                        } else {
+                            0.0
+                        };
+                    }
+                }
+                let scratch_has_audio = !block_is_zero(scratch_l, scratch_r);
                 if spectrum_hop.is_some()
                     && self.channel_ids[i].is_some()
                     && self.channel_ids[i] == self.selected_spectrum_channel
                 {
                     if let Some(spec) = self.selected_spectrum.as_mut() {
-                        if !spec.is_settled_floor() {
-                            for _ in 0..n {
-                                spec.push_stereo(0.0, 0.0);
-                            }
+                        if scratch_has_audio || !spec.is_settled_floor() {
+                            spec.push_block(scratch_l, scratch_r);
                             selected_fed = true;
                         }
                     }
                 }
-                advance_smoother_silent(
-                    &mut self.monitor_smooth[i],
-                    mon_target,
-                    smooth_coeff,
-                    &mut smooth_pow_n,
-                    n,
-                );
-                advance_smoother_silent(
-                    &mut self.stream_smooth[i],
-                    str_target,
-                    smooth_coeff,
-                    &mut smooth_pow_n,
-                    n,
-                );
-                advance_smoother_silent(
-                    &mut self.both_smooth[i],
-                    both_target,
-                    smooth_coeff,
-                    &mut smooth_pow_n,
-                    n,
-                );
-                for (aux_idx, aux) in self
-                    .aux
-                    .iter_mut()
-                    .chain(&mut self.custom[..active_custom])
-                    .enumerate()
-                {
-                    if aux_maybe_active[aux_idx] {
-                        let target = aux.target[i];
-                        advance_smoother_silent(
-                            &mut aux.smooth[i],
-                            target,
-                            smooth_coeff,
-                            &mut smooth_pow_n,
-                            n,
-                        );
-                    }
-                }
-                continue;
-            }
+                let duck_gr_db = channel_readings[i].duck_gain_reduction_db;
+                channel_readings[i] = self.dsp[i].meter_reading();
+                channel_readings[i].duck_gain_reduction_db = duck_gr_db;
 
-            let scratch_l = &mut self.scratch_l[i][..n];
-            let scratch_r = &mut self.scratch_r[i][..n];
-            let input_mode = self.input_mode[i];
-            let mono = self.mono[i];
-            let trim = self.input_trim_signed[i];
-            let pan_l = self.pan_l[i];
-            let pan_r = self.pan_r[i];
-            let pan = &mut self.intellipan[i];
-            let pan_active = pan.is_active();
-            let unity_passthrough = input_mode == InputChannelMode::Stereo
-                && !mono
-                && !pan_active
-                && (trim - 1.0).abs() < 1e-6
-                && (pan_l - 1.0).abs() < 1e-6
-                && (pan_r - 1.0).abs() < 1e-6;
-            if unity_passthrough && in_l.len() >= n && in_r.len() >= n {
-                for j in 0..n {
-                    scratch_l[j] = sanitize_sample(in_l[j]);
-                    scratch_r[j] = sanitize_sample(in_r[j]);
+                let mon_active = mon_target > 0.0 || self.monitor_smooth[i] >= 1e-6;
+                let str_active = str_target > 0.0 || self.stream_smooth[i] >= 1e-6;
+                let both_active = both_target > 0.0 || self.both_smooth[i] >= 1e-6;
+                if !mon_active {
+                    self.monitor_smooth[i] = 0.0;
                 }
-            } else {
-                for j in 0..n {
-                    let l = in_l.get(j).copied().map_or(0.0, sanitize_sample);
-                    let r = in_r.get(j).copied().map_or(0.0, sanitize_sample);
-                    let (l, r) = match input_mode {
-                        InputChannelMode::Stereo => (l, r),
-                        InputChannelMode::MonoLeft => (l, l),
-                        InputChannelMode::MonoRight => (r, r),
-                        InputChannelMode::MonoSum => mono_downmix(l, r),
-                    };
-                    let (l, r) = if mono { mono_downmix(l, r) } else { (l, r) };
-                    let (l, r) = (sanitize_sample(l * trim), sanitize_sample(r * trim));
-                    let (l, r) = if pan_active {
-                        pan.process_sample(l, r)
-                    } else {
-                        (l, r)
-                    };
-                    scratch_l[j] = l * pan_l;
-                    scratch_r[j] = r * pan_r;
+                if !str_active {
+                    self.stream_smooth[i] = 0.0;
                 }
-            }
-            if self.anti_feedback_on[i] {
-                self.dsp[i].process_block_with_ref(
-                    scratch_l,
-                    scratch_r,
-                    Some(&self.prev_speaker_ref[..n]),
-                );
-            } else {
-                self.dsp[i].process_block(scratch_l, scratch_r);
-            }
-            // Scoped strictly to this channel's plugin step (lock-free when no plugins are active).
-            if let (Some(rack), Some(id)) = (self.plugin_rack.as_ref(), self.channel_ids[i]) {
-                rack.try_process_channel(id, scratch_l, scratch_r);
-            }
-            let scratch_has_audio = !block_is_zero(scratch_l, scratch_r);
-            if spectrum_hop.is_some()
-                && self.channel_ids[i].is_some()
-                && self.channel_ids[i] == self.selected_spectrum_channel
-            {
-                if let Some(spec) = self.selected_spectrum.as_mut() {
-                    if scratch_has_audio || !spec.is_settled_floor() {
-                        spec.push_block(scratch_l, scratch_r);
-                        selected_fed = true;
-                    }
+                if !both_active {
+                    self.both_smooth[i] = 0.0;
                 }
-            }
-            channel_readings[i] = self.dsp[i].meter_reading();
-
-            let mon_active = mon_target > 0.0 || self.monitor_smooth[i] >= 1e-6;
-            let str_active = str_target > 0.0 || self.stream_smooth[i] >= 1e-6;
-            let both_active = both_target > 0.0 || self.both_smooth[i] >= 1e-6;
-            if !mon_active {
-                self.monitor_smooth[i] = 0.0;
-            }
-            if !str_active {
-                self.stream_smooth[i] = 0.0;
-            }
-            if !both_active {
-                self.both_smooth[i] = 0.0;
-            }
-            if scratch_has_audio {
-                if mon_active || str_active || both_active {
-                    let feed_ref =
-                        any_afb && !self.anti_feedback_on[i] && active_audition_custom.is_none();
-                    if mon_active {
-                        monitor_has_signal = true;
-                    }
-                    if str_active {
-                        stream_has_signal = true;
-                    }
-                    if both_active {
-                        both_has_signal = true;
-                    }
-                    if feed_ref {
-                        next_ref_has_audio = true;
-                    }
-                    let mut m_sm = self.monitor_smooth[i];
-                    let mut s_sm = self.stream_smooth[i];
-                    let mut b_sm = self.both_smooth[i];
-                    for j in 0..n {
-                        let sl = scratch_l[j];
-                        let sr = scratch_r[j];
+                if scratch_has_audio {
+                    if mon_active || str_active || both_active {
+                        let feed_ref = any_afb
+                            && !self.anti_feedback_on[i]
+                            && active_audition_custom.is_none();
                         if mon_active {
-                            m_sm = smooth_coeff * m_sm + one_minus_smooth * mon_target;
-                            let mg = sanitize_sample(m_sm);
-                            monitor_l[j] += sl * mg;
-                            monitor_r[j] += sr * mg;
+                            monitor_has_signal = true;
                         }
                         if str_active {
-                            s_sm = smooth_coeff * s_sm + one_minus_smooth * str_target;
-                            let sg = sanitize_sample(s_sm);
-                            stream_l[j] += sl * sg;
-                            stream_r[j] += sr * sg;
+                            stream_has_signal = true;
                         }
                         if both_active {
-                            b_sm = smooth_coeff * b_sm + one_minus_smooth * both_target;
-                            let bg = sanitize_sample(b_sm);
-                            self.both_scratch_l[j] += sl * bg;
-                            self.both_scratch_r[j] += sr * bg;
+                            both_has_signal = true;
                         }
                         if feed_ref {
-                            let ref_g = match active_audition_mode {
-                                AuditionMode::Monitor => sanitize_sample(m_sm),
-                                AuditionMode::Stream => sanitize_sample(s_sm),
-                                AuditionMode::Both => sanitize_sample(b_sm),
-                            };
-                            self.next_ref_l[j] += sl * ref_g;
-                            self.next_ref_r[j] += sr * ref_g;
+                            next_ref_has_audio = true;
                         }
+                        let mut m_sm = self.monitor_smooth[i];
+                        let mut s_sm = self.stream_smooth[i];
+                        let mut b_sm = self.both_smooth[i];
+                        for j in 0..n {
+                            let sl = scratch_l[j];
+                            let sr = scratch_r[j];
+                            if mon_active {
+                                m_sm = smooth_coeff * m_sm + one_minus_smooth * mon_target;
+                                let mg = sanitize_sample(m_sm);
+                                monitor_l[j] += sl * mg;
+                                monitor_r[j] += sr * mg;
+                            }
+                            if str_active {
+                                s_sm = smooth_coeff * s_sm + one_minus_smooth * str_target;
+                                let sg = sanitize_sample(s_sm);
+                                stream_l[j] += sl * sg;
+                                stream_r[j] += sr * sg;
+                            }
+                            if both_active {
+                                b_sm = smooth_coeff * b_sm + one_minus_smooth * both_target;
+                                let bg = sanitize_sample(b_sm);
+                                self.both_scratch_l[j] += sl * bg;
+                                self.both_scratch_r[j] += sr * bg;
+                            }
+                            if feed_ref {
+                                let ref_g = match active_audition_mode {
+                                    AuditionMode::Monitor => sanitize_sample(m_sm),
+                                    AuditionMode::Stream => sanitize_sample(s_sm),
+                                    AuditionMode::Both => sanitize_sample(b_sm),
+                                };
+                                self.next_ref_l[j] += sl * ref_g;
+                                self.next_ref_r[j] += sr * ref_g;
+                            }
+                        }
+                        self.monitor_smooth[i] = m_sm;
+                        self.stream_smooth[i] = s_sm;
+                        self.both_smooth[i] = b_sm;
                     }
-                    self.monitor_smooth[i] = m_sm;
-                    self.stream_smooth[i] = s_sm;
-                    self.both_smooth[i] = b_sm;
-                }
 
-                for (aux_idx, aux) in self
-                    .aux
-                    .iter_mut()
-                    .chain(&mut self.custom[..active_custom])
-                    .enumerate()
-                {
-                    if !aux_maybe_active[aux_idx] {
-                        continue;
-                    }
-                    let target = aux.target[i];
-                    let smooth = &mut aux.smooth[i];
-                    if target == 0.0 && *smooth < 1e-6 {
-                        *smooth = 0.0;
-                        continue;
-                    }
-                    aux_has_signal[aux_idx] = true;
-                    let feed_ref = any_afb
-                        && !self.anti_feedback_on[i]
-                        && active_audition_custom.is_some_and(|k| aux_idx == AUX_BUSES.len() + k);
-                    if feed_ref {
-                        next_ref_has_audio = true;
-                    }
-                    let mut sm = *smooth;
-                    for j in 0..n {
-                        sm = smooth_coeff * sm + one_minus_smooth * target;
-                        let g = sanitize_sample(sm);
-                        aux.l[j] += scratch_l[j] * g;
-                        aux.r[j] += scratch_r[j] * g;
-                        if feed_ref {
-                            self.next_ref_l[j] += scratch_l[j] * g;
-                            self.next_ref_r[j] += scratch_r[j] * g;
+                    for (aux_idx, aux) in self
+                        .aux
+                        .iter_mut()
+                        .chain(&mut self.custom[..active_custom])
+                        .enumerate()
+                    {
+                        if !aux_maybe_active[aux_idx] {
+                            continue;
                         }
-                    }
-                    *smooth = sm;
-                }
-            } else {
-                advance_smoother_silent(
-                    &mut self.monitor_smooth[i],
-                    mon_target,
-                    smooth_coeff,
-                    &mut smooth_pow_n,
-                    n,
-                );
-                advance_smoother_silent(
-                    &mut self.stream_smooth[i],
-                    str_target,
-                    smooth_coeff,
-                    &mut smooth_pow_n,
-                    n,
-                );
-                advance_smoother_silent(
-                    &mut self.both_smooth[i],
-                    both_target,
-                    smooth_coeff,
-                    &mut smooth_pow_n,
-                    n,
-                );
-                for (aux_idx, aux) in self
-                    .aux
-                    .iter_mut()
-                    .chain(&mut self.custom[..active_custom])
-                    .enumerate()
-                {
-                    if aux_maybe_active[aux_idx] {
                         let target = aux.target[i];
-                        advance_smoother_silent(
-                            &mut aux.smooth[i],
-                            target,
-                            smooth_coeff,
-                            &mut smooth_pow_n,
-                            n,
-                        );
+                        let smooth = &mut aux.smooth[i];
+                        if target == 0.0 && *smooth < 1e-6 {
+                            *smooth = 0.0;
+                            continue;
+                        }
+                        aux_has_signal[aux_idx] = true;
+                        let feed_ref = any_afb
+                            && !self.anti_feedback_on[i]
+                            && active_audition_custom
+                                .is_some_and(|k| aux_idx == AUX_BUSES.len() + k);
+                        if feed_ref {
+                            next_ref_has_audio = true;
+                        }
+                        let mut sm = *smooth;
+                        for j in 0..n {
+                            sm = smooth_coeff * sm + one_minus_smooth * target;
+                            let g = sanitize_sample(sm);
+                            aux.l[j] += scratch_l[j] * g;
+                            aux.r[j] += scratch_r[j] * g;
+                            if feed_ref {
+                                self.next_ref_l[j] += scratch_l[j] * g;
+                                self.next_ref_r[j] += scratch_r[j] * g;
+                            }
+                        }
+                        *smooth = sm;
+                    }
+                } else {
+                    advance_smoother_silent(
+                        &mut self.monitor_smooth[i],
+                        mon_target,
+                        smooth_coeff,
+                        &mut smooth_pow_n,
+                        n,
+                    );
+                    advance_smoother_silent(
+                        &mut self.stream_smooth[i],
+                        str_target,
+                        smooth_coeff,
+                        &mut smooth_pow_n,
+                        n,
+                    );
+                    advance_smoother_silent(
+                        &mut self.both_smooth[i],
+                        both_target,
+                        smooth_coeff,
+                        &mut smooth_pow_n,
+                        n,
+                    );
+                    for (aux_idx, aux) in self
+                        .aux
+                        .iter_mut()
+                        .chain(&mut self.custom[..active_custom])
+                        .enumerate()
+                    {
+                        if aux_maybe_active[aux_idx] {
+                            let target = aux.target[i];
+                            advance_smoother_silent(
+                                &mut aux.smooth[i],
+                                target,
+                                smooth_coeff,
+                                &mut smooth_pow_n,
+                                n,
+                            );
+                        }
                     }
                 }
             }
@@ -2066,5 +2188,77 @@ mod tests {
         state.selected_spectrum_channel = None;
         engine.set_state(&state);
         assert!(engine.selected_spectrum.is_none());
+    }
+
+    #[test]
+    fn sidechain_ducking_attenuates_game_when_mic_speaks_and_recovers_cleanly() {
+        let mut state = MixerState::empty();
+        // Deliberately place Game BEFORE Mic to verify 2-pass order independence (0.0 ms latency).
+        let mut game = chan("Game", ChannelKind::Game, 0);
+        game.set_route(BananaBus::A1, true);
+        game.dsp_chain.sidechain_duck = crate::domain::models::SidechainDuckConfig {
+            enabled: true,
+            depth_db: 12.0,
+            threshold_db: -30.0,
+            attack_ms: 5.0,
+            release_ms: 60.0,
+        };
+        let mut mic = chan("Mic", ChannelKind::Mic, 1);
+        mic.set_route(BananaBus::A1, false);
+        mic.set_route(BananaBus::B1, true);
+        state.channels = vec![game, mic];
+
+        let mut engine = AudioMixerEngine::new(48_000, 256);
+        engine.set_state(&state);
+
+        let game_tone = vec![0.4f32; 256];
+        let silent = vec![0.0f32; 256];
+        let loud_mic = vec![0.3f32; 256];
+
+        // Settle the 5 ms channel smoother during silent mic warmup.
+        let mut ml = Vec::new();
+        let mut snap0 = MeterSnapshot::default();
+        for _ in 0..8 {
+            let res = engine.mix_block(&[(&game_tone, &game_tone), (&silent, &silent)]);
+            ml = res.0;
+            snap0 = res.4;
+        }
+        assert!(ml[200] > 0.35, "un-ducked steady level was {}", ml[200]);
+        assert_eq!(snap0.channels[0].reading.duck_gain_reduction_db, 0.0);
+
+        let mut snap_duck = snap0.clone();
+        for _ in 0..10 {
+            let res = engine.mix_block(&[(&game_tone, &game_tone), (&loud_mic, &loud_mic)]);
+            ml = res.0;
+            snap_duck = res.4;
+        }
+        assert!(
+            ml[200] < 0.14,
+            "Game should duck ~12 dB while Mic speaks, got {}",
+            ml[200]
+        );
+        assert!(
+            snap_duck.channels[0].reading.duck_gain_reduction_db < -8.0,
+            "duck GR meter must reflect reduction, got {}",
+            snap_duck.channels[0].reading.duck_gain_reduction_db
+        );
+        assert_eq!(snap_duck.channels[1].reading.duck_gain_reduction_db, 0.0);
+
+        for _ in 0..80 {
+            ml = engine
+                .mix_block(&[(&game_tone, &game_tone), (&silent, &silent)])
+                .0;
+        }
+        assert!(
+            ml[200] > 0.36,
+            "Game should recover smoothly, got {}",
+            ml[200]
+        );
+
+        let mut swapped = state.clone();
+        swapped.channels[0].id = ChannelId::new();
+        engine.set_state(&swapped);
+        assert_eq!(engine.duck_gain_lin[0], 1.0);
+        assert_eq!(engine.duck_env[0], 0.0);
     }
 }
