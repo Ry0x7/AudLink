@@ -23,7 +23,7 @@ use crate::domain::models::{
     SoundPad, SpectrumData, WavBitDepth,
 };
 use crate::domain::ports::AudioBackend;
-use crate::error::{AudioristError, Result};
+use crate::error::{AudTatoError, Result};
 
 use super::app_discovery;
 use super::app_routing;
@@ -513,7 +513,7 @@ impl WasapiAudioBackend {
     /// Validates that a WASAPI enumerator can be created on this machine.
     pub fn try_new() -> Result<Self> {
         if !wasapi_available() {
-            return Err(AudioristError::AudioBackend(
+            return Err(AudTatoError::AudioBackend(
                 "WASAPI device enumeration unavailable".to_owned(),
             ));
         }
@@ -571,7 +571,7 @@ impl WasapiAudioBackend {
         running.store(true, Ordering::SeqCst);
         let (init_tx, init_rx) = std::sync::mpsc::channel::<std::result::Result<(), String>>();
         let handle = std::thread::Builder::new()
-            .name("audiorist-wasapi-rt".to_owned())
+            .name("audtato-wasapi-rt".to_owned())
             .spawn(move || {
                 worker_main(
                     consumer,
@@ -593,7 +593,7 @@ impl WasapiAudioBackend {
                 );
             })
             .map_err(|e| {
-                AudioristError::AudioBackend(format!("failed to spawn WASAPI thread: {e}"))
+                AudTatoError::AudioBackend(format!("failed to spawn WASAPI thread: {e}"))
             })?;
         if let Ok(mut slot) = self.thread.lock() {
             *slot = Some(handle);
@@ -602,11 +602,11 @@ impl WasapiAudioBackend {
             Ok(Ok(())) => Ok(()),
             Ok(Err(msg)) => {
                 self.join_thread();
-                Err(AudioristError::AudioBackend(msg))
+                Err(AudTatoError::AudioBackend(msg))
             }
             Err(_) => {
                 self.join_thread();
-                Err(AudioristError::AudioBackend(
+                Err(AudTatoError::AudioBackend(
                     "WASAPI worker initialization timed out".to_owned(),
                 ))
             }
@@ -880,7 +880,7 @@ where
     // threads (notably the GPUI STA main thread using OleInitialize) are never
     // switched to MTA (which would cause RPC_E_CHANGED_MODE / 0x80010106).
     std::thread::Builder::new()
-        .name("audiorist-wasapi-probe".to_owned())
+        .name("audtato-wasapi-probe".to_owned())
         .spawn(move || {
             let _rt_guard = crate::system::realtime::AudioRealtimeGuard::enter();
             let _ = wasapi::initialize_mta();
@@ -1193,7 +1193,7 @@ pub(crate) fn resolve_dual_output_routing(
 /// Pure per-block listening router across `primary` (A1) and all secondary outputs.
 ///
 /// - In Voicemeeter mode (`!dual_output_mirror_audition`): every bus/mix plays independently.
-/// - In standard Audiorist mode (`dual_output_mirror_audition == true`):
+/// - In standard AudTato mode (`dual_output_mirror_audition == true`):
 ///   - Virtual outputs (Stream on VB-Cable/Wave Link, B2, `MixKind::Virtual`) ALWAYS keep streaming
 ///     their own mix to OBS/Discord.
 ///   - When listening to a single mix with its own distinct physical device (e.g. physical Stream/IEM
@@ -1355,11 +1355,11 @@ fn secondary_targets(state: &MixerState, primary_id: &str) -> Vec<(OutputSource,
 #[cfg(any(windows, test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SystemLoopbackStrategy {
-    /// Windows default render endpoint differs from Audiorist's primary output (e.g. a virtual
+    /// Windows default render endpoint differs from AudTato's primary output (e.g. a virtual
     /// `System` sink): endpoint loopback captures ONLY un-isolated system apps and completely
     /// excludes Discord/games routed to other endpoints (zero bleed, zero echo).
     DefaultEndpointLoopback,
-    /// Windows default render endpoint IS Audiorist's primary output (or unavailable): endpoint
+    /// Windows default render endpoint IS AudTato's primary output (or unavailable): endpoint
     /// loopback would feedback-loop, so fall back to exclude-self process loopback.
     ExcludeSelfProcessLoopback,
 }
@@ -1415,9 +1415,9 @@ pub(crate) fn choose_system_loopback_strategy(
     choose_system_loopback_strategy_for_outputs(default_render_id, &ids)
 }
 
-/// True when a bound capture must be reopened after Audiorist's rendered output set changes:
+/// True when a bound capture must be reopened after AudTato's rendered output set changes:
 /// System loopback re-picks its strategy, and loopback of any active render endpoint
-/// (A1/A2/A3/B1/B2/CustomMix) would otherwise feed Audiorist's own mix or mic straight back in.
+/// (A1/A2/A3/B1/B2/CustomMix) would otherwise feed AudTato's own mix or mic straight back in.
 #[cfg(any(windows, test))]
 fn rebind_on_outputs_change(
     source: &crate::domain::models::AudioSource,
@@ -1455,7 +1455,7 @@ pub(crate) enum CaptureDecision {
     Allow,
     /// Suppressed because an earlier channel already claimed this capture target.
     SuppressedDuplicate,
-    /// Refused because loopback of an active Audiorist render output would cause feedback.
+    /// Refused because loopback of an active AudTato render output would cause feedback.
     RefusedOutputLoopback,
 }
 
@@ -2300,7 +2300,7 @@ impl BackgroundMonitor {
         let (spec_tx, spec_rx) = std::sync::mpsc::sync_channel::<WatchSpec>(4);
         let (mut result_tx, result_rx) = rtrb::RingBuffer::new(4);
         std::thread::Builder::new()
-            .name("audiorist-rebind-watch".to_owned())
+            .name("audtato-rebind-watch".to_owned())
             .spawn(move || {
                 crate::system::realtime::demote_background_thread();
                 let _ = wasapi::initialize_mta();
@@ -2615,8 +2615,8 @@ struct RenderCtx {
     format: wasapi::WaveFormat,
     /// Endpoint id the primary (A1) stream plays on.
     primary_id: String,
-    /// All render endpoint ids Audiorist currently outputs to (A1–B2 + custom mixes).
-    /// Loopback of any of these is refused so Audiorist never captures its own mic or mix.
+    /// All render endpoint ids AudTato currently outputs to (A1–B2 + custom mixes).
+    /// Loopback of any of these is refused so AudTato never captures its own mic or mix.
     output_ids: std::collections::HashSet<String>,
 }
 
@@ -2702,14 +2702,14 @@ fn open_output(
 
 /// Opens one channel source; `None` = silent or unresolved right now.
 ///
-/// - Loopback of ANY endpoint Audiorist renders to (`ctx.output_ids`) is strictly refused
-///   so Audiorist never captures its own mix or MicFX bus back into an input channel.
+/// - Loopback of ANY endpoint AudTato renders to (`ctx.output_ids`) is strictly refused
+///   so AudTato never captures its own mix or MicFX bus back into an input channel.
 /// - `AudioSource::Application` ALWAYS prefers per-process loopback (`open_include_process`)
 ///   scoped strictly to that app's process tree (refusing `own_pid` and any ancestor),
 ///   even when `isolated_device_id` is set via `AudioPolicyConfig`: that way the app stays
 ///   isolated off speakers/System AND can never capture mic/other-app bleed from a shared
 ///   virtual cable like `CABLE Input`. Endpoint loopback is only used as a fallback when
-///   the app IS running, `open_include_process` fails, and the sink is not an Audiorist output.
+///   the app IS running, `open_include_process` fails, and the sink is not an AudTato output.
 ///
 /// Returns `(stream, bound pid, default render id System loopback was opened against)`.
 #[cfg(windows)]
@@ -2757,7 +2757,7 @@ fn open_source(
         AudioSource::DefaultSystemLoopback => {
             // Process loopback (exclude-self) hears EVERY render endpoint, including per-app
             // virtual sinks (Discord, games): prefer endpoint loopback of the OS default when
-            // it is separated from ALL Audiorist outputs so neither Audiorist nor isolated apps bleed.
+            // it is separated from ALL AudTato outputs so neither AudTato nor isolated apps bleed.
             let default_dev = ctx.enumerator.get_default_device(Direction::Render).ok();
             let default_id = default_dev.as_ref().and_then(|d| d.get_id().ok());
             let exclude_self = || CaptureStream::open_exclude_self(ctx.sample_rate).ok();
@@ -2786,7 +2786,7 @@ fn open_source(
             }
             // Fallback for older Windows or protected processes where process loopback fails:
             // only capture the isolated virtual sink if the app is running, the sink is dedicated
-            // to this single channel (not shared quarantine), and it is not an Audiorist output.
+            // to this single channel (not shared quarantine), and it is not an AudTato output.
             if !shared_isolated_sink {
                 if let Some(dev_id) = isolated_device_id.as_deref().filter(|s| !s.is_empty()) {
                     if let Some(stream) = ctx
@@ -3232,7 +3232,7 @@ fn run_stream(
                 outputs_changed = true;
             }
             if outputs_changed {
-                // Never keep a stale System strategy or a loopback of any active Audiorist output.
+                // Never keep a stale System strategy or a loopback of any active AudTato output.
                 release_affected_captures(&mut slots, &ctx.output_ids);
             }
             let any_source_changed = slots.iter().enumerate().any(|(i, slot)| {
@@ -3838,7 +3838,7 @@ mod tests {
     #[test]
     fn wasapi_probe_and_list_do_not_poison_caller_com_apartment() {
         let handle = std::thread::Builder::new()
-            .name("audiorist-com-sta-regression".to_owned())
+            .name("audtato-com-sta-regression".to_owned())
             .spawn(|| {
                 let _ = wasapi_available();
                 let _ = WasapiAudioBackend::new().list_devices();

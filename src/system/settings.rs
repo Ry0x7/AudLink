@@ -1,4 +1,4 @@
-//! Persistent user preferences stored as `%LOCALAPPDATA%\Audiorist\settings.json`.
+//! Persistent user preferences stored as `%LOCALAPPDATA%\AudTato\settings.json`.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::domain::models::DualOutputMode;
-use crate::error::{AudioristError, Result};
+use crate::error::{AudTatoError, Result};
 
 /// Win32-compatible modifier bitmask flags for [`KeybindEntry::modifiers`].
 pub const HOTKEY_MOD_ALT: u32 = 1;
@@ -238,9 +238,9 @@ pub enum SpectrumSource {
     Selected,
 }
 
-/// Canonical GitHub Sponsors URL for Audiorist support controls.
+/// Canonical GitHub Sponsors URL for AudTato support controls.
 pub const GITHUB_SPONSORS_URL: &str = "https://github.com/sponsors/Ry0x7";
-/// Canonical Ko-fi URL for Audiorist support controls.
+/// Canonical Ko-fi URL for AudTato support controls.
 pub const KOFI_URL: &str = "https://ko-fi.com/ry0x7";
 /// Minimum launched desktop sessions before showing the occasional support reminder.
 pub const SUPPORT_PROMPT_MIN_LAUNCHES: u32 = 3;
@@ -525,12 +525,12 @@ impl Default for UserSettings {
     }
 }
 
-/// `%LOCALAPPDATA%\Audiorist`, falling back to a relative `.audiorist-data`
+/// `%LOCALAPPDATA%\AudTato`, falling back to a relative `.audtato-data`
 /// when the variable is unset or empty.
 pub fn app_data_dir() -> PathBuf {
     match std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
-        Some(base) => PathBuf::from(base).join("Audiorist"),
-        None => PathBuf::from(".audiorist-data"),
+        Some(base) => PathBuf::from(base).join("AudTato"),
+        None => PathBuf::from(".audtato-data"),
     }
 }
 
@@ -543,10 +543,10 @@ pub fn default_settings_path() -> PathBuf {
 pub fn load_settings(path: &Path) -> Result<UserSettings> {
     match fs::read_to_string(path) {
         Ok(text) => serde_json::from_str(&text).map_err(|e| {
-            AudioristError::Storage(format!("invalid settings {}: {e}", path.display()))
+            AudTatoError::Storage(format!("invalid settings {}: {e}", path.display()))
         }),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(UserSettings::default()),
-        Err(e) => Err(AudioristError::Storage(format!(
+        Err(e) => Err(AudTatoError::Storage(format!(
             "cannot read settings {}: {e}",
             path.display()
         ))),
@@ -561,7 +561,7 @@ pub fn save_settings(path: &Path, settings: &UserSettings) -> Result<()> {
 /// Pretty-prints `value` to `<path>.json.tmp`, then renames it over `path`.
 pub(crate) fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     let storage = |what: &str, e: &dyn std::fmt::Display| {
-        AudioristError::Storage(format!("{what} {}: {e}", path.display()))
+        AudTatoError::Storage(format!("{what} {}: {e}", path.display()))
     };
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent).map_err(|e| storage("cannot create dir for", &e))?;

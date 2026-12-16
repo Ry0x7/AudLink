@@ -4,17 +4,17 @@
 use std::sync::{Arc, Barrier};
 use std::thread;
 
-use audiorist::audio::elgato::{is_elgato_virtual, suggested_channel_kind};
-use audiorist::audio::{AudioMixerEngine, MockAudioBackend};
-use audiorist::domain::models::{
+use audtato::audio::elgato::{is_elgato_virtual, suggested_channel_kind};
+use audtato::audio::{AudioMixerEngine, MockAudioBackend};
+use audtato::domain::models::{
     db_to_linear, AudioEngineConfig, ChannelKind, DspChainConfig, MixerState, OutputBus, Profile,
 };
-use audiorist::domain::ports::{AudioBackend, ProfileRepository};
-use audiorist::domain::service::MixerService;
-use audiorist::domain::validation::validate_mixer_snapshot;
-use audiorist::dsp::ChannelDspProcessor;
-use audiorist::storage::{InMemoryProfileRepository, JsonFileProfileRepository};
-use audiorist::AudioristError;
+use audtato::domain::ports::{AudioBackend, ProfileRepository};
+use audtato::domain::service::MixerService;
+use audtato::domain::validation::validate_mixer_snapshot;
+use audtato::dsp::ChannelDspProcessor;
+use audtato::storage::{InMemoryProfileRepository, JsonFileProfileRepository};
+use audtato::AudTatoError;
 
 fn extreme_dsp_config() -> DspChainConfig {
     let mut cfg = DspChainConfig {
@@ -345,21 +345,18 @@ fn json_file_profile_repository_adversarial_resilience() {
         assert!(
             matches!(
                 repo.save_profile(profile),
-                Err(AudioristError::Validation { .. })
+                Err(AudTatoError::Validation { .. })
             ),
             "save_profile must reject `{bad}`"
         );
         assert!(
-            matches!(
-                repo.get_profile(bad),
-                Err(AudioristError::Validation { .. })
-            ),
+            matches!(repo.get_profile(bad), Err(AudTatoError::Validation { .. })),
             "get_profile must reject `{bad}`"
         );
         assert!(
             matches!(
                 repo.delete_profile(bad),
-                Err(AudioristError::Validation { .. })
+                Err(AudTatoError::Validation { .. })
             ),
             "delete_profile must reject `{bad}`"
         );
@@ -399,18 +396,18 @@ fn json_file_profile_repository_adversarial_resilience() {
         .collect();
     assert_eq!(entries, vec!["Live Set.json".to_owned()]);
 
-    // 3. Corrupt JSON file surfaces AudioristError::Storage without panicking, and
+    // 3. Corrupt JSON file surfaces AudTatoError::Storage without panicking, and
     // overwriting with valid JSON recovers cleanly.
     let corrupt_path = dir.path().join("Corrupt.json");
     std::fs::write(&corrupt_path, "{ not valid json").expect("write corrupt file");
 
     assert!(
-        matches!(repo.get_profile("Corrupt"), Err(AudioristError::Storage(_))),
-        "corrupt get_profile must return AudioristError::Storage"
+        matches!(repo.get_profile("Corrupt"), Err(AudTatoError::Storage(_))),
+        "corrupt get_profile must return AudTatoError::Storage"
     );
     assert!(
-        matches!(repo.list_profiles(), Err(AudioristError::Storage(_))),
-        "corrupt list_profiles must return AudioristError::Storage"
+        matches!(repo.list_profiles(), Err(AudTatoError::Storage(_))),
+        "corrupt list_profiles must return AudTatoError::Storage"
     );
 
     let repaired = Profile {

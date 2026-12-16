@@ -17,6 +17,7 @@ build/
 # Local runtime state & profiles
 data/
 state/
+.audtato-data/
 .audiorist-data/
 *.state.json
 *.local.json

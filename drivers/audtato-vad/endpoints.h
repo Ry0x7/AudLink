@@ -1,13 +1,13 @@
 #pragma once
-// Audiorist virtual endpoints. GUIDs here MUST stay in sync with AudioristVAD.inf
-// [AudioristVAD.AddReg] MediaCategories entries. All GUIDs are Audiorist-owned
+// AudTato virtual endpoints. GUIDs here MUST stay in sync with AudTatoVAD.inf
+// [AudTatoVAD.AddReg] MediaCategories entries. All GUIDs are AudTato-owned
 // and fresh; never reuse identifiers from any other vendor's driver package.
 #include <initguid.h>
 #include <windows.h>
 
-DEFINE_GUID(GUID_AUDIORIST_SETUP_CLASS,
+DEFINE_GUID(GUID_AUDTATO_SETUP_CLASS,
     0x758B313C, 0x6C02, 0x44F6, 0xB0, 0xE4, 0x5E, 0xEC, 0xEA, 0xB2, 0x12, 0x6E);
-DEFINE_GUID(GUID_AUDIORIST_DEVICE_INTERFACE,
+DEFINE_GUID(GUID_AUDTATO_DEVICE_INTERFACE,
     0x1290145C, 0x18B9, 0x42E4, 0xB5, 0x12, 0x55, 0x70, 0xAE, 0x3A, 0x63, 0x39);
 
 enum EndpointId : ULONG {
@@ -36,13 +36,13 @@ static const GUID kMediaCategories[EP_COUNT] = {
     {0xA4B5B128, 0x5601, 0x4E5B, {0x87, 0xCE, 0xA4, 0xE5, 0xE6, 0xCA, 0xD3, 0x68}}, // Aux Mix
 };
 static const VirtualEndpoint kEndpoints[EP_COUNT] = {
-    {EP_SYSTEM,     L"Audiorist System",     false, true,  kMediaCategories[EP_SYSTEM]},
-    {EP_GAME,       L"Audiorist Game",       false, true,  kMediaCategories[EP_GAME]},
-    {EP_MUSIC,      L"Audiorist Music",      false, true,  kMediaCategories[EP_MUSIC]},
-    {EP_VOICE_CHAT, L"Audiorist Voice Chat", false, true,  kMediaCategories[EP_VOICE_CHAT]},
-    {EP_BROWSER,    L"Audiorist Browser",    false, true,  kMediaCategories[EP_BROWSER]},
-    {EP_SFX,        L"Audiorist SFX",        false, true,  kMediaCategories[EP_SFX]},
-    {EP_MIC_FX,     L"Audiorist Mic FX",     true,  false, kMediaCategories[EP_MIC_FX]},
-    {EP_STREAM_MIX, L"Audiorist Stream Mix", true,  false, kMediaCategories[EP_STREAM_MIX]},
-    {EP_AUX_MIX,    L"Audiorist Aux Mix",    true,  false, kMediaCategories[EP_AUX_MIX]},
+    {EP_SYSTEM,     L"AudTato System",     false, true,  kMediaCategories[EP_SYSTEM]},
+    {EP_GAME,       L"AudTato Game",       false, true,  kMediaCategories[EP_GAME]},
+    {EP_MUSIC,      L"AudTato Music",      false, true,  kMediaCategories[EP_MUSIC]},
+    {EP_VOICE_CHAT, L"AudTato Voice Chat", false, true,  kMediaCategories[EP_VOICE_CHAT]},
+    {EP_BROWSER,    L"AudTato Browser",    false, true,  kMediaCategories[EP_BROWSER]},
+    {EP_SFX,        L"AudTato SFX",        false, true,  kMediaCategories[EP_SFX]},
+    {EP_MIC_FX,     L"AudTato Mic FX",     true,  false, kMediaCategories[EP_MIC_FX]},
+    {EP_STREAM_MIX, L"AudTato Stream Mix", true,  false, kMediaCategories[EP_STREAM_MIX]},
+    {EP_AUX_MIX,    L"AudTato Aux Mix",    true,  false, kMediaCategories[EP_AUX_MIX]},
 };

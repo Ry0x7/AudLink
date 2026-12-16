@@ -1,4 +1,4 @@
-//! Persistent mixer state: `%LOCALAPPDATA%\Audiorist\state.json` (atomic writes)
+//! Persistent mixer state: `%LOCALAPPDATA%\AudTato\state.json` (atomic writes)
 //! plus an event-driven, debounced autosave thread that never polls.
 
 use std::fs;
@@ -17,7 +17,7 @@ use crate::domain::models::{
 use crate::domain::ports::{AudioBackend, ProfileRepository};
 use crate::domain::service::MixerService;
 use crate::domain::validation::validate_mixer_snapshot;
-use crate::error::{AudioristError, Result};
+use crate::error::{AudTatoError, Result};
 use crate::system::settings::{app_data_dir, write_json_atomic};
 
 /// Quiet period after a mutation before the coalesced state is written.
@@ -163,15 +163,15 @@ impl PersistedState {
     }
 }
 
-/// `AUDIORIST_STATE_PATH` when set, else `<app_data_dir>/state.json`.
+/// `AUDTATO_STATE_PATH` when set, else `<app_data_dir>/state.json`.
 pub fn default_state_path() -> PathBuf {
-    match std::env::var_os("AUDIORIST_STATE_PATH").filter(|v| !v.is_empty()) {
+    match std::env::var_os("AUDTATO_STATE_PATH").filter(|v| !v.is_empty()) {
         Some(path) => PathBuf::from(path),
         None => app_data_dir().join("state.json"),
     }
 }
 
-/// `<app_data_dir>/profiles` (`AUDIORIST_PROFILES_DIR` is honored by `AppConfig`).
+/// `<app_data_dir>/profiles` (`AUDTATO_PROFILES_DIR` is honored by `AppConfig`).
 pub fn default_profiles_dir() -> PathBuf {
     app_data_dir().join("profiles")
 }
@@ -223,14 +223,14 @@ pub fn load_workspace_snapshot(
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => {
-            return Err(AudioristError::Storage(format!(
+            return Err(AudTatoError::Storage(format!(
                 "cannot read workspace snapshot {}: {e}",
                 path.display()
             )))
         }
     };
     let snapshot: MixerSnapshot = serde_json::from_slice(&bytes).map_err(|err| {
-        AudioristError::Storage(format!(
+        AudTatoError::Storage(format!(
             "corrupt workspace snapshot {}: {err}",
             path.display()
         ))
@@ -247,7 +247,7 @@ pub fn load_mixer_state(path: &Path) -> Result<Option<PersistedState>> {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => {
-            return Err(AudioristError::Storage(format!(
+            return Err(AudTatoError::Storage(format!(
                 "cannot read mixer state {}: {e}",
                 path.display()
             )))
@@ -320,7 +320,7 @@ pub fn flush_mixer_state(service: &MixerService, path: &Path) {
 pub fn spawn_autosave(service: Arc<MixerService>, path: PathBuf) -> std::io::Result<()> {
     let mut rx = service.subscribe_events();
     std::thread::Builder::new()
-        .name("audiorist-autosave".to_owned())
+        .name("audtato-autosave".to_owned())
         .spawn(move || loop {
             match rx.blocking_recv() {
                 Ok(MixerEvent::DevicesChanged { .. }) => {}

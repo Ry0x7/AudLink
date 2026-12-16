@@ -1,6 +1,6 @@
 //! Real-time OS scheduling helpers for glitch-free audio under heavy game / CPU load.
 //!
-//! - Process level (`configure_process_realtime`): lifts Audiorist out of `BelowNormal`
+//! - Process level (`configure_process_realtime`): lifts AudTato out of `BelowNormal`
 //!   (inherited from background/launcher parents) to `ABOVE_NORMAL_PRIORITY_CLASS` and
 //!   opts out of Windows 11 Efficiency Mode / EcoQoS CPU & timer-resolution throttling
 //!   (`ProcessPowerThrottling`) so backgrounding behind a fullscreen game never downclocks

@@ -8,7 +8,7 @@
 //! Profile names are validated with
 //! [`crate::domain::validation::validate_profile_name`] before any path is
 //! constructed, which blocks `/`, `\`, and `..` traversal. Corrupt or
-//! unreadable files surface as [`AudioristError::Storage`] rather than
+//! unreadable files surface as [`AudTatoError::Storage`] rather than
 //! panicking or being silently ignored.
 
 use std::collections::BTreeMap;
@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::domain::models::{Profile, ProfileSummary};
 use crate::domain::ports::ProfileRepository;
 use crate::domain::validation::validate_profile_name;
-use crate::error::{AudioristError, Result};
+use crate::error::{AudTatoError, Result};
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -35,7 +35,7 @@ impl JsonFileProfileRepository {
     pub fn new(dir: impl Into<PathBuf>) -> Result<Self> {
         let dir = dir.into();
         fs::create_dir_all(&dir).map_err(|err| {
-            AudioristError::Storage(format!(
+            AudTatoError::Storage(format!(
                 "failed to create profiles dir `{}`: {err}",
                 dir.display()
             ))
@@ -55,7 +55,7 @@ impl JsonFileProfileRepository {
 
     fn ensure_dir(&self) -> Result<()> {
         fs::create_dir_all(&self.dir).map_err(|err| {
-            AudioristError::Storage(format!(
+            AudTatoError::Storage(format!(
                 "failed to create profiles dir `{}`: {err}",
                 self.dir.display()
             ))
@@ -69,13 +69,13 @@ impl JsonFileProfileRepository {
 
     fn read_profile_file(path: &Path) -> Result<Profile> {
         let text = fs::read_to_string(path).map_err(|err| {
-            AudioristError::Storage(format!(
+            AudTatoError::Storage(format!(
                 "failed to read profile file `{}`: {err}",
                 path.display()
             ))
         })?;
         serde_json::from_str::<Profile>(&text).map_err(|err| {
-            AudioristError::Storage(format!("corrupt profile file `{}`: {err}", path.display()))
+            AudTatoError::Storage(format!("corrupt profile file `{}`: {err}", path.display()))
         })
     }
 
@@ -100,7 +100,7 @@ impl JsonFileProfileRepository {
         })();
         if let Err(err) = write_result {
             let _ = fs::remove_file(&temp_path);
-            return Err(AudioristError::Storage(format!(
+            return Err(AudTatoError::Storage(format!(
                 "failed to write temp profile file `{}`: {err}",
                 temp_path.display()
             )));
@@ -113,7 +113,7 @@ impl JsonFileProfileRepository {
                 // rename from some APIs; fall back to remove-then-rename.
                 if path.exists() {
                     fs::remove_file(path).map_err(|err| {
-                        AudioristError::Storage(format!(
+                        AudTatoError::Storage(format!(
                             "failed to replace profile file `{}`: {err}",
                             path.display()
                         ))
@@ -122,7 +122,7 @@ impl JsonFileProfileRepository {
                         Ok(()) => Ok(()),
                         Err(err) => {
                             let _ = fs::remove_file(&temp_path);
-                            Err(AudioristError::Storage(format!(
+                            Err(AudTatoError::Storage(format!(
                                 "failed to publish profile file `{}`: {err} (after: {first_err})",
                                 path.display()
                             )))
@@ -130,7 +130,7 @@ impl JsonFileProfileRepository {
                     }
                 } else {
                     let _ = fs::remove_file(&temp_path);
-                    Err(AudioristError::Storage(format!(
+                    Err(AudTatoError::Storage(format!(
                         "failed to publish profile file `{}`: {first_err}",
                         path.display()
                     )))
@@ -144,7 +144,7 @@ impl ProfileRepository for JsonFileProfileRepository {
     fn list_profiles(&self) -> Result<Vec<ProfileSummary>> {
         self.ensure_dir()?;
         let entries = fs::read_dir(&self.dir).map_err(|err| {
-            AudioristError::Storage(format!(
+            AudTatoError::Storage(format!(
                 "failed to list profiles dir `{}`: {err}",
                 self.dir.display()
             ))
@@ -154,7 +154,7 @@ impl ProfileRepository for JsonFileProfileRepository {
         let mut by_name: BTreeMap<String, Profile> = BTreeMap::new();
         for entry in entries {
             let entry = entry.map_err(|err| {
-                AudioristError::Storage(format!("failed to read profiles dir entry: {err}"))
+                AudTatoError::Storage(format!("failed to read profiles dir entry: {err}"))
             })?;
             let path = entry.path();
             // Only `<name>.json` files are profiles. Temp files used by the
@@ -184,13 +184,13 @@ impl ProfileRepository for JsonFileProfileRepository {
             Ok(text) => serde_json::from_str::<Profile>(&text)
                 .map(Some)
                 .map_err(|err| {
-                    AudioristError::Storage(format!(
+                    AudTatoError::Storage(format!(
                         "corrupt profile file `{}`: {err}",
                         path.display()
                     ))
                 }),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(err) => Err(AudioristError::Storage(format!(
+            Err(err) => Err(AudTatoError::Storage(format!(
                 "failed to read profile file `{}`: {err}",
                 path.display()
             ))),
@@ -202,7 +202,7 @@ impl ProfileRepository for JsonFileProfileRepository {
         self.ensure_dir()?;
         let path = self.path_for_validated(&profile.name);
         let contents = serde_json::to_string_pretty(&profile).map_err(|err| {
-            AudioristError::Storage(format!(
+            AudTatoError::Storage(format!(
                 "failed to serialize profile `{}`: {err}",
                 profile.name
             ))
@@ -216,7 +216,7 @@ impl ProfileRepository for JsonFileProfileRepository {
         match fs::remove_file(&path) {
             Ok(()) => Ok(true),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(err) => Err(AudioristError::Storage(format!(
+            Err(err) => Err(AudTatoError::Storage(format!(
                 "failed to delete profile file `{}`: {err}",
                 path.display()
             ))),

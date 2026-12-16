@@ -82,7 +82,7 @@ pub const WIN_MAX: IconName = IconName::Square;
 pub const WIN_RESTORE: IconName = IconName::Copy;
 pub const WIN_CLOSE: IconName = IconName::X;
 
-// `AppIcons`: asset source holding exactly the Lucide SVGs Audiorist renders (borrowed statics).
+// `AppIcons`: asset source holding exactly the Lucide SVGs AudTato renders (borrowed statics).
 gpui::assets::icon_assets!(
     pub AppIcons,
     [
@@ -158,7 +158,7 @@ pub fn icon(name: IconName, size: f32, color: Hsla) -> Svg {
         .flex_none()
 }
 
-/// Approved "Horizon Cut" dual-color Audiorist brand badge: 7 flat-bottomed precision bars
+/// Approved "Horizon Cut" dual-color AudTato brand badge: 7 flat-bottomed precision bars
 /// sliced along a subtle horizon line (6 `text_primary` bars + signature accent peak bar) on a
 /// matte elevated tile with a 1px border (no gradient, no glow).
 pub fn brand_mark(size_px: f32, p: &Palette) -> Div {

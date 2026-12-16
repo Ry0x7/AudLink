@@ -21,7 +21,7 @@ use crate::domain::models::{
     db_to_linear, MixId, RecordingFileInfo, SoundPad, DEFAULT_SAMPLE_RATE, MAX_CUSTOM_MIXES,
 };
 use crate::dsp::sanitize_sample;
-use crate::error::{AudioristError, Result};
+use crate::error::{AudTatoError, Result};
 
 const MAX_VOICES: usize = 16;
 const QUEUE_LEN: usize = 32;
@@ -109,7 +109,7 @@ impl SoundboardEngine {
             (Some(path), _) => format!("file:{path}"),
             (None, Some(synth)) => format!("synth:{synth}"),
             (None, None) => {
-                return Err(AudioristError::validation(
+                return Err(AudTatoError::validation(
                     "sound_pad",
                     "pad has neither a file nor a built-in sound",
                 ))
@@ -123,7 +123,7 @@ impl SoundboardEngine {
                 let s = Arc::new(match (&pad.file_path, &pad.builtin_synth) {
                     (Some(path), _) => load_wav(Path::new(path), sr)?,
                     (None, Some(name)) => synthesize(name, sr).ok_or_else(|| {
-                        AudioristError::validation(
+                        AudTatoError::validation(
                             "sound_pad.builtin_synth",
                             format!("unknown built-in sound `{name}`"),
                         )
@@ -188,7 +188,7 @@ impl SoundboardEngine {
                 custom_mixes,
                 custom_count,
             })
-            .map_err(|_| AudioristError::AudioBackend("soundboard queue is full".into()))
+            .map_err(|_| AudTatoError::AudioBackend("soundboard queue is full".into()))
     }
 
     /// Audio thread: adds all playing voices into the (pre-master) Monitor and Stream buses.
@@ -467,8 +467,8 @@ impl WavFormat {
     }
 }
 
-fn bad_wav(path: &Path, msg: &str) -> AudioristError {
-    AudioristError::validation("wav", format!("{}: {msg}", path.display()))
+fn bad_wav(path: &Path, msg: &str) -> AudTatoError {
+    AudTatoError::validation("wav", format!("{}: {msg}", path.display()))
 }
 
 /// Walks RIFF chunks up to the `data` chunk (whose length is clamped to the real file size, so
@@ -635,7 +635,7 @@ pub fn recording_path(dir: &Path, file_name: &str) -> Result<std::path::PathBuf>
         && file_name != ".."
         && file_name.to_ascii_lowercase().ends_with(".wav");
     if !plain {
-        return Err(AudioristError::validation(
+        return Err(AudTatoError::validation(
             "file_name",
             "must be a plain `.wav` file name",
         ));
@@ -644,14 +644,14 @@ pub fn recording_path(dir: &Path, file_name: &str) -> Result<std::path::PathBuf>
     if path.is_file() {
         Ok(path)
     } else {
-        Err(AudioristError::not_found("recording", file_name))
+        Err(AudTatoError::not_found("recording", file_name))
     }
 }
 
 /// Deletes one recording from `dir`.
 pub fn delete_recording(dir: &Path, file_name: &str) -> Result<()> {
     fs::remove_file(recording_path(dir, file_name)?)
-        .map_err(|e| AudioristError::Storage(format!("cannot delete {file_name}: {e}")))
+        .map_err(|e| AudTatoError::Storage(format!("cannot delete {file_name}: {e}")))
 }
 
 impl Default for SoundboardEngine {

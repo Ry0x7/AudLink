@@ -21,7 +21,7 @@ const WHITE: [f32; 3] = [255.0, 255.0, 255.0];
 const BAR_WHITE: [f32; 3] = [0xF2 as f32, 0xF5 as f32, 0xFA as f32];
 const PEAK_BLUE: [f32; 3] = [0x0A as f32, 0x84 as f32, 0xFF as f32];
 
-// Option A · Horizon Cut geometry on the canonical 128x128 grid (matches assets/audiorist.svg).
+// Option A · Horizon Cut geometry on the canonical 128x128 grid (matches assets/audtato.svg).
 const BARS: [(f32, f32, f32, [f32; 3], f32); 7] = [
     (24.0, 32.0, 62.0, BAR_WHITE, 0.72),
     (36.0, 44.0, 48.0, BAR_WHITE, 0.86),
@@ -165,7 +165,7 @@ mod imp {
     };
 
     use super::{app_icon_rgba, TrayCommand, ICON_PX};
-    use crate::error::{AudioristError, Result};
+    use crate::error::{AudTatoError, Result};
 
     /// Keeps the tray icon alive; dropping it removes the icon from the notification area.
     pub struct SystemTrayHandle {
@@ -177,9 +177,9 @@ mod imp {
         /// Must be called on the thread that runs the Win32 message loop.
         pub fn new(on_command: impl Fn(TrayCommand) + Send + Sync + 'static) -> Result<Self> {
             let internal = |what: &str, e: &dyn std::fmt::Display| {
-                AudioristError::Internal(format!("system tray: {what}: {e}"))
+                AudTatoError::Internal(format!("system tray: {what}: {e}"))
             };
-            let show = MenuItem::new("Show / Hide Audiorist", true, None);
+            let show = MenuItem::new("Show / Hide AudTato", true, None);
             let mic = MenuItem::new("Toggle Mic Mute", true, None);
             let audition = MenuItem::new("Toggle Audition", true, None);
             let quit = MenuItem::new("Quit", true, None);
@@ -223,7 +223,7 @@ mod imp {
             let tray = TrayIconBuilder::new()
                 .with_menu(Box::new(menu))
                 .with_menu_on_left_click(false)
-                .with_tooltip("Audiorist")
+                .with_tooltip("AudTato")
                 .with_icon(icon)
                 .build()
                 .map_err(|e| internal("build", &e))?;

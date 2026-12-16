@@ -25,7 +25,7 @@ pub use dto::{
 };
 
 use crate::domain::MixerService;
-use crate::error::{AudioristError, Result};
+use crate::error::{AudTatoError, Result};
 
 /// Builds the complete control-API router around a shared `MixerService`.
 ///
@@ -161,14 +161,14 @@ pub async fn serve_listener(
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<()> {
     let bound = listener.local_addr().map_err(|err| {
-        AudioristError::Internal(format!("failed to read HTTP listener address: {err}"))
+        AudTatoError::Internal(format!("failed to read HTTP listener address: {err}"))
     })?;
-    info!("audiorist control API listening on http://{bound}");
+    info!("audtato control API listening on http://{bound}");
     let router = build_router(service);
     axum::serve(listener, router)
         .with_graceful_shutdown(shutdown)
         .await
-        .map_err(|err| AudioristError::Internal(format!("HTTP server error: {err}")))
+        .map_err(|err| AudTatoError::Internal(format!("HTTP server error: {err}")))
 }
 
 /// Binds `addr`, logs the bound address, and serves the control API until
@@ -180,7 +180,7 @@ pub async fn serve_http(
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<()> {
     let listener = tokio::net::TcpListener::bind(addr).await.map_err(|err| {
-        AudioristError::Internal(format!("failed to bind HTTP listener on {addr}: {err}"))
+        AudTatoError::Internal(format!("failed to bind HTTP listener on {addr}: {err}"))
     })?;
     serve_listener(listener, service, shutdown).await
 }

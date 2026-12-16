@@ -312,7 +312,7 @@ mod platform {
     /// thread so COM apartment state on the caller thread (e.g. GPUI UI thread) is never touched.
     fn extract_via_shell(wide: Vec<u16>) -> Option<ExtractedIcon> {
         std::thread::Builder::new()
-            .name("audiorist-icon-extract".to_owned())
+            .name("audtato-icon-extract".to_owned())
             .spawn(move || {
                 let _com = ComStaGuard::init();
                 let mut sfi = SHFILEINFOW::default();

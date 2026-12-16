@@ -1,5 +1,5 @@
 /* ==========================================================================
-   Audiorist — Flagship Studio Showcase
+   AudTato — Flagship Studio Showcase
    Apple Pro × Elgato × Teenage Engineering × Linear
    ========================================================================== */
 
@@ -600,7 +600,7 @@ main,
 }
 
 /* ==========================================================================
-   Interactive Live Audiorist Studio Console Preview
+   Interactive Live AudTato Studio Console Preview
    ========================================================================== */
 
 .preview-toolbar {
@@ -2763,12 +2763,12 @@ main,
   color: var(--ink-2);
 }
 
-.compare-table .col-audiorist {
+.compare-table .col-audtato {
   background: rgba(10, 132, 255, 0.07);
   color: var(--ink);
 }
 
-.compare-table thead .col-audiorist {
+.compare-table thead .col-audtato {
   color: var(--ink);
   border-bottom-color: rgba(10, 132, 255, 0.35);
 }

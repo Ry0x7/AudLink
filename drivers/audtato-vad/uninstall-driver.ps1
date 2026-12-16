@@ -1,5 +1,5 @@
 <#
-.SYNOPSIS  Remove the Audiorist virtual audio driver (admin).
+.SYNOPSIS  Remove the AudTato virtual audio driver (admin).
 #>
 [CmdletBinding()]
 param()
@@ -11,18 +11,18 @@ if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administra
 }
 
 $devcon = Get-Command devcon.exe -ErrorAction SilentlyContinue
-if ($devcon) { & $devcon.Source remove 'ROOT\AUDIORIST_VAD' 2>$null | Out-Host }
+if ($devcon) { & $devcon.Source remove 'ROOT\AUDTATO_VAD' 2>$null | Out-Host }
 
-# Find published OEM INFs for AudioristVAD and delete those driver packages.
+# Find published OEM INFs for AudTatoVAD and delete those driver packages.
 $lines = & pnputil.exe /enum-drivers 2>$null
 $published = @()
 $current = $null
 foreach ($line in $lines) {
   if ($line -match 'Published Name:\s+(oem\d+\.inf)') { $current = $Matches[1] }
-  if ($line -match 'Original Name:\s+AudioristVAD\.inf' -and $current) { $published += $current; $current = $null }
+  if ($line -match 'Original Name:\s+AudTatoVAD\.inf' -and $current) { $published += $current; $current = $null }
 }
 if ($published.Count -eq 0) {
-  Write-Host 'No published AudioristVAD.inf package found in the driver store.'
+  Write-Host 'No published AudTatoVAD.inf package found in the driver store.'
 } else {
   foreach ($oem in $published) {
     Write-Host "Removing driver package $oem ..."

@@ -24,7 +24,7 @@ impl Render for MixerView {
 
         if self.mini_mode {
             return div()
-                .id("audiorist-mini-root")
+                .id("audtato-mini-root")
                 .track_focus(&self.focus_handle)
                 .on_key_down(cx.listener(|view, event: &KeyDownEvent, _, cx| {
                     view.handle_key_down(event, cx);
@@ -68,7 +68,7 @@ impl Render for MixerView {
         let help = self.render_help_overlay(cx);
 
         div()
-            .id("audiorist-root")
+            .id("audtato-root")
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(|view, event: &KeyDownEvent, _, cx| {
                 view.handle_key_down(event, cx);

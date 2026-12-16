@@ -1,5 +1,5 @@
 [package]
-name = "audiorist"
+name = "audtato"
 version = "0.2.4"
 edition = "2021"
 authors = ["Chryypt"]
@@ -7,8 +7,8 @@ license = "MIT"
 description = "Ultra-fast, lightweight Rust + GPUI studio audio mixer, per-app router, and spatial DSP engine"
 keywords = ["audio", "mixer", "wasapi", "dsp", "gpui"]
 categories = ["multimedia::audio"]
-homepage = "https://audlink.chryypt.cv/"
-repository = "https://github.com/Ry0x7/Audiorist"
+homepage = "https://audtato.ry0x7.dev/"
+repository = "https://github.com/Ry0x7/AudTato"
 
 [dependencies]
 axum = { version = "0.8", features = ["ws"] }

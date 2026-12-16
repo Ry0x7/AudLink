@@ -8,17 +8,17 @@ use std::f32::consts::TAU;
 use std::path::Path;
 use std::time::Duration;
 
-use audiorist::audio::recorder::RecorderController;
-use audiorist::audio::soundboard::load_wav;
-use audiorist::audio::{list_recordings, SoundboardEngine};
-use audiorist::domain::models::{
+use audtato::audio::recorder::RecorderController;
+use audtato::audio::soundboard::load_wav;
+use audtato::audio::{list_recordings, SoundboardEngine};
+use audtato::domain::models::{
     DeEsserConfig, DspChainConfig, NoiseSuppressionConfig, OutputBus, PluginDescriptor,
     PluginFormat, SoundPad, EQ_BAND_COUNT,
 };
-use audiorist::dsp::noise_suppressor::FRAME_SIZE;
-use audiorist::dsp::{evaluate_eq_response_db, ChannelDspProcessor, DeEsser, NoiseSuppressor};
-use audiorist::plugins::{load_plugin, scan_plugins};
-use audiorist::system::settings::{
+use audtato::dsp::noise_suppressor::FRAME_SIZE;
+use audtato::dsp::{evaluate_eq_response_db, ChannelDspProcessor, DeEsser, NoiseSuppressor};
+use audtato::plugins::{load_plugin, scan_plugins};
+use audtato::system::settings::{
     default_settings_path, load_settings, save_settings, UserSettings,
 };
 
@@ -356,7 +356,7 @@ fn settings_atomic_save_load_roundtrip_defaults_and_corruption() {
 #[cfg(windows)]
 #[test]
 fn extracts_real_64x64_bgra_icon_from_system_exe() {
-    use audiorist::system::app_icons::{extract_exe_icon_bgra, ICON_SIZE};
+    use audtato::system::app_icons::{extract_exe_icon_bgra, ICON_SIZE};
     let exe = [
         "C:\\Windows\\System32\\notepad.exe",
         "C:\\Windows\\explorer.exe",
@@ -399,7 +399,7 @@ fn extracts_real_64x64_bgra_icon_from_system_exe() {
 #[cfg(windows)]
 #[test]
 fn startup_registry_toggle_roundtrip_restores_original_state() {
-    use audiorist::system::startup::{is_startup_enabled, set_startup_enabled, startup_command};
+    use audtato::system::startup::{is_startup_enabled, set_startup_enabled, startup_command};
     let original = is_startup_enabled();
     set_startup_enabled(true, true).unwrap();
     assert!(is_startup_enabled());
@@ -409,18 +409,18 @@ fn startup_registry_toggle_roundtrip_restores_original_state() {
     if original {
         set_startup_enabled(true, false).unwrap();
     }
-    let exe = Path::new(r"C:\Apps\audiorist.exe");
-    assert_eq!(startup_command(exe, false), r#""C:\Apps\audiorist.exe""#);
+    let exe = Path::new(r"C:\Apps\audtato.exe");
+    assert_eq!(startup_command(exe, false), r#""C:\Apps\audtato.exe""#);
     assert_eq!(
         startup_command(exe, true),
-        r#""C:\Apps\audiorist.exe" --minimized"#
+        r#""C:\Apps\audtato.exe" --minimized"#
     );
 }
 
 #[cfg(windows)]
 #[test]
 fn system_tray_creates_and_drops_cleanly() {
-    use audiorist::system::tray::{SystemTrayHandle, TrayCommand};
+    use audtato::system::tray::{SystemTrayHandle, TrayCommand};
     // The tray window must be owned by a thread that outlives it; no events are expected here.
     let handle = std::thread::spawn(|| {
         let tray = SystemTrayHandle::new(|_cmd: TrayCommand| {});
@@ -580,8 +580,8 @@ fn live_scan_and_process_real_vst3_and_vst2_plugins() {
 #[test]
 fn live_plugin_host_opens_and_closes_real_vst3_and_vst2_editors_without_hanging() {
     let _guard = LIVE_PLUGIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    use audiorist::domain::models::{ChannelConfig, ChannelKind, MixerState, PluginSlotState};
-    use audiorist::plugins::PluginHostManager;
+    use audtato::domain::models::{ChannelConfig, ChannelKind, MixerState, PluginSlotState};
+    use audtato::plugins::PluginHostManager;
 
     let catalog = scan_plugins(&[]);
     let sample_vst3 = catalog
@@ -605,7 +605,7 @@ fn live_plugin_host_opens_and_closes_real_vst3_and_vst2_editors_without_hanging(
 
     let host = PluginHostManager::new(SR, 256);
     let mut state = MixerState::empty();
-    let mut ch = audiorist::domain::models::ChannelState::from_config(
+    let mut ch = audtato::domain::models::ChannelState::from_config(
         ChannelConfig {
             name: "Mic".into(),
             kind: ChannelKind::Mic,

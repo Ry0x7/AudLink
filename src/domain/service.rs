@@ -36,7 +36,7 @@ use crate::domain::voicemeeter_import::{parse_voicemeeter_xml, VoicemeeterImport
 use crate::domain::vst_chain_import::{
     match_imported_plugins_to_catalog, parse_vst_chain, VstChainImportSummary,
 };
-use crate::error::{AudioristError, Result};
+use crate::error::{AudTatoError, Result};
 
 const EVENT_CHANNEL_CAPACITY: usize = 128;
 const MAX_SOUND_PADS: usize = 64;
@@ -120,7 +120,7 @@ impl MixerService {
             .iter()
             .find(|c| c.id == id)
             .cloned()
-            .ok_or_else(|| AudioristError::not_found("channel", id.to_string()))
+            .ok_or_else(|| AudTatoError::not_found("channel", id.to_string()))
     }
 
     pub fn create_channel(&self, mut config: ChannelConfig) -> Result<ChannelState> {
@@ -143,7 +143,7 @@ impl MixerService {
 
         let res = self.mutate_state(|state| {
             if state.channels.len() >= MAX_CHANNELS {
-                return Err(AudioristError::LimitExceeded {
+                return Err(AudTatoError::LimitExceeded {
                     resource: "channels",
                     max: MAX_CHANNELS,
                 });
@@ -179,7 +179,7 @@ impl MixerService {
     pub fn create_app_channel(&self, app: AudioAppInfo) -> Result<ChannelState> {
         let process_name = validate_ident("process_name", &app.process_name)?;
         if app.pid == 0 {
-            return Err(AudioristError::validation(
+            return Err(AudTatoError::validation(
                 "pid",
                 "must not be the idle process",
             ));
@@ -203,7 +203,7 @@ impl MixerService {
 
         let res = self.mutate_state(|state| {
             if state.channels.len() >= MAX_CHANNELS {
-                return Err(AudioristError::LimitExceeded {
+                return Err(AudTatoError::LimitExceeded {
                     resource: "channels",
                     max: MAX_CHANNELS,
                 });
@@ -268,7 +268,7 @@ impl MixerService {
                 .channels
                 .iter_mut()
                 .find(|c| c.id == id)
-                .ok_or_else(|| AudioristError::not_found("channel", id.to_string()))?;
+                .ok_or_else(|| AudTatoError::not_found("channel", id.to_string()))?;
 
             if let Some(name) = patch.name {
                 ch.name = validate_name("name", &name)?;
@@ -390,7 +390,7 @@ impl MixerService {
                 .channels
                 .iter_mut()
                 .find(|c| c.id == id)
-                .ok_or_else(|| AudioristError::not_found("channel", id.to_string()))?;
+                .ok_or_else(|| AudTatoError::not_found("channel", id.to_string()))?;
             match bus {
                 OutputBus::Monitor => ch.monitor_muted = !ch.monitor_muted,
                 OutputBus::Stream => ch.stream_muted = !ch.stream_muted,
@@ -411,7 +411,7 @@ impl MixerService {
                 .channels
                 .iter_mut()
                 .find(|c| c.id == id)
-                .ok_or_else(|| AudioristError::not_found("channel", id.to_string()))?;
+                .ok_or_else(|| AudTatoError::not_found("channel", id.to_string()))?;
             ch.solo = !ch.solo;
             Ok(ch.clone())
         })?;
@@ -429,7 +429,7 @@ impl MixerService {
                 .channels
                 .iter_mut()
                 .find(|c| c.id == id)
-                .ok_or_else(|| AudioristError::not_found("channel", id.to_string()))?;
+                .ok_or_else(|| AudTatoError::not_found("channel", id.to_string()))?;
             ch.linked_faders = !ch.linked_faders;
             Ok(ch.clone())
         })?;
@@ -447,7 +447,7 @@ impl MixerService {
                 .channels
                 .iter_mut()
                 .find(|c| c.id == id)
-                .ok_or_else(|| AudioristError::not_found("channel", id.to_string()))?;
+                .ok_or_else(|| AudTatoError::not_found("channel", id.to_string()))?;
             let bus_b = BananaBus::from(bus);
             let on = !ch.bus_routes.get(bus_b);
             ch.set_route(bus_b, on);
@@ -478,14 +478,14 @@ impl MixerService {
         let (updated, revision) = self.mutate_state(|state| {
             if let MixColumnId::Custom { id: mix_id } = col {
                 if !state.custom_mixes.iter().any(|m| m.id == mix_id) {
-                    return Err(AudioristError::not_found("mix", mix_id.to_string()));
+                    return Err(AudTatoError::not_found("mix", mix_id.to_string()));
                 }
             }
             let ch = state
                 .channels
                 .iter_mut()
                 .find(|c| c.id == id)
-                .ok_or_else(|| AudioristError::not_found("channel", id.to_string()))?;
+                .ok_or_else(|| AudTatoError::not_found("channel", id.to_string()))?;
             match col {
                 MixColumnId::Monitor => {
                     ch.set_route(BananaBus::A1, routed);
@@ -524,14 +524,14 @@ impl MixerService {
         let (updated, revision) = self.mutate_state(|state| {
             if let MixColumnId::Custom { id: mix_id } = col {
                 if !state.custom_mixes.iter().any(|m| m.id == mix_id) {
-                    return Err(AudioristError::not_found("mix", mix_id.to_string()));
+                    return Err(AudTatoError::not_found("mix", mix_id.to_string()));
                 }
             }
             let ch = state
                 .channels
                 .iter_mut()
                 .find(|c| c.id == id)
-                .ok_or_else(|| AudioristError::not_found("channel", id.to_string()))?;
+                .ok_or_else(|| AudTatoError::not_found("channel", id.to_string()))?;
             match col {
                 MixColumnId::Monitor if ch.route_to_monitor => {
                     ch.monitor_muted = !ch.monitor_muted;
@@ -572,14 +572,14 @@ impl MixerService {
         let (updated, revision) = self.mutate_state(|state| {
             if let MixColumnId::Custom { id: mix_id } = col {
                 if !state.custom_mixes.iter().any(|m| m.id == mix_id) {
-                    return Err(AudioristError::not_found("mix", mix_id.to_string()));
+                    return Err(AudTatoError::not_found("mix", mix_id.to_string()));
                 }
             }
             let ch = state
                 .channels
                 .iter_mut()
                 .find(|c| c.id == id)
-                .ok_or_else(|| AudioristError::not_found("channel", id.to_string()))?;
+                .ok_or_else(|| AudTatoError::not_found("channel", id.to_string()))?;
             let prev = ch.mix_gain_db(col);
             let delta = gain_db - prev;
             match col {
@@ -644,7 +644,7 @@ impl MixerService {
                 .channels
                 .iter_mut()
                 .find(|c| c.id == id)
-                .ok_or_else(|| AudioristError::not_found("channel", id.to_string()))?;
+                .ok_or_else(|| AudTatoError::not_found("channel", id.to_string()))?;
             if !ch.has_any_routed_mix(&all_cols) {
                 ch.monitor_muted = false;
                 ch.stream_muted = false;
@@ -679,7 +679,7 @@ impl MixerService {
                 .channels
                 .iter_mut()
                 .find(|c| c.id == id)
-                .ok_or_else(|| AudioristError::not_found("channel", id.to_string()))?;
+                .ok_or_else(|| AudTatoError::not_found("channel", id.to_string()))?;
             let current = ch.master_fader_gain_db(&visible);
             let delta = target_db - current;
             let mut any_routed = false;
@@ -718,7 +718,7 @@ impl MixerService {
                 .channels
                 .iter_mut()
                 .find(|c| c.id == id)
-                .ok_or_else(|| AudioristError::not_found("channel", id.to_string()))?;
+                .ok_or_else(|| AudTatoError::not_found("channel", id.to_string()))?;
             ch.monitor_gain_db = 0.0;
             ch.monitor_muted = false;
             ch.stream_gain_db = 0.0;
@@ -771,7 +771,7 @@ impl MixerService {
         let _ = self.mutate_state(|state| {
             if let Some(id) = channel_id {
                 if !state.channels.iter().any(|c| c.id == id) {
-                    return Err(AudioristError::not_found("channel", id.to_string()));
+                    return Err(AudTatoError::not_found("channel", id.to_string()));
                 }
             }
             state.selected_spectrum_channel = channel_id;
@@ -885,7 +885,7 @@ impl MixerService {
         if let RecordingSource::Custom { id } = source {
             let exists = self.state.read().custom_mixes.iter().any(|m| m.id == id);
             if !exists {
-                return Err(AudioristError::NotFound {
+                return Err(AudTatoError::NotFound {
                     entity: "custom_mix",
                     id: id.to_string(),
                 });
@@ -927,7 +927,7 @@ impl MixerService {
     /// Replaces the soundboard layout (every pad validated, ids unique).
     pub fn set_sound_pads(&self, pads: Vec<SoundPad>) -> Result<()> {
         if pads.len() > MAX_SOUND_PADS {
-            return Err(AudioristError::LimitExceeded {
+            return Err(AudTatoError::LimitExceeded {
                 resource: "sound pads",
                 max: MAX_SOUND_PADS,
             });
@@ -936,7 +936,7 @@ impl MixerService {
         for pad in &pads {
             validate_sound_pad(pad)?;
             if !ids.insert(pad.id.as_str()) {
-                return Err(AudioristError::validation("sound_pad.id", "must be unique"));
+                return Err(AudTatoError::validation("sound_pad.id", "must be unique"));
             }
         }
         *self.sound_pads.write() = pads;
@@ -957,7 +957,7 @@ impl MixerService {
             .iter()
             .find(|p| p.id == id)
             .cloned()
-            .ok_or_else(|| AudioristError::not_found("sound pad", id))?;
+            .ok_or_else(|| AudTatoError::not_found("sound pad", id))?;
         self.audio.trigger_sound_pad(&pad)
     }
 
@@ -1002,7 +1002,7 @@ impl MixerService {
             .flatten()
             .find(|p| p.id == plugin_id)
             .cloned()
-            .ok_or_else(|| AudioristError::not_found("plugin", plugin_id))?;
+            .ok_or_else(|| AudTatoError::not_found("plugin", plugin_id))?;
         self.add_channel_plugin(channel_id, plugin)
     }
 
@@ -1090,7 +1090,7 @@ impl MixerService {
                 .channels
                 .iter()
                 .position(|c| c.id == id)
-                .ok_or_else(|| AudioristError::not_found("channel", id.to_string()))?;
+                .ok_or_else(|| AudTatoError::not_found("channel", id.to_string()))?;
             let removed = state.channels.remove(idx);
             if state.selected_spectrum_channel == Some(id) {
                 state.selected_spectrum_channel = None;
@@ -1112,14 +1112,14 @@ impl MixerService {
     pub fn reorder_channels(&self, ordered_ids: Vec<ChannelId>) -> Result<Vec<ChannelState>> {
         let (reordered, revision) = self.mutate_state(|state| {
             if ordered_ids.len() != state.channels.len() {
-                return Err(AudioristError::validation(
+                return Err(AudTatoError::validation(
                     "order",
                     "must contain every existing channel id exactly once",
                 ));
             }
             let unique: HashSet<ChannelId> = ordered_ids.iter().copied().collect();
             if unique.len() != ordered_ids.len() {
-                return Err(AudioristError::validation(
+                return Err(AudTatoError::validation(
                     "order",
                     "contains duplicate channel ids",
                 ));
@@ -1131,7 +1131,7 @@ impl MixerService {
             for (idx, id) in ordered_ids.iter().enumerate() {
                 let mut ch = by_id
                     .remove(id)
-                    .ok_or_else(|| AudioristError::not_found("channel", id.to_string()))?;
+                    .ok_or_else(|| AudTatoError::not_found("channel", id.to_string()))?;
                 ch.order = idx;
                 next.push(ch);
             }
@@ -1235,7 +1235,7 @@ impl MixerService {
     pub fn set_audition_custom_mix(&self, mix_id: MixId) -> Result<MasterBusState> {
         let (master, revision) = self.mutate_state(|state| {
             if !state.custom_mixes.iter().any(|m| m.id == mix_id) {
-                return Err(AudioristError::not_found("mix", mix_id.to_string()));
+                return Err(AudTatoError::not_found("mix", mix_id.to_string()));
             }
             state.master.audition_custom_mix_id = Some(mix_id);
             Ok(state.master.clone())
@@ -1358,7 +1358,7 @@ impl MixerService {
         let profile = self
             .profiles
             .get_profile(&name)?
-            .ok_or_else(|| AudioristError::not_found("profile", name.clone()))?;
+            .ok_or_else(|| AudTatoError::not_found("profile", name.clone()))?;
         validate_mixer_snapshot(&profile.snapshot)?;
 
         let (next_state, revision) = self.mutate_state(|state| {
@@ -1386,7 +1386,7 @@ impl MixerService {
     pub fn delete_profile(&self, raw_name: &str) -> Result<()> {
         let name = validate_profile_name(raw_name)?;
         if !self.profiles.delete_profile(&name)? {
-            return Err(AudioristError::not_found("profile", name));
+            return Err(AudTatoError::not_found("profile", name));
         }
 
         let mut guard = self.state.write();
@@ -1869,7 +1869,7 @@ impl MixerService {
                 .channels
                 .iter_mut()
                 .find(|c| c.id == id)
-                .ok_or_else(|| AudioristError::not_found("channel", id.to_string()))?;
+                .ok_or_else(|| AudTatoError::not_found("channel", id.to_string()))?;
             ch.set_source(resolved);
             apply_app_source_echo_safe_routes(ch);
             Ok(ch.clone())
@@ -1906,16 +1906,16 @@ impl MixerService {
     pub fn rename_builtin_mix(&self, bus: OutputBus, name: String) -> Result<MixerState> {
         let trimmed = name.trim();
         if trimmed.is_empty() {
-            return Err(AudioristError::validation("name", "must not be empty"));
+            return Err(AudTatoError::validation("name", "must not be empty"));
         }
         if trimmed.chars().count() > 40 {
-            return Err(AudioristError::validation(
+            return Err(AudTatoError::validation(
                 "name",
                 "must be at most 40 characters",
             ));
         }
         if trimmed.chars().any(char::is_control) {
-            return Err(AudioristError::validation(
+            return Err(AudTatoError::validation(
                 "name",
                 "must not contain control characters",
             ));
@@ -1945,7 +1945,7 @@ impl MixerService {
                 OutputBus::Stream => state.master.hide_stream_mix = !visible,
             }
             if state.visible_mix_count() == 0 {
-                return Err(AudioristError::validation(
+                return Err(AudTatoError::validation(
                     "mix",
                     "at least one mix must remain visible",
                 ));
@@ -2008,7 +2008,7 @@ impl MixerService {
             }
             let count = state.custom_mixes.len();
             if count >= MAX_CUSTOM_MIXES {
-                return Err(AudioristError::LimitExceeded {
+                return Err(AudTatoError::LimitExceeded {
                     resource: "custom mixes",
                     max: MAX_CUSTOM_MIXES,
                 });
@@ -2039,7 +2039,7 @@ impl MixerService {
                 .custom_mixes
                 .iter_mut()
                 .find(|m| m.id == id)
-                .ok_or_else(|| AudioristError::not_found("mix", id.to_string()))?;
+                .ok_or_else(|| AudTatoError::not_found("mix", id.to_string()))?;
             if let Some(name) = patch.name {
                 mix.name = validate_name("name", &name)?;
             }
@@ -2080,10 +2080,10 @@ impl MixerService {
             let before = state.custom_mixes.len();
             state.custom_mixes.retain(|m| m.id != id);
             if state.custom_mixes.len() == before {
-                return Err(AudioristError::not_found("mix", id.to_string()));
+                return Err(AudTatoError::not_found("mix", id.to_string()));
             }
             if state.visible_mix_count() == 0 {
-                return Err(AudioristError::validation(
+                return Err(AudTatoError::validation(
                     "mix",
                     "at least one mix must remain visible",
                 ));
@@ -2106,14 +2106,14 @@ impl MixerService {
             let mut seen = HashSet::with_capacity(ordered.len());
             for col in &ordered {
                 if !seen.insert(*col) {
-                    return Err(AudioristError::validation(
+                    return Err(AudTatoError::validation(
                         "mix_order",
                         "contains duplicate mix ids",
                     ));
                 }
                 if let MixColumnId::Custom { id } = col {
                     if !valid_customs.contains(id) {
-                        return Err(AudioristError::not_found("mix", id.to_string()));
+                        return Err(AudTatoError::not_found("mix", id.to_string()));
                     }
                 }
             }
@@ -2137,13 +2137,13 @@ impl MixerService {
         }
         let (updated, revision) = self.mutate_state(|state| {
             if !state.custom_mixes.iter().any(|m| m.id == mix_id) {
-                return Err(AudioristError::not_found("mix", mix_id.to_string()));
+                return Err(AudTatoError::not_found("mix", mix_id.to_string()));
             }
             let ch = state
                 .channels
                 .iter_mut()
                 .find(|c| c.id == channel_id)
-                .ok_or_else(|| AudioristError::not_found("channel", channel_id.to_string()))?;
+                .ok_or_else(|| AudTatoError::not_found("channel", channel_id.to_string()))?;
             let idx = match ch.custom_sends.iter().position(|s| s.mix_id == mix_id) {
                 Some(idx) => idx,
                 None => {
@@ -2179,7 +2179,7 @@ impl MixerService {
         validate_plugin_slot(&slot)?;
         self.mutate_channel(channel_id, |ch| {
             if ch.plugins.len() >= MAX_CHANNEL_PLUGINS {
-                return Err(AudioristError::LimitExceeded {
+                return Err(AudTatoError::LimitExceeded {
                     resource: "channel plugins",
                     max: MAX_CHANNEL_PLUGINS,
                 });
@@ -2253,7 +2253,7 @@ impl MixerService {
         self.mutate_channel(channel_id, |ch| {
             let unique: HashSet<_> = order.iter().collect();
             if order.len() != ch.plugins.len() || unique.len() != order.len() {
-                return Err(AudioristError::validation(
+                return Err(AudTatoError::validation(
                     "order",
                     "must list every plugin slot exactly once",
                 ));
@@ -2325,7 +2325,7 @@ impl MixerService {
                 .channels
                 .iter_mut()
                 .find(|c| c.id == id)
-                .ok_or_else(|| AudioristError::not_found("channel", id.to_string()))?;
+                .ok_or_else(|| AudTatoError::not_found("channel", id.to_string()))?;
             mutate(ch)?;
             Ok(ch.clone())
         })?;
@@ -2608,7 +2608,7 @@ fn validate_source_conflicts(
                     .is_some_and(|id| id.trim() == target)
             });
             if output_match {
-                return Err(AudioristError::validation(
+                return Err(AudTatoError::validation(
                     "source",
                     "capturing an active output interface causes feedback/repeated audio; pick a running App or a separate virtual input instead",
                 ));
@@ -2617,7 +2617,7 @@ fn validate_source_conflicts(
                 Some(c.id) != exclude_channel
                     && matches!(&c.source, AudioSource::LoopbackDevice { device_id: id } if id.trim() == target)
             }) {
-                return Err(AudioristError::validation(
+                return Err(AudTatoError::validation(
                     "source",
                     format!(
                         "\"{}\" already captures this playback device; using one playback interface on multiple channels repeats the same audio; pick a running App or use Auto-Separate Apps instead.",
@@ -2630,7 +2630,7 @@ fn validate_source_conflicts(
             if let Some(other) = state.channels.iter().find(|c| {
                 Some(c.id) != exclude_channel && c.source == AudioSource::DefaultSystemLoopback
             }) {
-                return Err(AudioristError::validation(
+                return Err(AudTatoError::validation(
                     "source",
                     format!(
                         "\"{}\" already captures System Audio; use Per-App capture or Auto-Separate Apps to split apps onto separate channels.",
@@ -2649,7 +2649,7 @@ fn validate_source_conflicts(
                             if process_stem_key(p) == stem
                     )
             }) {
-                return Err(AudioristError::validation(
+                return Err(AudTatoError::validation(
                     "source",
                     format!("this app is already assigned to \"{}\".", other.name),
                 ));
@@ -2741,7 +2741,7 @@ fn is_known_audio_app(process_name: &str) -> bool {
 
 /// Detaches any isolated `AudioSource::Application` channels that pointed at `device_id`
 /// so assigning an output bus or custom mix (such as `MicFX`) to a virtual sink never
-/// causes an app channel to share that sink with Audiorist's own mic/mix output.
+/// causes an app channel to share that sink with AudTato's own mic/mix output.
 fn detach_isolated_apps_from_device(state: &mut MixerState, device_id: &str) -> Vec<AudioSource> {
     let mut released = Vec::new();
     for ch in &mut state.channels {
@@ -2898,7 +2898,7 @@ fn set_slot_param(slot: &mut PluginSlotState, param_id: u32, normalized: f32) ->
     match params.iter().position(|p| p.id == param_id) {
         Some(i) => params[i].normalized = normalized,
         None if params.len() >= MAX_PLUGIN_PARAMS => {
-            return Err(AudioristError::LimitExceeded {
+            return Err(AudTatoError::LimitExceeded {
                 resource: "plugin parameters",
                 max: MAX_PLUGIN_PARAMS,
             })
@@ -2916,7 +2916,7 @@ fn plugin_index(ch: &ChannelState, slot_id: Uuid) -> Result<usize> {
     ch.plugins
         .iter()
         .position(|p| p.slot_id == slot_id)
-        .ok_or_else(|| AudioristError::not_found("plugin slot", slot_id.to_string()))
+        .ok_or_else(|| AudTatoError::not_found("plugin slot", slot_id.to_string()))
 }
 
 fn normalize_state(state: &mut MixerState) {
@@ -3072,7 +3072,7 @@ mod tests {
 
         fn apply_mixer_state(&self, state: &MixerState) -> Result<()> {
             if self.fail_apply.load(Ordering::Relaxed) {
-                return Err(AudioristError::AudioBackend("simulated disconnect".into()));
+                return Err(AudTatoError::AudioBackend("simulated disconnect".into()));
             }
             self.applied_revisions.write().push(state.revision);
             Ok(())
@@ -3566,18 +3566,18 @@ mod tests {
         }
         assert!(matches!(
             svc.create_mix("One too many", MixKind::Hardware, None),
-            Err(AudioristError::LimitExceeded { .. })
+            Err(AudTatoError::LimitExceeded { .. })
         ));
 
         svc.delete_mix(mix.id).unwrap();
         assert!(svc.get_channel(ch).unwrap().custom_sends.is_empty());
         assert!(matches!(
             svc.delete_mix(mix.id),
-            Err(AudioristError::NotFound { .. })
+            Err(AudTatoError::NotFound { .. })
         ));
         assert!(matches!(
             svc.set_channel_mix_send(ch, mix.id, None, None, None),
-            Err(AudioristError::NotFound { .. })
+            Err(AudTatoError::NotFound { .. })
         ));
     }
 
@@ -3668,7 +3668,7 @@ mod tests {
         assert_eq!(left.plugins.len(), 1);
         assert!(matches!(
             svc.remove_channel_plugin(ch, b),
-            Err(AudioristError::NotFound { .. })
+            Err(AudTatoError::NotFound { .. })
         ));
     }
 
@@ -4650,7 +4650,7 @@ mod tests {
             },
             AudioDeviceInfo {
                 id: "vad-sys".into(),
-                name: "Audiorist System".into(),
+                name: "AudTato System".into(),
                 direction: AudioDirection::Output,
                 is_default: true,
                 is_elgato_virtual: false,
@@ -4659,7 +4659,7 @@ mod tests {
             },
             AudioDeviceInfo {
                 id: "vad-voice".into(),
-                name: "Audiorist Voice Chat".into(),
+                name: "AudTato Voice Chat".into(),
                 direction: AudioDirection::Output,
                 is_default: false,
                 is_elgato_virtual: false,
@@ -4668,7 +4668,7 @@ mod tests {
             },
             AudioDeviceInfo {
                 id: "vad-music".into(),
-                name: "Audiorist Music".into(),
+                name: "AudTato Music".into(),
                 direction: AudioDirection::Output,
                 is_default: false,
                 is_elgato_virtual: false,
@@ -4685,8 +4685,8 @@ mod tests {
         )
         .unwrap();
         *audio3.virtual_sinks.write() = vec![
-            ("vad-voice".into(), "Audiorist Voice Chat".into()),
-            ("vad-music".into(), "Audiorist Music".into()),
+            ("vad-voice".into(), "AudTato Voice Chat".into()),
+            ("vad-music".into(), "AudTato Music".into()),
         ];
         *audio3.audio_apps.write() = vec![
             app(301, "Discord.exe", "Discord", true),

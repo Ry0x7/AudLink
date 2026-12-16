@@ -1,4 +1,4 @@
-//! Guards `assets/audiorist.ico` layout: Explorer, `LoadImageW` and Inno Setup need
+//! Guards `assets/audtato.ico` layout: Explorer, `LoadImageW` and Inno Setup need
 //! uncompressed 32-bit DIB frames up to 128px; only the 256px frame may be PNG.
 
 fn u16_at(b: &[u8], i: usize) -> u16 {
@@ -11,7 +11,7 @@ fn u32_at(b: &[u8], i: usize) -> u32 {
 
 #[test]
 fn app_icon_has_dib_frames_and_png_256() {
-    let ico = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/audiorist.ico")).unwrap();
+    let ico = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/audtato.ico")).unwrap();
     assert_eq!(
         (u16_at(&ico, 0), u16_at(&ico, 2)),
         (0, 1),

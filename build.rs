@@ -1,5 +1,5 @@
-//! Embeds the Windows application icon (`assets/audiorist.ico`, resource ID `1`)
-//! and PE `VS_VERSION_INFO` metadata into `audiorist.exe` via Windows SDK `rc.exe`.
+//! Embeds the Windows application icon (`assets/audtato.ico`, resource ID `1`)
+//! and PE `VS_VERSION_INFO` metadata into `audtato.exe` via Windows SDK `rc.exe`.
 
 use std::env;
 use std::fs;
@@ -8,16 +8,16 @@ use std::process::Command;
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
-    println!("cargo:rerun-if-changed=assets/audiorist.ico");
+    println!("cargo:rerun-if-changed=assets/audtato.ico");
 
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
 
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
-    let icon_path = manifest_dir.join("assets").join("audiorist.ico");
+    let icon_path = manifest_dir.join("assets").join("audtato.ico");
     if !icon_path.is_file() {
-        return skip_resources("assets/audiorist.ico not found; cannot embed Windows resources");
+        return skip_resources("assets/audtato.ico not found; cannot embed Windows resources");
     }
 
     let Some(rc_exe) = find_rc_exe() else {
@@ -25,8 +25,8 @@ fn main() {
     };
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
-    let rc_path = out_dir.join("audiorist.rc");
-    let res_path = out_dir.join("audiorist.res");
+    let rc_path = out_dir.join("audtato.rc");
+    let res_path = out_dir.join("audtato.res");
 
     let rc_source = render_rc_script(&icon_path);
     if let Err(err) = fs::write(&rc_path, rc_source) {
@@ -41,7 +41,7 @@ fn main() {
 
     match output {
         Ok(out) if out.status.success() => {
-            println!("cargo:rustc-link-arg-bin=audiorist={}", res_path.display());
+            println!("cargo:rustc-link-arg-bin=audtato={}", res_path.display());
         }
         Ok(out) => skip_resources(&format!(
             "rc.exe ({}) failed with {}: {}{}",
@@ -57,7 +57,7 @@ fn main() {
     }
 }
 
-/// Release builds must never ship `audiorist.exe` without `IDI_ICON1` + `VS_VERSION_INFO`;
+/// Release builds must never ship `audtato.exe` without `IDI_ICON1` + `VS_VERSION_INFO`;
 /// debug builds only warn so a missing Windows SDK does not block local iteration.
 fn skip_resources(msg: &str) {
     if env::var("PROFILE").as_deref() == Ok("release") {
@@ -95,11 +95,11 @@ BEGIN
         BLOCK "040904B0"
         BEGIN
             VALUE "CompanyName", "Chryypt\0"
-            VALUE "ProductName", "Audiorist\0"
-            VALUE "FileDescription", "Audiorist — Studio Audio Mixer & Routing Engine\0"
+            VALUE "ProductName", "AudTato\0"
+            VALUE "FileDescription", "AudTato — Studio Audio Mixer & Routing Engine\0"
             VALUE "LegalCopyright", "Copyright (c) 2026 Chryypt\0"
-            VALUE "OriginalFilename", "audiorist.exe\0"
-            VALUE "InternalName", "audiorist\0"
+            VALUE "OriginalFilename", "audtato.exe\0"
+            VALUE "InternalName", "audtato\0"
             VALUE "FileVersion", "{ver_dots}\0"
             VALUE "ProductVersion", "{ver_dots}\0"
         END
