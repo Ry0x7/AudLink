@@ -1,0 +1,34 @@
+name: Docs
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  docs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: No agent files or private details, docs stay short
+        shell: bash
+        run: |
+          fail=0
+          bad() { echo "::error file=$1::$1: $2"; fail=1; }
+
+          agent='(^|/)(AGENTS|CLAUDE|GEMINI|HANDOFF|GATES)\.md$|(^|/)\.(agents|claude|codex|cursor|serena|impeccable|superpowers)/|(^|/)skills-lock\.json$|(^|/)docs/superpowers/'
+          while IFS= read -r f; do bad "$f" "agent file, keep it out of git"; done < <(git ls-files | grep -E "$agent")
+
+          private='[A-Za-z]:\\{1,2}(Users\\{1,2}[A-Za-z]|Github\\)|/(home|Users)/[a-z][a-z0-9_-]*/|@(gmail|outlook|hotmail|yahoo|icloud)\.com'
+          while IFS= read -r f; do
+            grep -qE "$private" "$f" && bad "$f" "private path or email"
+            [[ $f =~ (^|/)(CHANGELOG|RELEASE_NOTES|LICENSE|CODE_OF_CONDUCT) ]] && continue
+            max=800; [[ ${f##*/} == README.md ]] && max=400
+            n=$(awk '/^[ \t]*(```|~~~)/{c=!c;next} !c && !/^[ \t]*\|/' "$f" | sed -E 's/<[^>]*>/ /g; s/\]\([^)]*\)/]/g' | wc -w)
+            (( n > max )) && bad "$f" "$n words, limit $max"
+          done < <(git ls-files '*.md')
+
+          exit $fail
