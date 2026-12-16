@@ -640,14 +640,25 @@ impl MixerView {
                                         .bg(specular_top_rim(dark)),
                                 )
                                 .child(
+                                    // Bounded by the card's max_h so the footer stays
+                                    // visible; only the body scrolls when a step grows.
                                     div()
                                         .w_full()
+                                        .flex_1()
+                                        .min_h(px(0.0))
                                         .p(px(22.0))
                                         .flex()
                                         .flex_col()
                                         .gap(px(16.0))
                                         .child(header)
-                                        .child(body)
+                                        .child(
+                                            div()
+                                                .id("wiz-body")
+                                                .flex_1()
+                                                .min_h(px(0.0))
+                                                .overflow_y_scroll()
+                                                .child(body),
+                                        )
                                         .child(footer),
                                 )
                                 .with_animation(
