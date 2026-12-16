@@ -7,7 +7,8 @@ use std::thread;
 use audtato::audio::elgato::{is_elgato_virtual, suggested_channel_kind};
 use audtato::audio::{AudioMixerEngine, MockAudioBackend};
 use audtato::domain::models::{
-    db_to_linear, AudioEngineConfig, ChannelKind, DspChainConfig, MixerState, OutputBus, Profile,
+    db_to_linear, AudioEngineConfig, AudioEnhancerConfig, AudioEnhancerPreset, ChannelKind,
+    DspChainConfig, MixerState, OutputBus, Profile,
 };
 use audtato::domain::ports::{AudioBackend, ProfileRepository};
 use audtato::domain::service::MixerService;
@@ -34,12 +35,35 @@ fn extreme_dsp_config() -> DspChainConfig {
     cfg.noise_gate.attack_ms = 1.0;
     cfg.noise_gate.hold_ms = 10.0;
     cfg.noise_gate.release_ms = 40.0;
+    cfg.noise_gate.hysteresis_db = 6.0;
+    cfg.noise_gate.range_db = -60.0;
+    cfg.noise_gate.sidechain_hpf = true;
     cfg.compressor.enabled = true;
     cfg.compressor.threshold_db = -24.0;
     cfg.compressor.ratio = 8.0;
     cfg.compressor.attack_ms = 1.0;
     cfg.compressor.release_ms = 50.0;
     cfg.compressor.makeup_gain_db = 12.0;
+    cfg.compressor.knee_db = 12.0;
+    cfg.auto_gain.enabled = true;
+    cfg.auto_gain.target_lufs = -16.0;
+    cfg.auto_gain.max_boost_db = 30.0;
+    cfg.auto_gain.max_cut_db = 24.0;
+    cfg.auto_gain.speed = 1.0;
+    cfg.voice_enhancer.enabled = true;
+    cfg.voice_enhancer.plosive_reduction = 1.0;
+    cfg.voice_enhancer.breath_control = 1.0;
+    cfg.voice_enhancer.warmth = 1.0;
+    cfg.voice_enhancer.presence = 1.0;
+    cfg.audio_enhancer = AudioEnhancerConfig {
+        enabled: true,
+        preset: AudioEnhancerPreset::Custom,
+        bass_boost: 1.0,
+        clarity: 1.0,
+        stereo_width: 2.0,
+        loudness_mode: 1.0,
+        footsteps_boost: 1.0,
+    };
     cfg.limiter.enabled = true;
     cfg.limiter.ceiling_db = -1.0;
     cfg.limiter.release_ms = 30.0;
@@ -189,6 +213,7 @@ fn edge_block_sizes_and_rapid_sample_rate_transitions() {
             sample_rate: sr,
             buffer_frames: 1024,
             exclusive_mode: false,
+            safe_buffer_mode: false,
         });
         assert_eq!(engine.sample_rate(), sr);
 

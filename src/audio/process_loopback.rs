@@ -38,6 +38,20 @@ fn float_format(sample_rate: u32, channels: u16) -> WaveFormat {
     )
 }
 
+/// Picks the channel-count probe order for shared capture streams.
+/// Native 1-channel mics (laptop Realtek/AMD arrays & TRRS IEM inline mics) open directly
+/// as mono first to avoid Windows APO stereo-upmix stutter; everything else probes stereo first.
+pub(crate) fn preferred_capture_channel_order(native_channels: Option<u16>) -> [u16; 2] {
+    match native_channels {
+        Some(1) => [1, 2],
+        Some(n) if n > 2 => [2, n],
+        _ => [2, 1],
+    }
+}
+
+/// Minimum shared-mode capture WASAPI ring buffer (~60 ms) drained non-blocking on each wake.
+const CAPTURE_RING_MIN_HNS: i64 = 600_000;
+
 impl CaptureStream {
     /// Captures `pid` and its child processes (e.g. a browser's audio service).
     pub fn open_include_process(pid: u32, sample_rate: u32) -> Result<Self, WasapiError> {
@@ -60,9 +74,9 @@ impl CaptureStream {
         Self::start(client, &float_format(sample_rate, 2), mode, true)
     }
 
-    /// Opens a capture endpoint, or a render endpoint's loopback. Asks for float
-    /// stereo (autoconvert upmixes mono mics); if the endpoint refuses, retries
-    /// with its native channel count and the reader folds channels 0/1 to L/R.
+    /// Opens a capture endpoint, or a render endpoint's loopback. Native mono mics (such as
+    /// laptop Realtek/AMD inline IEM mics) open directly in 1-channel float so `read_stereo_into`
+    /// duplicates ch0 cleanly with zero APO upmix overhead; stereo/multi-ch try stereo first.
     pub fn open_device(
         device: &Device,
         sample_rate: u32,
@@ -70,26 +84,25 @@ impl CaptureStream {
     ) -> Result<Self, WasapiError> {
         let mode = StreamMode::PollingShared {
             autoconvert: true,
-            buffer_duration_hns: buffer_hns.max(200_000),
+            buffer_duration_hns: buffer_hns.max(CAPTURE_RING_MIN_HNS),
         };
-        let stereo = Self::start(
+        let native_channels = device.get_device_format().ok().map(|f| f.get_nchannels());
+        let order = preferred_capture_channel_order(native_channels);
+        let first = Self::start(
             device.get_iaudioclient()?,
-            &float_format(sample_rate, 2),
+            &float_format(sample_rate, order[0]),
             mode,
             false,
         );
-        match (
-            stereo,
-            device.get_device_format().map(|f| f.get_nchannels()),
-        ) {
-            (Err(_), Ok(n)) if n != 2 && n > 0 => Self::start(
-                device.get_iaudioclient()?,
-                &float_format(sample_rate, n),
-                mode,
-                false,
-            ),
-            (result, _) => result,
+        if first.is_ok() || order[1] == 0 || order[1] == order[0] {
+            return first;
         }
+        Self::start(
+            device.get_iaudioclient()?,
+            &float_format(sample_rate, order[1]),
+            mode,
+            false,
+        )
     }
 
     fn start(
@@ -174,5 +187,18 @@ impl CaptureStream {
 impl Drop for CaptureStream {
     fn drop(&mut self) {
         let _ = self.client.stop_stream();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::preferred_capture_channel_order;
+
+    #[test]
+    fn native_mono_mic_prefers_mono_capture_before_stereo() {
+        assert_eq!(preferred_capture_channel_order(Some(1)), [1, 2]);
+        assert_eq!(preferred_capture_channel_order(Some(2)), [2, 1]);
+        assert_eq!(preferred_capture_channel_order(Some(4)), [2, 4]);
+        assert_eq!(preferred_capture_channel_order(None), [2, 1]);
     }
 }

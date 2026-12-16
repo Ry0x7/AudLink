@@ -18,7 +18,7 @@ use crate::domain::models::{
 use crate::ui::components::app_avatar::channel_avatar;
 use crate::ui::components::controls::{
     button, danger_icon_button, drag_badge_view, icon_button, primary_button, segmented, slider,
-    text_input, DragMixColumn, SliderInput, TextFieldId, ViewAction,
+    text_input, toggle_pill, DragMixColumn, SliderInput, TextFieldId, ViewAction,
 };
 use crate::ui::design::icons::{
     icon, ALERT_TRIANGLE, CHECK, CHEVRON_DOWN, FOLDER, GRIP_VERTICAL, PENCIL, PLUS, REFRESH,
@@ -102,6 +102,26 @@ impl MixerView {
                     .flex()
                     .items_center()
                     .gap(px(8.0))
+                    .child({
+                        let safe = self.state.master.discord_stream_safe;
+                        toggle_pill(
+                            "rt-discord-safe",
+                            if safe {
+                                "Discord Safe: ON"
+                            } else {
+                                "Discord Safe"
+                            },
+                            safe,
+                            p.success,
+                            &p,
+                        )
+                        .h(px(28.0))
+                        .px(px(10.0))
+                        .text_size(px(TEXT_CAPTION))
+                        .on_click(
+                            cx.listener(|view, _, _, cx| view.toggle_discord_stream_safe(cx)),
+                        )
+                    })
                     .when(!vm, |d| {
                         d.child(
                             button(
@@ -149,11 +169,16 @@ impl MixerView {
         let dup_count = diag.duplicate_loopback_channels.len();
         let out_count = diag.output_loopback_conflicts.len();
         let has_conflicts = dup_count > 0 || out_count > 0;
-        if !single_iface_with_apps && !diag.system_overlap_warning && !has_conflicts {
+        let discord_risk = diag.discord_feedback_risk || diag.discord_screenshare_voice_leak_risk;
+        if !single_iface_with_apps
+            && !diag.system_overlap_warning
+            && !has_conflicts
+            && !discord_risk
+        {
             return None;
         }
 
-        let tone = if has_conflicts || diag.system_overlap_warning {
+        let tone = if has_conflicts || diag.system_overlap_warning || discord_risk {
             p.warn
         } else {
             p.accent
@@ -170,6 +195,21 @@ impl MixerView {
                 "System Audio Overlaps App Channels",
                 "Un-isolated System Audio shares an active output bus with per-app channels, which can double audio.".to_owned(),
             )
+        } else if diag.discord_feedback_risk && diag.discord_screenshare_voice_leak_risk {
+            (
+                "Discord Feedback & Screen-Share Voice Leak Risk",
+                "Isolated games sharing a Discord sink or whole-screen shares can echo game/voice audio back into calls.".to_owned(),
+            )
+        } else if diag.discord_feedback_risk {
+            (
+                "Discord Stream Feedback Risk",
+                "An isolated app overlaps an active output route. Enable Discord Safe to keep calls and game streams clean.".to_owned(),
+            )
+        } else if diag.discord_screenshare_voice_leak_risk {
+            (
+                "Discord Whole-Screen Share Captures Voice",
+                "Shared-mode headphones/speakers fold Discord voices into whole-screen capture. Enable Discord Safe to isolate Discord to Exclusive headphones.".to_owned(),
+            )
         } else {
             (
                 "Single-Interface Echo-Safe Mode",
@@ -181,6 +221,13 @@ impl MixerView {
         };
 
         let mut actions = div().flex().flex_wrap().items_center().gap(px(8.0));
+        if discord_risk && !self.state.master.discord_stream_safe {
+            actions = actions.child(
+                primary_button("rt-diag-discord-safe", "Enable Discord Safe", p)
+                    .h(px(28.0))
+                    .on_click(cx.listener(|view, _, _, cx| view.toggle_discord_stream_safe(cx))),
+            );
+        }
         if !diag.system_isolated {
             if let (Some(sink_id), Some(sink_name)) = (
                 diag.recommended_system_sink_id,

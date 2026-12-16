@@ -126,7 +126,7 @@ pub fn gain_db_to_ratio(db: f32) -> f32 {
 
 /// Inverse of [`gain_db_to_ratio`], snapped to `0.1 dB`; non-finite input fails safe to silence.
 pub fn ratio_to_gain_db(ratio: f32) -> f32 {
-    if !ratio.is_finite() || ratio <= 0.0 {
+    if !ratio.is_finite() || ratio <= 0.005 {
         return MIN_GAIN_DB;
     }
     let r = ratio.min(1.0);
@@ -192,6 +192,31 @@ pub fn ratio_to_hz(ratio: f32, min: f32, max: f32) -> f32 {
         .exp()
         .round()
         .clamp(min, max)
+}
+
+/// Converts a linear `[0.0, 1.0]` UI per-app volume slider position into a Windows
+/// `ISimpleAudioVolume` scalar `[0.0, 1.0]` using a perceptual audio taper (`t^2.6`),
+/// giving fine control near the bottom and snapping `<= 0.5%` cleanly to silence (`0.0`).
+pub fn app_volume_slider_to_scalar(slider_ratio: f32) -> f32 {
+    if !slider_ratio.is_finite() || slider_ratio <= 0.005 {
+        return 0.0;
+    }
+    if slider_ratio >= 0.999 {
+        return 1.0;
+    }
+    slider_ratio.clamp(0.0, 1.0).powf(2.6)
+}
+
+/// Inverse of [`app_volume_slider_to_scalar`]: converts a Windows `[0.0, 1.0]` session
+/// scalar back into the perceptual `[0.0, 1.0]` UI slider position.
+pub fn app_volume_scalar_to_slider(scalar: f32) -> f32 {
+    if !scalar.is_finite() || scalar <= 1e-6 {
+        return 0.0;
+    }
+    if scalar >= 1.0 {
+        return 1.0;
+    }
+    scalar.clamp(0.0, 1.0).powf(1.0 / 2.6)
 }
 
 /// Maps a click inside a `w × h` Tone/Pan pad to `(x, y)` in `[-1, 1]` (`y = +1` at the top).
@@ -306,12 +331,14 @@ pub fn source_display_name(source: &AudioSource, devices: &[AudioDeviceInfo]) ->
 }
 
 /// One-click voice presets shown in the FX sheet and the setup wizard.
-pub const VOICE_PRESETS: [(VoicePreset, &str); 5] = [
+pub const VOICE_PRESETS: [(VoicePreset, &str); 7] = [
     (VoicePreset::Natural, "Natural"),
     (VoicePreset::Broadcast, "Broadcast"),
     (VoicePreset::PodcastWarm, "Podcast Warm"),
     (VoicePreset::CrispClear, "Crisp Clear"),
     (VoicePreset::QuietRoom, "Quiet Room"),
+    (VoicePreset::StudioAutoLevel, "Auto-Level"),
+    (VoicePreset::GamingComms, "Gaming Comms"),
 ];
 
 /// Returns `base`, or `base 2`, `base 3`, … — the first name not already taken.
@@ -401,12 +428,36 @@ mod tests {
         assert_eq!(ratio_to_gain_db(1.5), MAX_GAIN_DB);
         assert_eq!(ratio_to_gain_db(f32::NAN), MIN_GAIN_DB);
         assert_eq!(ratio_to_gain_db(f32::INFINITY), MIN_GAIN_DB);
+        assert_eq!(ratio_to_gain_db(0.005), MIN_GAIN_DB);
         // Monotonic across the whole travel.
         let mut prev = -1.0;
         for step in 0..=100 {
             let r = gain_db_to_ratio(ratio_to_gain_db(step as f32 / 100.0));
             assert!(r >= prev);
             prev = r;
+        }
+    }
+
+    #[test]
+    fn app_volume_taper_gives_headroom_at_low_slider_and_snaps_bottom_to_zero() {
+        assert_eq!(app_volume_slider_to_scalar(0.0), 0.0);
+        assert_eq!(app_volume_slider_to_scalar(0.005), 0.0);
+        assert_eq!(app_volume_slider_to_scalar(-0.2), 0.0);
+        assert_eq!(app_volume_slider_to_scalar(f32::NAN), 0.0);
+        assert_eq!(app_volume_slider_to_scalar(1.0), 1.0);
+        assert_eq!(app_volume_slider_to_scalar(0.9995), 1.0);
+        // 4% slider position should be quiet (~0.00023 / -72.7 dB), not linear -28 dB!
+        let at_4pct = app_volume_slider_to_scalar(0.04);
+        assert!(at_4pct > 0.0 && at_4pct < 0.0005, "at_4pct={at_4pct}");
+        assert_eq!(app_volume_scalar_to_slider(0.0), 0.0);
+        assert_eq!(app_volume_scalar_to_slider(1.0), 1.0);
+        for &pos in &[0.02_f32, 0.04, 0.15, 0.5, 0.85, 1.0] {
+            let scalar = app_volume_slider_to_scalar(pos);
+            let round = app_volume_scalar_to_slider(scalar);
+            assert!(
+                (round - pos).abs() < 0.002,
+                "pos={pos} scalar={scalar} round={round}"
+            );
         }
     }
 

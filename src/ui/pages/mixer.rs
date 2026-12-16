@@ -12,7 +12,7 @@ use gpui::{
 use crate::domain::models::{AudioSource, ChannelKind, ChannelState};
 use crate::system::settings::{MixerLayout, PotatoAppsDisplay};
 use crate::ui::components::controls::{
-    button, button_raw, icon_button, segmented_compact, ViewAction,
+    button, button_raw, icon_button, segmented_compact, toggle_pill, ViewAction,
 };
 use crate::ui::design::icons::{
     icon, ALERT_TRIANGLE, CHEVRON_LEFT, CHEVRON_RIGHT, EYE, LAYOUT_MATRIX, MIXER, PLUS, ROUTING,
@@ -35,11 +35,11 @@ const DECK_PAD_X_PX: f32 = 32.0;
 const POTATO_DECK_GAP_PX: f32 = 6.0;
 const POTATO_DECK_PAD_X_PX: f32 = 24.0;
 const POTATO_CARD_MIN_PX: f32 = 108.0;
-const POTATO_CARD_MAX_PX: f32 = 216.0;
+const POTATO_CARD_MAX_PX: f32 = 268.0;
 const POTATO_MAX_CONSOLE_W_PX: f32 = 1920.0;
 const POTATO_RACK_GAP_PX: f32 = 12.0;
 const RACK_GAP_PX: f32 = 10.0;
-const VERTICAL_STRIP_MAX_PX: f32 = 216.0;
+const VERTICAL_STRIP_MAX_PX: f32 = 268.0;
 pub(crate) const VM_SECTION_DIVIDER_PX: f32 = 13.0;
 const RACK_STRIP_W_PX: f32 = 102.0;
 const RACK_STRIP_GAP_PX: f32 = 6.0;
@@ -85,10 +85,10 @@ pub(crate) fn potato_master_rack_width(viewport_width_px: f32, sidebar_width_px:
     }
     let avail = (viewport_width_px - sidebar_width_px - POTATO_DECK_PAD_X_PX)
         .clamp(372.0, POTATO_MAX_CONSOLE_W_PX);
-    (avail * 0.31).clamp(372.0, 520.0).floor()
+    (avail * 0.32).clamp(372.0, 580.0).floor()
 }
 
-/// Computes Potato strip width (`108..216px`) so all 6 Potato strips (`3 HW + 3 Virtual`)
+/// Computes Potato strip width (`108..268px`) so all 6 Potato strips (`3 HW + 3 Virtual`)
 /// fit cleanly side-by-side at `1280px` and fill maximized `1920px` screens with zero dead gap.
 pub(crate) fn potato_card_width(
     viewport_width_px: f32,
@@ -110,6 +110,27 @@ pub(crate) fn potato_card_width(
     let avail_w = (console_w - reserved_right_px - divider_extra_px.max(0.0)).max(0.0);
     let gaps = count.saturating_sub(1) as f32 * POTATO_DECK_GAP_PX;
     (((avail_w - gaps) / count as f32).floor()).clamp(POTATO_CARD_MIN_PX, POTATO_CARD_MAX_PX)
+}
+
+/// Tightly couples console desk width to visible strips + Master Section so wide monitors
+/// never open a dead horizontal void between the strips and the Master buses.
+pub(crate) fn coupled_console_desk_width(
+    strips_total_px: f32,
+    rack_w_px: f32,
+    gap_px: f32,
+    avail_px: f32,
+) -> f32 {
+    if !strips_total_px.is_finite()
+        || !rack_w_px.is_finite()
+        || !gap_px.is_finite()
+        || !avail_px.is_finite()
+    {
+        return POTATO_MAX_CONSOLE_W_PX;
+    }
+    (strips_total_px.max(0.0) + gap_px.max(0.0) + rack_w_px.max(0.0))
+        .ceil()
+        .min(avail_px.max(0.0))
+        .min(POTATO_MAX_CONSOLE_W_PX)
 }
 
 /// Computes the right-side Master Bus Rack width in Vertical Console mode so 2–3 mixes fit
@@ -593,10 +614,28 @@ impl MixerView {
                 .child("Dock")
         });
 
+        let discord_safe = self.state.master.discord_stream_safe;
+        let discord_safe_toggle = toggle_pill(
+            "mix-discord-safe",
+            if discord_safe {
+                "Discord Safe: ON"
+            } else {
+                "Discord Safe"
+            },
+            discord_safe,
+            p.success,
+            &p,
+        )
+        .h(px(28.0))
+        .px(px(10.0))
+        .text_size(px(TEXT_CAPTION))
+        .on_click(cx.listener(|view, _, _, cx| view.toggle_discord_stream_safe(cx)));
+
         let header_controls = div()
             .flex()
             .items_center()
             .gap(px(10.0))
+            .child(discord_safe_toggle)
             .children(apps_mode_toggle)
             .children(dock_toggle)
             .children(scroll_btns)
@@ -813,12 +852,17 @@ impl MixerView {
                 .into_any_element()
         };
 
+        let desk_w = if visible.is_empty() {
+            console_w
+        } else {
+            coupled_console_desk_width(total_cards_w, rack_w, rack_gap, console_w)
+        };
         let master_rack =
             self.render_vertical_master_rack(&visible_mixes, rack_w, !show_studio_dock, cx);
         let console_desk = div()
             .flex_1()
             .w_full()
-            .max_w(px(POTATO_MAX_CONSOLE_W_PX))
+            .max_w(px(desk_w))
             .mx_auto()
             .when(potato_one_screen, |d| {
                 d.max_h(px(potato_console_max_height(apps_display)))
@@ -831,7 +875,7 @@ impl MixerView {
             .child(inputs_area)
             .child(master_rack);
 
-        let studio_dock = show_studio_dock.then(|| self.render_potato_studio_dock(console_w, cx));
+        let studio_dock = show_studio_dock.then(|| self.render_potato_studio_dock(desk_w, cx));
 
         div()
             .flex_1()
@@ -1039,7 +1083,7 @@ mod tests {
     #[test]
     fn potato_one_screen_layout_fits_six_strips_and_eight_buses_at_1280px() {
         let rack_w = potato_master_rack_width(1280.0, SIDEBAR_COLLAPSED_PX);
-        assert!((372.0..=520.0).contains(&rack_w));
+        assert!((372.0..=580.0).contains(&rack_w));
         let reserved = rack_w + POTATO_RACK_GAP_PX;
         let card_w = potato_card_width(
             1280.0,
@@ -1075,6 +1119,29 @@ mod tests {
             "expected zero dead gap at 1920px, got {}px unused",
             avail_1920 - used_1920
         );
+
+        // With 3-4 strips on 1920px or 2560px ultrawide, coupled_console_desk_width hugs strips + rack
+        // so zero gap opens between Input Strips and Master Section.
+        let card_4 = vertical_card_width(
+            1920.0,
+            SIDEBAR_WIDTH_PX,
+            rack_1920 + RACK_GAP_PX,
+            4,
+            CARD_WIDTH_SIMPLE_PX,
+            0.0,
+        );
+        assert_eq!(card_4, VERTICAL_STRIP_MAX_PX);
+        let strips_4 = 4.0 * card_4 + 3.0 * DECK_GAP_PX;
+        let desk_1920_4 = coupled_console_desk_width(strips_4, rack_1920, RACK_GAP_PX, avail_1920);
+        assert!((desk_1920_4 - (strips_4 + RACK_GAP_PX + rack_1920)).abs() <= 1.0);
+        let desk_2560_2 = coupled_console_desk_width(
+            2.0 * VERTICAL_STRIP_MAX_PX + DECK_GAP_PX,
+            420.0,
+            RACK_GAP_PX,
+            2560.0 - SIDEBAR_WIDTH_PX - DECK_PAD_X_PX,
+        );
+        assert!(desk_2560_2 < 1100.0);
+
         assert!(potato_console_max_height(PotatoAppsDisplay::InlineBay) <= 720.0);
         assert!(
             potato_console_max_height(PotatoAppsDisplay::CompactPill)

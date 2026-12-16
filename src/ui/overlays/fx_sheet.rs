@@ -11,10 +11,11 @@ use gpui::{
 };
 
 use crate::domain::models::{
-    ChannelState, IntellipanMode, SpatialMode, SpatialPreset, VoicePreset, MAX_COMP_MAKEUP_DB,
-    MAX_COMP_RATIO, MAX_COMP_THRESHOLD_DB, MAX_EQ_FREQ_HZ, MAX_EQ_GAIN_DB, MAX_GATE_THRESHOLD_DB,
-    MAX_LIMITER_CEILING_DB, MIN_COMP_MAKEUP_DB, MIN_COMP_RATIO, MIN_COMP_THRESHOLD_DB,
-    MIN_EQ_FREQ_HZ, MIN_EQ_GAIN_DB, MIN_GATE_THRESHOLD_DB, MIN_LIMITER_CEILING_DB,
+    AudioEnhancerPreset, ChannelState, IntellipanMode, SpatialMode, SpatialPreset, VoicePreset,
+    MAX_COMP_MAKEUP_DB, MAX_COMP_RATIO, MAX_COMP_THRESHOLD_DB, MAX_EQ_FREQ_HZ, MAX_EQ_GAIN_DB,
+    MAX_GATE_THRESHOLD_DB, MAX_LIMITER_CEILING_DB, MIN_COMP_MAKEUP_DB, MIN_COMP_RATIO,
+    MIN_COMP_THRESHOLD_DB, MIN_EQ_FREQ_HZ, MIN_EQ_GAIN_DB, MIN_GATE_THRESHOLD_DB,
+    MIN_LIMITER_CEILING_DB,
 };
 use crate::ui::components::app_avatar::channel_avatar;
 use crate::ui::components::controls::{
@@ -260,9 +261,12 @@ impl MixerView {
         let id = ch.id;
         let dsp_engaged = ch.dsp_chain.eq.enabled
             || ch.dsp_chain.compressor.enabled
-            || ch.dsp_chain.noise_gate.enabled;
+            || ch.dsp_chain.noise_gate.enabled
+            || ch.dsp_chain.auto_gain.enabled
+            || ch.dsp_chain.voice_enhancer.enabled
+            || ch.dsp_chain.audio_enhancer.enabled;
 
-        // 5 one-click presets
+        // 7 one-click presets
         let mut preset_row = div().flex().flex_wrap().gap(px(8.0));
         for (preset, label) in VOICE_PRESETS {
             let active = dsp_engaged && ch.simple_fx.preset == preset;
@@ -579,12 +583,108 @@ impl MixerView {
             )
             .child(spatial_row);
 
+        let quick_enhance_card = if is_hardware_input_channel(ch) {
+            let agc_on = ch.dsp_chain.auto_gain.enabled;
+            let ve_on = ch.dsp_chain.voice_enhancer.enabled;
+            section_card(p)
+                .child(
+                    div()
+                        .text_size(px(TEXT_CONTROL))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("Mic Enhancement"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(8.0))
+                        .child(
+                            toggle_pill("fx-easy-agc", "Auto-Gain (AGC)", agc_on, p.accent, p)
+                                .h(px(28.0))
+                                .px(px(11.0))
+                                .text_size(px(TEXT_CAPTION))
+                                .on_click(cx.listener(move |v, _, _, cx| {
+                                    v.mutate_channel_dsp(
+                                        id,
+                                        |d| d.auto_gain.enabled = !d.auto_gain.enabled,
+                                        cx,
+                                    );
+                                })),
+                        )
+                        .child(
+                            toggle_pill("fx-easy-ve", "Voice Enhancer", ve_on, p.success, p)
+                                .h(px(28.0))
+                                .px(px(11.0))
+                                .text_size(px(TEXT_CAPTION))
+                                .on_click(cx.listener(move |v, _, _, cx| {
+                                    v.mutate_channel_dsp(
+                                        id,
+                                        |d| d.voice_enhancer.enabled = !d.voice_enhancer.enabled,
+                                        cx,
+                                    );
+                                })),
+                        ),
+                )
+        } else {
+            let ae = ch.dsp_chain.audio_enhancer;
+            let duck_on = ch.dsp_chain.sidechain_duck.enabled;
+            let mut ae_row = div().flex().flex_wrap().gap(px(6.0));
+            for preset in AudioEnhancerPreset::ALL {
+                let active =
+                    ae.enabled && ae.preset == preset && preset != AudioEnhancerPreset::Off;
+                ae_row = ae_row.child(
+                    toggle_pill(
+                        ElementId::Name(format!("fx-ae-{preset:?}").into()),
+                        preset.label(),
+                        active,
+                        p.accent,
+                        p,
+                    )
+                    .h(px(26.0))
+                    .px(px(10.0))
+                    .text_size(px(TEXT_CAPTION))
+                    .on_click(cx.listener(move |v, _, _, cx| {
+                        v.mutate_channel_dsp(id, |d| d.audio_enhancer = preset.to_config(), cx);
+                    })),
+                );
+            }
+            section_card(p)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .text_size(px(TEXT_CONTROL))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child("Audio Enhancer & Auto-Duck"),
+                        )
+                        .child(
+                            toggle_pill("fx-easy-duck", "Mic Auto-Duck", duck_on, p.warn, p)
+                                .h(px(24.0))
+                                .px(px(10.0))
+                                .text_size(px(TEXT_CAPTION))
+                                .on_click(cx.listener(move |v, _, _, cx| {
+                                    v.mutate_channel_dsp(
+                                        id,
+                                        |d| d.sidechain_duck.enabled = !d.sidechain_duck.enabled,
+                                        cx,
+                                    );
+                                })),
+                        ),
+                )
+                .child(ae_row)
+        };
+
         div()
             .flex()
             .flex_col()
             .gap(px(12.0))
             .children(input_mode_card)
             .child(presets_card)
+            .child(quick_enhance_card)
             .child(spatial_card)
             .child(
                 div()

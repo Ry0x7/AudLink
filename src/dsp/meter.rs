@@ -284,6 +284,7 @@ impl StereoMeter {
             clipping: self.block_peak_l >= 0.999 || self.block_peak_r >= 0.999,
             gate_open: self.gate_open,
             comp_gain_reduction_db: self.gain_reduction_db,
+            ..MeterReading::default()
         }
     }
 

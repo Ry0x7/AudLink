@@ -11,7 +11,7 @@ AudTato is a 100% standalone, native Windows desktop audio mixer and multi-bus r
 - **Real-Time Audio Safety & OS Scheduling**: Zero heap allocations, zero blocking mutexes, zero syscalls, and zero logging inside the audio processing path. `src/system/realtime.rs` lifts the process out of Windows 11 Efficiency Mode / EcoQoS throttling (`ProcessPowerThrottling`), promotes audio threads via MMCSS (`"Pro Audio"`, `AVRT_PRIORITY_CRITICAL`), and enables x86_64 SSE Flush-To-Zero / Denormals-Are-Zero (`FTZ` + `DAZ`). State snapshots reach the WASAPI worker over a lock-free SPSC ring buffer (`rtrb`), plugins enter via non-blocking `PluginRack::try_process()` (`try_lock`), and every sample is sanitized against `NaN`, `±Inf`, and subnormals. Heavy DSP modules (`NoiseSuppressor`, `AntiFeedbackProcessor`, `SpatialProcessor`, `selected_spectrum`) and per-capture `JitterQueue` buffers are lazily allocated on demand and released when inactive, silent channels and unused buses short-circuit DSP cleanly once filter tails decay, slot-ID swaps reset stateful DSP/mix buffers to prevent cross-profile bleed, and mode switches crossfade click-free over 64 samples.
 - **Zero-Idle-Spin Event-Driven Delivery, 60 Hz Leaf Meters & Eco Mode**: `WasapiAudioBackend` publishes meter & 32-band FFT spectrum updates through `tokio::sync::watch::Sender::send_if_modified`, suppressing notifications when readings stay below the `-60 dBFS` meter floor / `-64 dBFS` spectrum floor or shift by less than visual resolution (`0.5 dB` level / `0.25 dB` GR / `1.0 dB` spectrum). Incoming 60 Hz snapshots update only `MeterStore` and its decoupled leaf canvas entities (`src/ui/components/live_meters.rs`) so `MixerView::render` is never rebuilt on meter ticks. Hidden/minimized windows (`--minimized` or tray-hidden) gate FFT spectrum computation completely via `set_telemetry_power_mode`, while **Settings → Low-Resource / Eco Laptop Mode** (`low_resource_mode`) throttles meter cadence to `~15 Hz` with a low-cost static spectrum floor. `MixerView` and `/api/v1/ws` await domain `MixerEvent` broadcasts and `watch::Receiver<MeterSnapshot>::changed()`. The only periodic UI timer is a 1 s clock running strictly while WAV recording is active.
 - **Self-Healing Disconnect Recovery**: A zero-busy-spin WASAPI supervisor loop detects USB DAC unplugs, HDMI/sleep-wake transitions, `AUDCLNT_E_DEVICE_INVALIDATED`, and 3-second hung-clock stalls, falling back and recovering cleanly while automatically re-attaching preferred devices when they reconnect.
-- **Minimal Footprint**: Single native binary (`opt-level = 3`, `lto = "thin"`, `codegen-units = 1`, `strip = true`, `panic = "abort"`): `18.0 MB` (`18,870,784` B) `v0.2.3` release exe, `~65 MB` settled desktop working set (`62.58 MB` measured baseline, `0.0469 s` / 2 s silent idle CPU delta), and `327` automated tests.
+- **Minimal Footprint**: Single native binary (`opt-level = 3`, `lto = "thin"`, `codegen-units = 1`, `strip = true`, `panic = "abort"`): `18.0 MB` (`18,870,784` B) `v0.2.3` release baseline, `~65 MB` settled desktop working set (`62.58 MB` measured baseline, `0.0469 s` / 2 s silent idle CPU delta), and `353` automated unit & integration tests.
 - **Strict Inward Dependencies**: Domain types, validation rules, and service invariants depend on zero UI, transport, or OS audio SDK crates. External adapters implement domain-owned traits (`AudioBackend`, `ProfileRepository`) with deterministic mocks for headless execution and tests.
 
 ## Crate & Module Layout
@@ -31,21 +31,25 @@ AudTato/
 │   ├── domain/
 │   │   ├── mod.rs                # Re-exports domain models, presets, importers, validation, ports, and MixerService
 │   │   ├── models.rs             # Channels, AudioSource (per-app/device/loopback), 5 buses, CustomMix (<=8), DSP, plugins, soundboard, recorder
-│   │   ├── presets.rs            # Pure deterministic 5 Voice Presets & 1-knob Comp/Gate macros
-│   │   ├── validation.rs         # Edge validation (finite floats, dB/Hz/Q/ratio/Intellipan bounds, names, path safety)
+│   │   ├── presets.rs            # Pure deterministic 7 Voice Presets, AudioEnhancer & EQ presets & 1-knob Comp/Gate macros
+│   │   ├── routing_guard.rs      # Discord Stream Safe routing guard (isolated-app feedback & whole-screen voice leak protection)
+│   │   ├── validation.rs         # Edge validation (finite floats, dB/Hz/Q/ratio/AGC/enhancer/duck bounds, names, path safety)
 │   │   ├── voicemeeter_import.rs # Pure Voicemeeter / Banana / Potato (.xml) preset & VAIO endpoint importer
 │   │   ├── vst_chain_import.rs   # Pure plugin-chain importer (Cantabile, Wave Link, Light Host JSON/XML)
 │   │   ├── ports.rs              # AudioBackend & ProfileRepository traits
 │   │   └── service.rs            # MixerService pure domain coordinator, plugin/mix/soundboard/recorder & event broadcaster
 │   ├── dsp/
 │   │   ├── mod.rs                # Per-channel ChannelDspProcessor (zero-alloc process_block) & evaluate_eq_response_db
+│   │   ├── auto_gain.rs          # K-weighted speech leveller (Auto-Gain / AGC) with noise-floor freeze
+│   │   ├── voice_enhancer.rs     # Plosive pop reducer, breath control, chest warmth & upper-mid presence
+│   │   ├── audio_enhancer.rs     # General audio enhancer (Bass Boost, Clarity Exciter, <120 Hz bass-mono widener, Night Mode, FPS Footsteps)
 │   │   ├── anti_feedback.rs      # 85 Hz HPF, 0.0 ms PBFDAF Acoustic Echo Canceller, 8-notch Feedback Destroyer & Hilbert SSB shifter
-│   │   ├── noise_suppressor.rs   # Real-time RNNoise wrapper (nnnoiseless, 48 kHz 480-sample framing)
+│   │   ├── noise_suppressor.rs   # Real-time RNNoise wrapper (nnnoiseless, 48 kHz 480-sample & anti-aliased 96 kHz framing)
 │   │   ├── biquad.rs             # Biquad filters (HPF + 8-band parametric EQ) & sample sanitization
 │   │   ├── de_esser.rs           # Split-band sibilance de-esser
 │   │   ├── intellipan.rs         # Voicemeeter Banana 2D Intellipan (Color/Position pad) & Mono downmix
-│   │   ├── gate.rs               # Envelope noise gate with attack/hold/release
-│   │   ├── compressor.rs         # Feed-forward compressor with makeup gain & GR telemetry
+│   │   ├── gate.rs               # Envelope noise gate with attack/hold/release, Schmitt hysteresis, range floor & 120 Hz sidechain HPF
+│   │   ├── compressor.rs         # Feed-forward compressor with soft knee, makeup gain & GR telemetry
 │   │   ├── limiter.rs            # Stereo-linked brickwall peak limiter for output protection
 │   │   ├── meter.rs              # Stereo peak/RMS/clipping/gate/GR meter accumulator
 │   │   ├── spatial.rs            # Real-time 3D binaural spatializer (ITD/ILD/room taps), crossfeed, <120 Hz bass mono & 8D orbit
@@ -61,14 +65,16 @@ AudTato/
 │   │   ├── mod.rs                # Backend exports, app discovery, loopback, soundboard, recorder & factory
 │   │   ├── app_discovery.rs      # Live Windows process + active WASAPI audio session enumeration
 │   │   ├── app_routing.rs        # WinRT AudioPolicyConfig per-app virtual sink auto-isolation (MTA helper)
-│   │   ├── process_loopback.rs   # Windows PROCESS_LOOPBACK_MODE_INCLUDE/EXCLUDE_TARGET_PROCESS_TREE capture
+│   │   ├── process_loopback.rs   # Windows PROCESS_LOOPBACK_MODE_INCLUDE/EXCLUDE_TARGET_PROCESS_TREE capture & native mono-first mic capture
+│   │   ├── jitter.rs             # Adaptive JitterQueue, combo/laptop codec buffer heuristics & glitchless pacer crossfades
+│   │   ├── routing_plan.rs       # Pure WASAPI capture deduplication, loopback exclusion & dual-output routing plans
 │   │   ├── elgato.rs             # Elgato Wave Link / Wave hardware endpoint classification
-│   │   ├── mixer_engine.rs       # Zero-alloc 5-bus + 8-Custom-Mix AudioMixerEngine (solo, audition, dual-out, FFT, limiters)
+│   │   ├── mixer_engine.rs       # Zero-alloc 5-bus + 8-Custom-Mix AudioMixerEngine (0ms mic sidechain ducking, solo, audition, dual-out, FFT, limiters)
 │   │   ├── extras.rs             # Shared backend extras (PluginRack + Soundboard engine attachment)
 │   │   ├── soundboard.rs         # 6 built-in synths + WAV file soundboard & recording playback/management
 │   │   ├── recorder.rs           # Lock-free rtrb 16/24/32-bit float WAV Tape Recorder (.audtato-data/recordings/)
 │   │   ├── mock.rs               # Deterministic MockAudioBackend for headless runs & automated tests
-│   │   └── wasapi_backend.rs     # Multi-device/per-app WASAPI capture (20 ms JitterQueue) + dual/multi-output render + change-gated metering
+│   │   └── wasapi_backend.rs     # Multi-device/per-app WASAPI capture (adaptive JitterQueue, 60 ms capture ring) + dual/multi-output render + change-gated metering
 │   ├── system/
 │   │   ├── mod.rs                # Windows desktop integration exports
 │   │   ├── app_icons.rs          # Real Win32 .exe icon extraction & 32x32 BGRA downsampling
@@ -124,7 +130,7 @@ AudTato/
 │       └── overlays/             # Modal and floating layers
 │           ├── apps_modal.rs     # Priority-3 per-app volume/mute modal for Potato Virtual strips (Reset 100%, Unmute All, icons)
 │           ├── help_guide.rs     # ? / F1 Guide: feature cards + keyboard map
-│           ├── onboarding.rs     # 4-step Setup Wizard (Wave Link / Voicemeeter / Fresh, Dual-Output, Audiophile Mode, XLR Ch 1)
+│           ├── onboarding.rs     # 4-step Setup Wizard (Wave Link / Voicemeeter / Fresh, Dual-Output, Audiophile Mode, universal mic mode)
 │           ├── fx_sheet.rs       # Floating Sound FX sheet (Voice Presets, Easy FX / Advanced DSP, 2D Intellipan)
 │           ├── popovers.rs       # Anchored dropdowns, Support popover, smart hardware/app tabbed source pickers & Sonner-style toasts
 │           ├── support_banner.rs # Non-blocking 3-launch GitHub Sponsors + Ko-fi + version support card
@@ -152,8 +158,8 @@ All domain contracts live under `src/domain/` and derive `Serialize`/`Deserializ
   - `DefaultSystemLoopback` (Windows exclude-self process loopback — avoids monitor feedback loops)
   - `InputDevice { device_id }` / `LoopbackDevice { device_id }` (explicit WASAPI endpoint)
   - `Application { process_name, pid, isolated_device_id, isolated_device_name }` (per-app Windows `PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE` with Wave Link-style `AudioPolicyConfig` virtual-sink auto-isolation & live PID re-resolution)
-- `ChannelState`: Identity/layout (`id`, `name`, `kind`, `order`, `color_accent`, `source`, `input_device_id`, `input_mode` — `Mic` defaults to `MonoLeft` for Focusrite/XLR Ch 1, `hidden`), independent dual-bus levels (`monitor_gain_db`/`stream_gain_db`), routing flags (`monitor_muted`, `stream_muted`, `linked_faders`, `solo`, `mono`, 5-bus `bus_routes`: `a1`/`a2`/`a3`/`b1`/`b2`, per-mix `custom_sends`), `dsp_chain`, `intellipan`, `simple_fx`, and ordered `plugins: Vec<PluginSlotState>`. Echo-safe defaults keep `System` and `Mic` unrouted from `A1`.
-- **Single-Interface Duplicate/Echo Guards & Auto-Separate Apps**: Domain and WASAPI capture deduplication blocks or suppresses repeated audio when a single playback interface/driver is assigned across multiple channels or overlaps an active output; un-isolated per-app sources route echo-safely (`B1`/Stream without `A1` speaker doubling) alongside a `System` overlap guard, inline diagnostic banners with 1-click **Fix Overlap** (`GET /api/v1/diagnostics/routing`), and **Auto-Separate Running Apps** (`POST /api/v1/channels/auto-separate`, plus opt-in `auto_separate_apps_on_launch`).
+- `ChannelState`: Identity/layout (`id`, `name`, `kind`, `order`, `color_accent`, `source`, `input_device_id`, `input_mode` — defaults universally to `Stereo` with automatic `MonoLeft` recommendation only on explicit 2-ch XLR audio interfaces via `recommended_mic_input_mode`, `hidden`), independent dual-bus levels (`monitor_gain_db`/`stream_gain_db`), routing flags (`monitor_muted`, `stream_muted`, `linked_faders`, `solo`, `mono`, 5-bus `bus_routes`: `a1`/`a2`/`a3`/`b1`/`b2`, per-mix `custom_sends`), `dsp_chain`, `intellipan`, `simple_fx`, and ordered `plugins: Vec<PluginSlotState>`. Echo-safe defaults keep `System` and `Mic` unrouted from `A1`.
+- **Single-Interface Duplicate/Echo Guards, Discord Stream Safe & Auto-Separate Apps**: Domain and WASAPI capture deduplication blocks or suppresses repeated audio when a single playback interface/driver is assigned across multiple channels or overlaps an active output; un-isolated per-app sources route echo-safely (`B1`/Stream without `A1` speaker doubling) alongside a `System` overlap guard, 1-click **Discord Stream Safe** (`src/domain/routing_guard.rs`, `POST /api/v1/presets/discord-stream-safe`) protecting voice chat channels from `B1`/isolated-game feedback and whole-screen capture voice leaks, inline diagnostic banners with 1-click **Fix Overlap** (`GET /api/v1/diagnostics/routing`), and **Auto-Separate Running Apps** (`POST /api/v1/channels/auto-separate`, plus opt-in `auto_separate_apps_on_launch`).
 - **Linked-Faders & Solo Invariants**: Updating either Monitor or Stream gain with `linked_faders == true` applies the exact delta to the opposite bus (clamped to `[-96.0, +12.0]` dB), preserving offset. `solo == true` isolates the Monitor bus while protecting Stream broadcast output.
 
 ### 2. Multi-Bus Outputs, Dynamic Custom Mixes & Recorder
@@ -167,14 +173,16 @@ All domain contracts live under `src/domain/` and derive `Serialize`/`Deserializ
 
 Each channel executes a fixed-topology, zero-allocation `ChannelDspProcessor` followed by its non-blocking `PluginRack` slots:
 
-1. **RNNoise (`NoiseSuppressor`)**: `nnnoiseless` AI denoiser operating in exact 480-sample frames at 48 kHz (transparent pass-through off 48 kHz).
+1. **RNNoise (`NoiseSuppressor`)**: `nnnoiseless` AI denoiser operating in exact 480-sample frames at 48 kHz and anti-aliased 2:1 resampled framing at 96 kHz.
 2. **Anti-Feedback & Karaoke Shield (`AntiFeedbackProcessor`)**: 85 Hz rumble HPF, 1-frame-causal PBFDAF Acoustic Echo Canceller (`0.0 ms` added mic latency), adaptive 8-notch Feedback Destroyer (`1024-pt` Hann FFT), and zero-latency Hilbert SSB Frequency Shifter (`+4.0 Hz` default).
-3. **HPF + 8-Band Parametric EQ (`EqConfig`, `EQ_BAND_COUNT = 8`)**: Dedicated rumble HPF + 8 configurable biquad bands (`HighPass`, `LowShelf`, `Peak`, `HighShelf`) sharing exact coefficients with `evaluate_eq_response_db` for the interactive visual EQ graph.
-4. **Split-Band De-Esser (`DeEsser`)**: High-band sibilance detector/attenuator preserving vocal fundamentals.
-5. **2D Intellipan (`Color`/`Position`) & Mono Downmix**: Tone shaping and constant-power stereo placement.
-6. **3D Binaural Spatializer, Crossfeed & 8D Orbit (`SpatialProcessor`)**: Fractional ITD delay lines, far-ear head-shadow ILD + LPF, early room reflections, `<120 Hz` bass mono preservation, audiophile crossfeed, and continuous 360° 8D orbit.
-7. **Noise Gate, Feed-Forward Compressor & Brickwall Peak Limiter**: Full envelope dynamics + gain-reduction telemetry, driven directly or via 5 Voice Presets and 1-knob `comp_amount`/`gate_amount` macros.
-8. **Native VST3 / VST2 / CLAP Rack (`src/plugins/`)**: Non-blocking `try_process()` audio execution with `±4.0` (`+12 dBFS`) NaN/Inf/subnormal output clamping, crash Safe-Boot, plugin-chain import (`src/domain/vst_chain_import.rs`), and a dedicated STA Win32 `HWND` thread for native plugin UIs.
+3. **HPF + 8-Band Parametric EQ (`EqConfig`, `EQ_BAND_COUNT = 8`)**: Dedicated rumble HPF + 8 configurable biquad bands (`HighPass`, `LowShelf`, `Peak`, `HighShelf`, including `FpsFootsteps`) sharing exact coefficients with `evaluate_eq_response_db` for the interactive visual EQ graph.
+4. **Mic Auto-Gain & Voice Enhancer (`AutoGainProcessor`, `VoiceEnhancerProcessor`)**: K-weighted speech leveller with noise-floor freeze plus dynamic plosive pop guard, breath control, chest warmth, and presence stages.
+5. **Split-Band De-Esser (`DeEsser`)**: High-band sibilance detector/attenuator preserving vocal fundamentals.
+6. **2D Intellipan (`Color`/`Position`) & Mono Downmix**: Tone shaping and constant-power stereo placement.
+7. **3D Binaural Spatializer, Crossfeed & 8D Orbit (`SpatialProcessor`)**: Fractional ITD delay lines, far-ear head-shadow ILD + LPF, early room reflections, `<120 Hz` bass mono preservation, audiophile crossfeed, and continuous 360° 8D orbit.
+8. **Audio Enhancer (`AudioEnhancerProcessor`)**: 5 profiles (`Warm Bass`, `Music Clarity`, `Cinema Wide`, `Night Mode`, `FPS Footsteps`) combining bass punch, harmonic clarity exciter, `<120 Hz` bass-mono M/S widener, and night loudness levelling.
+9. **Noise Gate, Soft-Knee Compressor, Brickwall Peak Limiter & 0 ms Mic Sidechain Auto-Ducking**: Full envelope dynamics (Schmitt hysteresis + 120 Hz sidechain-HPF gate, quadratic soft-knee compressor, 2-pass zero-latency mic-to-channel auto-ducking in `MixerEngine`), driven directly or via 7 Voice Presets and 1-knob `comp_amount`/`gate_amount` macros.
+10. **Native VST3 / VST2 / CLAP Rack (`src/plugins/`)**: Non-blocking `try_process()` audio execution with `±4.0` (`+12 dBFS`) NaN/Inf/subnormal output clamping, crash Safe-Boot, plugin-chain import (`src/domain/vst_chain_import.rs`), and a dedicated STA Win32 `HWND` thread for native plugin UIs.
 
 ### 4. Edge Validation Invariants (`src/domain/validation.rs`)
 
@@ -191,7 +199,7 @@ Bound locally by default (`127.0.0.1:1824`, configurable via `AUDTATO_BIND_ADDR`
 
 - Core & discovery: `GET /health`, `GET /api/v1/state`, `GET /api/v1/devices`, `GET /api/v1/apps`, `GET /api/v1/sessions`, `PATCH /api/v1/sessions/volume`, `PATCH /api/v1/sessions/mute`, `GET /api/v1/diagnostics/routing`
 - Channels & sources: `GET/POST /api/v1/channels`, `POST /api/v1/channels/from-app`, `POST /api/v1/channels/auto-separate`, `POST /api/v1/channels/reorder`, `GET/PATCH/DELETE /api/v1/channels/{id}`, `PUT /api/v1/channels/{id}/source`, `PUT /api/v1/channels/{id}/dsp`, `PUT /api/v1/channels/{id}/spatial`, `PUT /api/v1/channels/{id}/anti-feedback`, `POST /api/v1/channels/{id}/preset`, `PUT /api/v1/channels/{id}/mixes/{mix_id}`
-- Mixes, buses & presets: `GET/POST /api/v1/mixes`, `PATCH/DELETE /api/v1/mixes/{id}`, `PATCH /api/v1/buses/{bus}`, `PUT /api/v1/master/audition`, `PUT /api/v1/master/dual-output`, `POST /api/v1/presets/voicemeeter-potato`, `PUT /api/v1/engine/config`
+- Mixes, buses & presets: `GET/POST /api/v1/mixes`, `PATCH/DELETE /api/v1/mixes/{id}`, `PATCH /api/v1/buses/{bus}`, `PUT /api/v1/master/audition`, `PUT /api/v1/master/dual-output`, `POST /api/v1/presets/voicemeeter-potato`, `POST /api/v1/presets/discord-stream-safe`, `PUT /api/v1/engine/config`
 - Plugins: `GET /api/v1/plugins`, `POST /api/v1/plugins/scan`, `POST /api/v1/channels/{id}/plugins`, `PATCH/DELETE /api/v1/channels/{id}/plugins/{slot_id}`, `POST /api/v1/channels/{id}/plugins/{slot_id}/editor`
 - Soundboard & Recorder: `GET /api/v1/soundboard/pads`, `POST /api/v1/soundboard/trigger/{id}`, `POST /api/v1/soundboard/stop`, `GET /api/v1/recorder`, `POST /api/v1/recorder/start`, `POST /api/v1/recorder/stop`, `GET /api/v1/recorder/files`, `DELETE /api/v1/recorder/files/{name}`, `POST /api/v1/recorder/play`
 - Profiles & WebSocket: `GET/POST /api/v1/profiles`, `PUT/DELETE /api/v1/profiles/{name}`, `POST /api/v1/profiles/{name}/activate`, `GET /api/v1/ws`

@@ -125,6 +125,10 @@ pub fn build_router(service: Arc<MixerService>) -> Router {
             post(routes::apply_voicemeeter_potato_preset),
         )
         .route(
+            "/api/v1/presets/discord-stream-safe",
+            post(routes::set_discord_stream_safe),
+        )
+        .route(
             "/api/v1/diagnostics/routing",
             get(routes::routing_diagnostics),
         )

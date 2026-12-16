@@ -156,7 +156,24 @@ pub struct PlayRecordingRequest {
     pub file_name: String,
 }
 
-/// Body of the `POST /api/v1/profiles` alias (save current state by name).
+/// Body of `POST /api/v1/presets/discord-stream-safe` (defaults to `enabled: true` when empty).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscordStreamSafeRequest {
+    #[serde(default = "default_true_flag")]
+    pub enabled: bool,
+}
+
+impl Default for DiscordStreamSafeRequest {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
+}
+
+const fn default_true_flag() -> bool {
+    true
+}
+
+/// Body of `POST /api/v1/profiles` alias (save current state by name).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SaveProfileRequest {
     pub name: String,

@@ -35,6 +35,10 @@ pub const MIN_GATE_HOLD_MS: f32 = 0.0;
 pub const MAX_GATE_HOLD_MS: f32 = 2_000.0;
 pub const MIN_GATE_RELEASE_MS: f32 = 5.0;
 pub const MAX_GATE_RELEASE_MS: f32 = 2_000.0;
+pub const MIN_GATE_HYSTERESIS_DB: f32 = 0.0;
+pub const MAX_GATE_HYSTERESIS_DB: f32 = 18.0;
+pub const MIN_GATE_RANGE_DB: f32 = -80.0;
+pub const MAX_GATE_RANGE_DB: f32 = 0.0;
 
 pub const MIN_COMP_THRESHOLD_DB: f32 = -60.0;
 pub const MAX_COMP_THRESHOLD_DB: f32 = 0.0;
@@ -46,6 +50,24 @@ pub const MIN_COMP_RELEASE_MS: f32 = 5.0;
 pub const MAX_COMP_RELEASE_MS: f32 = 2_000.0;
 pub const MIN_COMP_MAKEUP_DB: f32 = 0.0;
 pub const MAX_COMP_MAKEUP_DB: f32 = 24.0;
+pub const MIN_COMP_KNEE_DB: f32 = 0.0;
+pub const MAX_COMP_KNEE_DB: f32 = 24.0;
+
+pub const MIN_AGC_TARGET_LUFS: f32 = -30.0;
+pub const MAX_AGC_TARGET_LUFS: f32 = -6.0;
+pub const MAX_AGC_BOOST_DB: f32 = 30.0;
+pub const MAX_AGC_CUT_DB: f32 = 24.0;
+pub const MIN_AGC_FLOOR_DB: f32 = -80.0;
+pub const MAX_AGC_FLOOR_DB: f32 = -25.0;
+
+pub const MIN_DUCK_DEPTH_DB: f32 = 1.0;
+pub const MAX_DUCK_DEPTH_DB: f32 = 24.0;
+pub const MIN_DUCK_THRESHOLD_DB: f32 = -60.0;
+pub const MAX_DUCK_THRESHOLD_DB: f32 = -6.0;
+pub const MIN_DUCK_ATTACK_MS: f32 = 2.0;
+pub const MAX_DUCK_ATTACK_MS: f32 = 100.0;
+pub const MIN_DUCK_RELEASE_MS: f32 = 40.0;
+pub const MAX_DUCK_RELEASE_MS: f32 = 2_000.0;
 
 pub const MIN_LIMITER_CEILING_DB: f32 = -24.0;
 pub const MAX_LIMITER_CEILING_DB: f32 = 0.0;
@@ -497,8 +519,9 @@ impl<'de> Deserialize<'de> for IntellipanConfig {
 
 /// Per-channel input extraction applied before Intellipan and DSP.
 ///
-/// `MonoLeft` mirrors Ch 0 (XLR mic on 2-ch USB interfaces like Focusrite Scarlett Solo)
-/// to L+R so an unplugged Ch 1 Hi-Z instrument jack never injects hum or static.
+/// `Stereo` is the universal default for laptop mics, IEM inline mics, USB mics, and headsets.
+/// `MonoLeft` / `MonoRight` isolates a single preamp channel on 2-channel XLR audio interfaces
+/// so an unplugged second input never injects hum or noise.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InputChannelMode {
@@ -507,6 +530,44 @@ pub enum InputChannelMode {
     MonoLeft,
     MonoRight,
     MonoSum,
+}
+
+/// Recommends an input extraction mode for a microphone device without assuming every user
+/// owns a 2-channel XLR interface: returns `MonoLeft` only for multi-channel XLR interfaces,
+/// and `Stereo` for USB mics, headsets, IEM inline mics, and laptop microphones.
+pub fn recommended_mic_input_mode(device_name: Option<&str>, channels: u16) -> InputChannelMode {
+    if channels < 2 {
+        return InputChannelMode::Stereo;
+    }
+    let Some(lower) = device_name.map(|n| n.trim().to_ascii_lowercase()) else {
+        return InputChannelMode::Stereo;
+    };
+    const TWO_CH_XLR_HINTS: &[&str] = &[
+        "focusrite",
+        "scarlett",
+        "presonus",
+        "audiobox",
+        "steinberg",
+        "behringer",
+        "umc",
+        "audient",
+        "motu",
+        "ssl 2",
+        "volt",
+        "minifuse",
+        "mackie",
+        "m-audio",
+        "komplete audio",
+        "goxlr",
+        "wave xlr",
+        "analogue 1 + 2",
+        "analog 1 + 2",
+    ];
+    if TWO_CH_XLR_HINTS.iter().any(|k| lower.contains(k)) {
+        InputChannelMode::MonoLeft
+    } else {
+        InputChannelMode::Stereo
+    }
 }
 
 /// One-click voice chain presets.
@@ -519,7 +580,34 @@ pub enum VoicePreset {
     PodcastWarm,
     CrispClear,
     QuietRoom,
+    StudioAutoLevel,
+    GamingComms,
     Custom,
+}
+
+impl VoicePreset {
+    pub const ALL: [VoicePreset; 7] = [
+        VoicePreset::Natural,
+        VoicePreset::Broadcast,
+        VoicePreset::PodcastWarm,
+        VoicePreset::CrispClear,
+        VoicePreset::QuietRoom,
+        VoicePreset::StudioAutoLevel,
+        VoicePreset::GamingComms,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            VoicePreset::Natural => "Natural",
+            VoicePreset::Broadcast => "Broadcast",
+            VoicePreset::PodcastWarm => "Podcast Warm",
+            VoicePreset::CrispClear => "Crisp Clear",
+            VoicePreset::QuietRoom => "Quiet Room",
+            VoicePreset::StudioAutoLevel => "Studio Auto-Level",
+            VoicePreset::GamingComms => "Gaming Comms",
+            VoicePreset::Custom => "Custom",
+        }
+    }
 }
 
 /// Simple voice FX macros: preset label + 1-knob Comp and Gate amounts in `[0.0, 1.0]`.
@@ -657,16 +745,18 @@ pub enum EqPreset {
     BassBoost,
     DeHarsh,
     Podcast,
+    FpsFootsteps,
 }
 
 impl EqPreset {
-    pub const ALL: [EqPreset; 6] = [
+    pub const ALL: [EqPreset; 7] = [
         EqPreset::Flat,
         EqPreset::VoiceClarity,
         EqPreset::BroadcastWarmth,
         EqPreset::BassBoost,
         EqPreset::DeHarsh,
         EqPreset::Podcast,
+        EqPreset::FpsFootsteps,
     ];
 
     /// Per-band gains (dB) for the default 8-band layout, plus HPF enable.
@@ -678,6 +768,7 @@ impl EqPreset {
             EqPreset::BassBoost => ([6.0, 3.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], false),
             EqPreset::DeHarsh => ([0.0, 0.0, 0.0, 0.0, -1.5, -3.5, -4.0, -2.0], false),
             EqPreset::Podcast => ([1.5, 1.0, -3.0, -1.0, 1.0, 2.5, 1.0, 0.0], true),
+            EqPreset::FpsFootsteps => ([-3.5, -2.0, -1.0, 0.5, 4.5, 4.0, 2.0, 0.0], true),
         }
     }
 
@@ -704,6 +795,23 @@ pub struct NoiseGateConfig {
     pub attack_ms: f32,
     pub hold_ms: f32,
     pub release_ms: f32,
+    /// Open-minus-close threshold hysteresis width in dB (`[0.0, 18.0]`).
+    #[serde(default = "default_gate_hysteresis")]
+    pub hysteresis_db: f32,
+    /// Maximum attenuation depth when closed (`[-80.0, 0.0]` dB; `-60` = deep cut, `-14` = smooth expander).
+    #[serde(default = "default_gate_range")]
+    pub range_db: f32,
+    /// Applies a ~120 Hz sidechain high-pass filter to the detector so desk bumps do not chatter the gate.
+    #[serde(default = "default_true")]
+    pub sidechain_hpf: bool,
+}
+
+const fn default_gate_hysteresis() -> f32 {
+    4.0
+}
+
+const fn default_gate_range() -> f32 {
+    -60.0
 }
 
 impl Default for NoiseGateConfig {
@@ -714,6 +822,9 @@ impl Default for NoiseGateConfig {
             attack_ms: 5.0,
             hold_ms: 50.0,
             release_ms: 120.0,
+            hysteresis_db: default_gate_hysteresis(),
+            range_db: default_gate_range(),
+            sidechain_hpf: true,
         }
     }
 }
@@ -727,6 +838,13 @@ pub struct CompressorConfig {
     pub attack_ms: f32,
     pub release_ms: f32,
     pub makeup_gain_db: f32,
+    /// Soft-knee transition width in dB (`0.0` = hard knee, `[0.0, 24.0]`).
+    #[serde(default = "default_comp_knee")]
+    pub knee_db: f32,
+}
+
+const fn default_comp_knee() -> f32 {
+    6.0
 }
 
 impl Default for CompressorConfig {
@@ -738,8 +856,211 @@ impl Default for CompressorConfig {
             attack_ms: 10.0,
             release_ms: 100.0,
             makeup_gain_db: 0.0,
+            knee_db: default_comp_knee(),
         }
     }
+}
+
+/// Speech-aware microphone Auto-Gain (AGC) leveller with noise-floor freeze.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AutoGainConfig {
+    pub enabled: bool,
+    /// Target speech loudness in LUFS (`[-30.0, -6.0]`, default `-18.0`).
+    pub target_lufs: f32,
+    /// Maximum automatic boost applied to quiet speech in dB (`[0.0, 30.0]`).
+    pub max_boost_db: f32,
+    /// Maximum automatic attenuation on loud shouting in dB (`[0.0, 24.0]`).
+    pub max_cut_db: f32,
+    /// Below this detector RMS (dBFS), AGC holds steady instead of boosting background fan hiss.
+    pub noise_floor_db: f32,
+    /// Adaptation responsiveness in `[0.0, 1.0]` (`0.0` slow broadcast leveller .. `1.0` snappy gaming comms).
+    pub speed: f32,
+}
+
+impl Default for AutoGainConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            target_lufs: -18.0,
+            max_boost_db: 18.0,
+            max_cut_db: 12.0,
+            noise_floor_db: -52.0,
+            speed: 0.5,
+        }
+    }
+}
+
+/// One-click playback/gaming audio enhancement profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioEnhancerPreset {
+    #[default]
+    Off,
+    WarmBass,
+    MusicClarity,
+    CinemaWide,
+    NightMode,
+    FpsFootsteps,
+    Custom,
+}
+
+impl AudioEnhancerPreset {
+    pub const ALL: [AudioEnhancerPreset; 6] = [
+        AudioEnhancerPreset::Off,
+        AudioEnhancerPreset::WarmBass,
+        AudioEnhancerPreset::MusicClarity,
+        AudioEnhancerPreset::CinemaWide,
+        AudioEnhancerPreset::NightMode,
+        AudioEnhancerPreset::FpsFootsteps,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            AudioEnhancerPreset::Off => "Off",
+            AudioEnhancerPreset::WarmBass => "Warm Bass",
+            AudioEnhancerPreset::MusicClarity => "Music Clarity",
+            AudioEnhancerPreset::CinemaWide => "Cinema Wide",
+            AudioEnhancerPreset::NightMode => "Night Mode",
+            AudioEnhancerPreset::FpsFootsteps => "FPS Footsteps",
+            AudioEnhancerPreset::Custom => "Custom",
+        }
+    }
+
+    pub const fn to_config(self) -> AudioEnhancerConfig {
+        match self {
+            AudioEnhancerPreset::Off => AudioEnhancerConfig {
+                enabled: false,
+                preset: AudioEnhancerPreset::Off,
+                bass_boost: 0.0,
+                clarity: 0.0,
+                stereo_width: 1.0,
+                loudness_mode: 0.0,
+                footsteps_boost: 0.0,
+            },
+            AudioEnhancerPreset::WarmBass => AudioEnhancerConfig {
+                enabled: true,
+                preset: AudioEnhancerPreset::WarmBass,
+                bass_boost: 0.65,
+                clarity: 0.2,
+                stereo_width: 1.15,
+                loudness_mode: 0.15,
+                footsteps_boost: 0.0,
+            },
+            AudioEnhancerPreset::MusicClarity => AudioEnhancerConfig {
+                enabled: true,
+                preset: AudioEnhancerPreset::MusicClarity,
+                bass_boost: 0.25,
+                clarity: 0.65,
+                stereo_width: 1.25,
+                loudness_mode: 0.2,
+                footsteps_boost: 0.0,
+            },
+            AudioEnhancerPreset::CinemaWide => AudioEnhancerConfig {
+                enabled: true,
+                preset: AudioEnhancerPreset::CinemaWide,
+                bass_boost: 0.5,
+                clarity: 0.45,
+                stereo_width: 1.55,
+                loudness_mode: 0.3,
+                footsteps_boost: 0.0,
+            },
+            AudioEnhancerPreset::NightMode => AudioEnhancerConfig {
+                enabled: true,
+                preset: AudioEnhancerPreset::NightMode,
+                bass_boost: 0.15,
+                clarity: 0.35,
+                stereo_width: 1.05,
+                loudness_mode: 0.85,
+                footsteps_boost: 0.0,
+            },
+            AudioEnhancerPreset::FpsFootsteps => AudioEnhancerConfig {
+                enabled: true,
+                preset: AudioEnhancerPreset::FpsFootsteps,
+                bass_boost: 0.0,
+                clarity: 0.4,
+                stereo_width: 1.2,
+                loudness_mode: 0.25,
+                footsteps_boost: 0.8,
+            },
+            AudioEnhancerPreset::Custom => AudioEnhancerConfig {
+                enabled: true,
+                preset: AudioEnhancerPreset::Custom,
+                bass_boost: 0.3,
+                clarity: 0.3,
+                stereo_width: 1.15,
+                loudness_mode: 0.0,
+                footsteps_boost: 0.0,
+            },
+        }
+    }
+}
+
+/// Playback / gaming audio enhancer stage: Bass Boost, Clarity Exciter, FPS Footsteps,
+/// Stereo Widener with `< 120 Hz` bass mono anchor, and Loudness / Night Mode.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AudioEnhancerConfig {
+    pub enabled: bool,
+    pub preset: AudioEnhancerPreset,
+    /// Low-end punch & sub-harmonic weight in `[0.0, 1.0]`.
+    pub bass_boost: f32,
+    /// High-frequency sparkle & transient clarity in `[0.0, 1.0]`.
+    pub clarity: f32,
+    /// M/S stereo width above `120 Hz` in `[0.0, 2.0]` (`1.0` = neutral).
+    pub stereo_width: f32,
+    /// Upward night-listening levelling & explosion peak control in `[0.0, 1.0]`.
+    pub loudness_mode: f32,
+    /// Competitive game footsteps cue lift (`2–5 kHz`) + sub-rumble trim in `[0.0, 1.0]`.
+    pub footsteps_boost: f32,
+}
+
+impl Default for AudioEnhancerConfig {
+    fn default() -> Self {
+        AudioEnhancerPreset::Off.to_config()
+    }
+}
+
+/// Zero-latency channel auto-ducking triggered by active Microphone channels (`ChannelKind::Mic`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SidechainDuckConfig {
+    pub enabled: bool,
+    /// Attenuation depth in dB when mic speech crosses `threshold_db` (`[1.0, 24.0]`).
+    pub depth_db: f32,
+    /// Mic trigger threshold in dBFS (`[-60.0, -6.0]`).
+    pub threshold_db: f32,
+    /// Duck attack time constant in milliseconds (`[2.0, 100.0]`).
+    pub attack_ms: f32,
+    /// Duck recovery time constant in milliseconds (`[40.0, 2000.0]`).
+    pub release_ms: f32,
+}
+
+impl Default for SidechainDuckConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            depth_db: 8.0,
+            threshold_db: -32.0,
+            attack_ms: 15.0,
+            release_ms: 250.0,
+        }
+    }
+}
+
+/// Broadcast microphone enhancement stage: plosive pop reducer, breath control, warmth & presence.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VoiceEnhancerConfig {
+    pub enabled: bool,
+    /// Dynamic sub-160 Hz P/B pop suppression in `[0.0, 1.0]`.
+    pub plosive_reduction: f32,
+    /// Gentle high-band unvoiced inhale breath reduction in `[0.0, 1.0]`.
+    pub breath_control: f32,
+    /// Low-mid body/chest warmth (~200 Hz) in `[0.0, 1.0]`.
+    pub warmth: f32,
+    /// Upper-mid vocal clarity & air (~4 kHz) in `[0.0, 1.0]`.
+    pub presence: f32,
 }
 
 /// Brickwall peak limiter stage configuration.
@@ -997,6 +1318,14 @@ pub struct DspChainConfig {
     pub spatial: SpatialConfig,
     #[serde(default)]
     pub anti_feedback: AntiFeedbackConfig,
+    #[serde(default)]
+    pub auto_gain: AutoGainConfig,
+    #[serde(default)]
+    pub voice_enhancer: VoiceEnhancerConfig,
+    #[serde(default)]
+    pub audio_enhancer: AudioEnhancerConfig,
+    #[serde(default)]
+    pub sidechain_duck: SidechainDuckConfig,
 }
 
 /// Where a channel strip pulls live audio from.
@@ -1323,11 +1652,7 @@ impl ChannelState {
             .color_accent
             .unwrap_or_else(|| config.kind.default_accent_hex().to_owned());
         let input_device_id = config.input_device_id.filter(|id| !id.trim().is_empty());
-        let input_mode = if config.kind == ChannelKind::Mic {
-            InputChannelMode::MonoLeft
-        } else {
-            InputChannelMode::Stereo
-        };
+        let input_mode = InputChannelMode::Stereo;
         let mut state = Self {
             id: ChannelId::new(),
             name: config.name.trim().to_owned(),
@@ -1601,6 +1926,11 @@ pub struct MasterBusState {
     pub hide_stream_mix: bool,
     #[serde(default)]
     pub voicemeeter_mode: bool,
+    /// When enabled, protects Discord calls and game streams against mic/voice feedback
+    /// and hides Discord voices during whole-screen captures (prefers Exclusive Monitor when
+    /// available, or keeps Discord on direct passthrough on Shared-only headsets).
+    #[serde(default)]
+    pub discord_stream_safe: bool,
 }
 
 impl Default for MasterBusState {
@@ -1621,6 +1951,7 @@ impl Default for MasterBusState {
             hide_monitor_mix: false,
             hide_stream_mix: false,
             voicemeeter_mode: false,
+            discord_stream_safe: false,
         }
     }
 }
@@ -1920,10 +2251,15 @@ pub struct AudioDeviceInfo {
 
 /// Real-time audio engine stream parameters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AudioEngineConfig {
     pub sample_rate: u32,
     pub buffer_frames: u32,
     pub exclusive_mode: bool,
+    /// Uses triple-period shared buffering & wider adaptive jitter cushions for laptop codecs
+    /// (Realtek/AMD ACP) and TRRS inline-mic IEMs.
+    #[serde(default)]
+    pub safe_buffer_mode: bool,
 }
 
 impl Default for AudioEngineConfig {
@@ -1932,6 +2268,7 @@ impl Default for AudioEngineConfig {
             sample_rate: DEFAULT_SAMPLE_RATE,
             buffer_frames: DEFAULT_BUFFER_FRAMES,
             exclusive_mode: false,
+            safe_buffer_mode: false,
         }
     }
 }
@@ -1964,6 +2301,10 @@ pub struct MeterReading {
     pub clipping: bool,
     pub gate_open: bool,
     pub comp_gain_reduction_db: f32,
+    #[serde(default)]
+    pub agc_gain_db: f32,
+    #[serde(default)]
+    pub duck_gain_reduction_db: f32,
 }
 
 impl Default for MeterReading {
@@ -1976,6 +2317,8 @@ impl Default for MeterReading {
             clipping: false,
             gate_open: false,
             comp_gain_reduction_db: 0.0,
+            agc_gain_db: 0.0,
+            duck_gain_reduction_db: 0.0,
         }
     }
 }
@@ -2084,6 +2427,25 @@ pub struct RoutingDiagnostics {
     pub system_overlap_warning: bool,
     pub duplicate_loopback_channels: Vec<ChannelId>,
     pub output_loopback_conflicts: Vec<ChannelId>,
+    #[serde(default)]
+    pub discord_feedback_risk: bool,
+    #[serde(default)]
+    pub discord_screenshare_voice_leak_risk: bool,
+    #[serde(default)]
+    pub discord_stream_safe_active: bool,
+    #[serde(default)]
+    pub primary_exclusive_active: bool,
+}
+
+/// Summary returned by the one-click Discord Stream Safe routing helper.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct DiscordStreamSafeSummary {
+    pub enabled: bool,
+    pub exclusive_monitor_active: bool,
+    pub direct_discord_passthrough: bool,
+    pub voice_channels_protected: usize,
+    pub system_overlap_resolved: bool,
+    pub notes: Vec<String>,
 }
 
 /// Result summary of one-click `auto_separate_apps`.
@@ -2468,4 +2830,38 @@ pub enum MixerEvent {
         revision: u64,
         name: String,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recommended_mic_input_mode_defaults_to_stereo_for_general_users() {
+        assert_eq!(
+            recommended_mic_input_mode(Some("Microphone Array (AMD Audio Device)"), 2),
+            InputChannelMode::Stereo
+        );
+        assert_eq!(
+            recommended_mic_input_mode(Some("Headset Microphone (HyperX Cloud II)"), 1),
+            InputChannelMode::Stereo
+        );
+        assert_eq!(
+            recommended_mic_input_mode(Some("Microphone (Elgato Wave:3)"), 2),
+            InputChannelMode::Stereo
+        );
+        assert_eq!(
+            recommended_mic_input_mode(Some("Analogue 1 + 2 (Focusrite USB Audio)"), 2),
+            InputChannelMode::MonoLeft
+        );
+        assert_eq!(
+            recommended_mic_input_mode(Some("PreSonus AudioBox USB 96"), 2),
+            InputChannelMode::MonoLeft
+        );
+        // Even an XLR interface with 1 reported channel stays Stereo (nothing to split).
+        assert_eq!(
+            recommended_mic_input_mode(Some("Focusrite USB Audio"), 1),
+            InputChannelMode::Stereo
+        );
+    }
 }

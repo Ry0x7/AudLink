@@ -220,7 +220,7 @@ async fn duplicate_loopback_guards_bus_detach_and_unisolated_app_echo_safety() {
     assert_eq!(status, StatusCode::BAD_REQUEST, "{feedback}");
     assert_eq!(feedback["error"]["field"], "source");
 
-    // Binding an un-isolated app turns OFF A1 (echo-safe) and keeps B1 ON.
+    // Binding Discord stays echo-safe (both A1 Monitor and B1 Stream OFF so peer voices never echo).
     let (status, bound) = call(
         &router,
         Method::PUT,
@@ -230,5 +230,16 @@ async fn duplicate_loopback_guards_bus_detach_and_unisolated_app_echo_safety() {
     .await;
     assert_eq!(status, StatusCode::OK, "{bound}");
     assert_eq!(bound["route_to_monitor"], false);
-    assert_eq!(bound["route_to_stream"], true);
+    assert_eq!(bound["route_to_stream"], false);
+
+    // Binding a non-voice app (Spotify) keeps A1 OFF (un-isolated) and B1 ON.
+    let (_s, game_ch) = call(
+        &router,
+        Method::POST,
+        "/api/v1/channels",
+        Some(r#"{"name":"MusicApp","kind":"music","source":{"type":"application","process_name":"Spotify.exe"}}"#),
+    )
+    .await;
+    assert_eq!(game_ch["route_to_monitor"], false);
+    assert_eq!(game_ch["route_to_stream"], true);
 }

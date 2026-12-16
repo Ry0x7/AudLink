@@ -40,6 +40,7 @@ use crate::ui::state::{clamp_scroll_y, set_scroll_x, shift_scroll_x, MixerView};
 
 const COL0_W: f32 = 340.0;
 const MIN_MIX_W: f32 = 220.0;
+const MAX_MATRIX_VIEWPORT_W: f32 = 1920.0;
 const PLUS_W: f32 = 52.0;
 const OUTER_PAD_X: f32 = 56.0;
 const HEADER_H: f32 = 84.0;
@@ -57,7 +58,8 @@ pub(crate) fn matrix_mix_col_width(
         return MIN_MIX_W;
     }
     let count = mix_count.max(1);
-    let avail_w = (viewport_width_px - sidebar_width_px - OUTER_PAD_X).max(0.0);
+    let avail_w =
+        (viewport_width_px.min(MAX_MATRIX_VIEWPORT_W) - sidebar_width_px - OUTER_PAD_X).max(0.0);
     let gaps = (count + 1) as f32 * GAP;
     (((avail_w - COL0_W - PLUS_W - gaps) / count as f32).floor()).max(MIN_MIX_W)
 }
@@ -339,7 +341,7 @@ impl MixerView {
             .collect();
         let outputs = self.devices_in(AudioDirection::Output);
 
-        let viewport_w = f32::from(window.viewport_size().width);
+        let viewport_w = f32::from(window.viewport_size().width).min(MAX_MATRIX_VIEWPORT_W);
         let sidebar_w = self.sidebar_width(window);
         let mix_col_w = matrix_mix_col_width(viewport_w, sidebar_w, columns.len());
         let avail_mixes_w = (viewport_w - sidebar_w - OUTER_PAD_X - COL0_W - GAP).max(0.0);
@@ -570,6 +572,8 @@ impl MixerView {
             .flex_1()
             .min_h(px(0.0))
             .w_full()
+            .max_w(px(MAX_MATRIX_VIEWPORT_W))
+            .mx_auto()
             .flex()
             .flex_col()
             .child(self.render_matrix_top_bar(&p, cx))
@@ -1711,5 +1715,16 @@ mod tests {
         assert_eq!(pinned_header_offset_x(f32::NEG_INFINITY, 400.0), 0.0);
         assert_eq!(pinned_header_offset_x(-100.0, f32::NAN), 0.0);
         assert_eq!(pinned_header_offset_x(-100.0, f32::INFINITY), 0.0);
+    }
+
+    #[test]
+    fn matrix_mix_col_width_stays_clamped_across_1280_1920_and_2560() {
+        let w_1280 = matrix_mix_col_width(1280.0, 56.0, 2);
+        let w_1920 = matrix_mix_col_width(1920.0, 224.0, 2);
+        let w_2560 = matrix_mix_col_width(2560.0, 224.0, 2);
+        assert_eq!(w_1280, 373.0);
+        assert_eq!(w_1920, 609.0);
+        assert_eq!(w_2560, w_1920);
+        assert_eq!(matrix_mix_col_width(f32::NAN, 224.0, 2), MIN_MIX_W);
     }
 }

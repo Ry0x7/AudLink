@@ -1362,3 +1362,79 @@ async fn endpoint_app_session_routes_list_validate_and_mutate() {
     );
     assert_eq!(bad_mute.json["error"]["code"], "validation_error");
 }
+
+#[tokio::test]
+async fn discord_stream_safe_preset_route_protects_voice_and_toggles() {
+    let service = default_service();
+    let router = build_router(service.clone());
+
+    let state0 = call(router.clone(), Method::GET, "/api/v1/state", None).await;
+    let voice_id = state0.json["channels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["kind"] == "voice_chat")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Bind Discord + force stream routing ON to verify empty-body POST protects it.
+    let bound = call(
+        router.clone(),
+        Method::PATCH,
+        &format!("/api/v1/channels/{voice_id}"),
+        Some(r#"{"source":{"type":"application","process_name":"Discord.exe"},"route_to_monitor":true,"route_to_stream":true}"#),
+    )
+    .await;
+    assert_eq!(bound.status, StatusCode::OK, "{}", bound.text);
+
+    let diag_before = call(
+        router.clone(),
+        Method::GET,
+        "/api/v1/diagnostics/routing",
+        None,
+    )
+    .await;
+    assert_eq!(diag_before.status, StatusCode::OK);
+    assert_eq!(diag_before.json["discord_feedback_risk"], true);
+    assert_eq!(
+        diag_before.json["discord_screenshare_voice_leak_risk"],
+        true
+    );
+
+    let safe_on = call(
+        router.clone(),
+        Method::POST,
+        "/api/v1/presets/discord-stream-safe",
+        None,
+    )
+    .await;
+    assert_eq!(safe_on.status, StatusCode::OK, "{}", safe_on.text);
+    assert_eq!(safe_on.json["enabled"], true);
+    assert_eq!(safe_on.json["direct_discord_passthrough"], true);
+
+    let diag_after = call(
+        router.clone(),
+        Method::GET,
+        "/api/v1/diagnostics/routing",
+        None,
+    )
+    .await;
+    assert_eq!(diag_after.json["discord_feedback_risk"], false);
+    assert_eq!(
+        diag_after.json["discord_screenshare_voice_leak_risk"],
+        false
+    );
+    assert_eq!(diag_after.json["discord_stream_safe_active"], true);
+
+    let safe_off = call(
+        router,
+        Method::POST,
+        "/api/v1/presets/discord-stream-safe",
+        Some(r#"{"enabled":false}"#),
+    )
+    .await;
+    assert_eq!(safe_off.status, StatusCode::OK, "{}", safe_off.text);
+    assert_eq!(safe_off.json["enabled"], false);
+}

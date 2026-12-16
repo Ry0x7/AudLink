@@ -35,7 +35,10 @@ use crate::ui::design::tokens::{RADIUS_CARD, RADIUS_CONTROL, RADIUS_PILL};
 use crate::ui::design::typography::{
     tabular_nums, MONO_FONT_FAMILY, TEXT_BODY, TEXT_CAPTION, TEXT_CONTROL,
 };
-use crate::ui::model::{format_db, format_percent, gain_db_to_ratio, source_display_name};
+use crate::ui::model::{
+    app_volume_scalar_to_slider, app_volume_slider_to_scalar, format_db, format_percent,
+    gain_db_to_ratio, source_display_name,
+};
 use crate::ui::overlays::apps_modal::session_clean_display_name;
 use crate::ui::overlays::popovers::PopoverKind;
 use crate::ui::pages::effects::is_hardware_input_channel;
@@ -1734,6 +1737,7 @@ impl MixerView {
                             .overflow_y_scroll();
                         for (idx, sess) in strip_sessions.into_iter().enumerate() {
                             let cur_vol = sess.volume.clamp(0.0, 1.0);
+                            let ui_pos = app_volume_scalar_to_slider(cur_vol);
                             let muted = sess.muted;
                             let ep_vol = sess.endpoint_id.clone();
                             let proc_vol = sess.process_name.clone();
@@ -1742,7 +1746,7 @@ impl MixerView {
                             let proc_mute = sess.process_name.clone();
                             let pid_mute = sess.pid;
                             let clean_name = session_clean_display_name(sess);
-                            let pct = format!("{}%", (cur_vol * 100.0).round() as u32);
+                            let pct = format!("{}%", (ui_pos * 100.0).round() as u32);
                             let row = div()
                                 .w_full()
                                 .flex()
@@ -1794,7 +1798,7 @@ impl MixerView {
                                                 )
                                                 .into(),
                                             ),
-                                            cur_vol,
+                                            ui_pos,
                                             if muted {
                                                 alpha(p.text_muted, 0.55)
                                             } else {
@@ -1803,10 +1807,10 @@ impl MixerView {
                                             &p,
                                             cx,
                                             move |view, input, cx| {
-                                                let next = match input {
+                                                let next_pos = match input {
                                                     SliderInput::Set(v) => v.clamp(0.0, 1.0),
                                                     SliderInput::Step(d) => {
-                                                        (cur_vol + d * 0.05).clamp(0.0, 1.0)
+                                                        (ui_pos + d * 0.05).clamp(0.0, 1.0)
                                                     }
                                                     SliderInput::Reset => 1.0,
                                                 };
@@ -1814,7 +1818,7 @@ impl MixerView {
                                                     ep_vol.clone(),
                                                     proc_vol.clone(),
                                                     Some(pid_vol),
-                                                    next,
+                                                    app_volume_slider_to_scalar(next_pos),
                                                     cx,
                                                 );
                                             },

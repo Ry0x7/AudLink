@@ -17,10 +17,9 @@ use tokio::sync::watch;
 use uuid::Uuid;
 
 use crate::domain::models::{
-    AudioAppInfo, AudioDeviceInfo, AudioEngineConfig, AudioEngineStatus, AuditionTarget, BananaBus,
-    ChannelId, ChannelKind, DualOutputMode, EndpointAppSession, MasterBusState, MeterReading,
-    MeterSnapshot, MixId, MixKind, MixerState, OutputBus, RecorderStatus, RecordingSource,
-    SoundPad, SpectrumData, WavBitDepth,
+    AudioAppInfo, AudioDeviceInfo, AudioEngineConfig, AudioEngineStatus, BananaBus, ChannelId,
+    ChannelKind, EndpointAppSession, MeterReading, MeterSnapshot, MixerState, OutputBus,
+    RecorderStatus, RecordingSource, SoundPad, SpectrumData, WavBitDepth,
 };
 use crate::domain::ports::AudioBackend;
 use crate::error::{AudTatoError, Result};
@@ -29,9 +28,24 @@ use super::app_discovery;
 use super::app_routing;
 use super::elgato;
 use super::extras::BackendExtras;
+#[cfg(any(windows, test))]
+use super::jitter::{
+    effective_capture_jitter_limits, is_combo_headset_or_laptop_codec, is_low_latency_mic_channel,
+    recommended_shared_render_buffer_hns, secondary_target_padding, JitterQueue, PrimaryCrossfader,
+    SecondaryPacer,
+};
 use super::mixer_engine::AudioMixerEngine;
 use super::mock::MockAudioBackend;
 use super::recorder::RecorderController;
+#[cfg(windows)]
+use super::routing_plan::prefers_exclusive_isolation;
+#[cfg(any(windows, test))]
+use super::routing_plan::{
+    choose_system_loopback_strategy_for_outputs, collect_all_output_device_ids,
+    is_virtual_output_source, rebind_on_outputs_change, resolve_capture_plan_into,
+    resolve_listening_routing_into, secondary_targets, slot_is_unresolved, CaptureDecision,
+    OutputSource, PrimaryFeed, SecondaryFeed, SystemLoopbackStrategy,
+};
 
 fn inactive_snapshot() -> MeterSnapshot {
     MeterSnapshot {
@@ -70,6 +84,8 @@ fn reading_changed(a: &MeterReading, b: &MeterReading) -> bool {
         || db_diff(a.rms_left_db, b.rms_left_db)
         || db_diff(a.rms_right_db, b.rms_right_db)
         || (a.comp_gain_reduction_db - b.comp_gain_reduction_db).abs() >= GR_DB_EPSILON
+        || (a.agc_gain_db - b.agc_gain_db).abs() >= GR_DB_EPSILON
+        || (a.duck_gain_reduction_db - b.duck_gain_reduction_db).abs() >= GR_DB_EPSILON
 }
 
 #[cfg(any(windows, test))]
@@ -106,279 +122,6 @@ fn meters_changed(prev: &MeterSnapshot, next: &MeterSnapshot) -> bool {
             .iter()
             .zip(&next.custom_mix_meters)
             .any(|(p, n)| p.mix_id != n.mix_id || reading_changed(&p.reading, &n.reading))
-}
-
-/// Jitter-buffer pre-fill & click-free fractional ASRC drift controller for asynchronous
-/// USB capture & software loopback clocks.
-#[cfg(any(windows, test))]
-struct JitterQueue {
-    l: std::collections::VecDeque<f32>,
-    r: std::collections::VecDeque<f32>,
-    primed: bool,
-    had_underrun: bool,
-    /// Last popped input sample (coordinate `0.0`); `l[0]/r[0]` sits at coordinate `1.0`.
-    prev_l: f32,
-    prev_r: f32,
-    /// Fractional interpolation offset in `[0.0, 1.0)`. `0.0` emits exact `prev`.
-    phase: f64,
-    /// Exponentially smoothed queue depth so 10 ms capture packet bursts never trigger pitch wobble.
-    avg_len: f32,
-    /// Last emitted output sample (used for smooth underrun decay and click-free fade-in).
-    last_l: f32,
-    last_r: f32,
-    /// Remaining samples in the 32-sample smooth crossfade after recovering from an underrun.
-    fade_in_rem: u16,
-    fade_from_l: f32,
-    fade_from_r: f32,
-}
-
-#[cfg(any(windows, test))]
-impl JitterQueue {
-    fn empty() -> Self {
-        Self {
-            l: std::collections::VecDeque::new(),
-            r: std::collections::VecDeque::new(),
-            primed: false,
-            had_underrun: false,
-            prev_l: 0.0,
-            prev_r: 0.0,
-            phase: 0.0,
-            avg_len: 0.0,
-            last_l: 0.0,
-            last_r: 0.0,
-            fade_in_rem: 0,
-            fade_from_l: 0.0,
-            fade_from_r: 0.0,
-        }
-    }
-
-    #[cfg(test)]
-    fn with_capacity(cap: usize) -> Self {
-        let mut q = Self::empty();
-        q.ensure_capacity(cap);
-        q
-    }
-
-    fn ensure_capacity(&mut self, cap: usize) {
-        if self.l.capacity() < cap {
-            self.l.reserve(cap.saturating_sub(self.l.len()));
-        }
-        if self.r.capacity() < cap {
-            self.r.reserve(cap.saturating_sub(self.r.len()));
-        }
-    }
-
-    fn clear(&mut self) {
-        self.l.clear();
-        self.r.clear();
-        self.primed = false;
-        self.had_underrun = false;
-        self.prev_l = 0.0;
-        self.prev_r = 0.0;
-        self.phase = 0.0;
-        self.avg_len = 0.0;
-        self.last_l = 0.0;
-        self.last_r = 0.0;
-        self.fade_in_rem = 0;
-        self.fade_from_l = 0.0;
-        self.fade_from_r = 0.0;
-    }
-
-    fn release(&mut self) {
-        self.clear();
-        self.l.shrink_to_fit();
-        self.r.shrink_to_fit();
-    }
-
-    #[inline]
-    fn is_settled_silent(&self) -> bool {
-        self.l.is_empty()
-            && self.r.is_empty()
-            && self.last_l == 0.0
-            && self.last_r == 0.0
-            && !self.primed
-            && self.fade_in_rem == 0
-    }
-
-    #[inline]
-    fn decay_step(&mut self) -> (f32, f32) {
-        self.last_l *= 0.94;
-        self.last_r *= 0.94;
-        if self.last_l.abs() < 1e-6 {
-            self.last_l = 0.0;
-        }
-        if self.last_r.abs() < 1e-6 {
-            self.last_r = 0.0;
-        }
-        (self.last_l, self.last_r)
-    }
-
-    /// Pops `dst_l.len()` frames with smooth pre-fill cushion, click-free underrun decay &
-    /// recovery fade-in, continuous fractional ASRC drift control, and 32-sample crossfade
-    /// trim on severe stall overflows.
-    #[cfg(test)]
-    fn pop_into(&mut self, dst_l: &mut [f32], dst_r: &mut [f32], target: usize) {
-        let target = target.max(32);
-        self.pop_into_with_limit(dst_l, dst_r, target, target.saturating_mul(3));
-    }
-
-    /// Configurable-cushion variant used by USB mics, software loopbacks, and low-latency
-    /// karaoke monitoring. Zero raw sample drops: normal clock drift is absorbed via smooth
-    /// fractional linear interpolation (±0.5% max) with a bit-exact unity deadband.
-    fn pop_into_with_limit(
-        &mut self,
-        dst_l: &mut [f32],
-        dst_r: &mut [f32],
-        target: usize,
-        overflow_limit: usize,
-    ) {
-        let n = dst_l.len().min(dst_r.len());
-        if n == 0 {
-            return;
-        }
-        let target = target.max(32);
-        let overflow_limit = overflow_limit.max(target.saturating_add(n.saturating_mul(2)));
-        let mut len = self.l.len().min(self.r.len());
-        if len > overflow_limit {
-            let drop_count = len - target;
-            let xfade = 32usize.min(target).min(drop_count);
-            for k in 0..xfade {
-                let t = k as f32 / xfade as f32;
-                let old_l = self.l[k];
-                let old_r = self.r[k];
-                let new_l = self.l[drop_count + k];
-                let new_r = self.r[drop_count + k];
-                self.l[drop_count + k] = old_l * (1.0 - t) + new_l * t;
-                self.r[drop_count + k] = old_r * (1.0 - t) + new_r * t;
-            }
-            self.l.drain(..drop_count);
-            self.r.drain(..drop_count);
-            len = self.l.len().min(self.r.len());
-            self.avg_len = len as f32;
-            self.phase = 0.0;
-        }
-
-        if !self.primed {
-            if len >= target {
-                self.primed = true;
-                self.avg_len = len as f32;
-                self.phase = 0.0;
-                if self.had_underrun || self.last_l.abs() > 1e-5 || self.last_r.abs() > 1e-5 {
-                    self.fade_in_rem = 32;
-                    self.fade_from_l = self.last_l;
-                    self.fade_from_r = self.last_r;
-                }
-                self.had_underrun = false;
-            } else {
-                for (dl, dr) in dst_l[..n].iter_mut().zip(&mut dst_r[..n]) {
-                    let (l, r) = self.decay_step();
-                    *dl = l;
-                    *dr = r;
-                }
-                return;
-            }
-        }
-
-        // Smooth queue depth so 10 ms loopback packet arrivals do not jitter pitch.
-        self.avg_len = self.avg_len * 0.92 + (len as f32) * 0.08;
-        let deadband = (target / 2).max(n) as f32;
-        let err = self.avg_len - target as f32;
-        let step: f64 = if err > deadband {
-            let excess = f64::from(err - deadband);
-            (1.0 + excess * 0.000_012).clamp(1.000_05, 1.005)
-        } else if err < -deadband {
-            let deficit = f64::from(-deadband - err);
-            (1.0 - deficit * 0.000_012).clamp(0.995, 0.999_95)
-        } else {
-            if self.phase < 1e-4 {
-                self.phase = 0.0;
-            }
-            1.0
-        };
-
-        // Fast bit-exact unity path when clocks match within deadband.
-        if (step - 1.0).abs() < 1e-9 && self.phase == 0.0 && self.fade_in_rem == 0 {
-            for (dl, dr) in dst_l[..n].iter_mut().zip(&mut dst_r[..n]) {
-                match (self.l.pop_front(), self.r.pop_front()) {
-                    (Some(sl), Some(sr)) => {
-                        self.prev_l = sl;
-                        self.prev_r = sr;
-                        self.last_l = sl;
-                        self.last_r = sr;
-                        *dl = sl;
-                        *dr = sr;
-                    }
-                    _ => {
-                        self.primed = false;
-                        self.had_underrun = true;
-                        let (l, r) = self.decay_step();
-                        *dl = l;
-                        *dr = r;
-                    }
-                }
-            }
-            return;
-        }
-
-        // Continuous fractional-interpolation ASRC + smooth recovery fade-in.
-        for (dl, dr) in dst_l[..n].iter_mut().zip(&mut dst_r[..n]) {
-            if !self.primed {
-                let (l, r) = self.decay_step();
-                *dl = l;
-                *dr = r;
-                continue;
-            }
-            let mut underran = false;
-            self.phase += step;
-            while self.phase >= 1.0 {
-                match (self.l.pop_front(), self.r.pop_front()) {
-                    (Some(sl), Some(sr)) => {
-                        self.prev_l = sl;
-                        self.prev_r = sr;
-                        self.phase -= 1.0;
-                    }
-                    _ => {
-                        underran = true;
-                        break;
-                    }
-                }
-            }
-            if underran {
-                self.primed = false;
-                self.had_underrun = true;
-                self.phase = 0.0;
-                self.fade_in_rem = 0;
-                let (l, r) = self.decay_step();
-                *dl = l;
-                *dr = r;
-                continue;
-            }
-            let frac = self.phase as f32;
-            let (mut ol, mut or) = if frac > 0.0 {
-                if let (Some(&nl), Some(&nr)) = (self.l.front(), self.r.front()) {
-                    (
-                        self.prev_l + (nl - self.prev_l) * frac,
-                        self.prev_r + (nr - self.prev_r) * frac,
-                    )
-                } else {
-                    (self.prev_l, self.prev_r)
-                }
-            } else {
-                (self.prev_l, self.prev_r)
-            };
-            if self.fade_in_rem > 0 {
-                let done = 32.0 - f32::from(self.fade_in_rem);
-                let t = (done / 32.0).clamp(0.0, 1.0);
-                ol = self.fade_from_l * (1.0 - t) + ol * t;
-                or = self.fade_from_r * (1.0 - t) + or * t;
-                self.fade_in_rem -= 1;
-            }
-            self.last_l = ol;
-            self.last_r = or;
-            *dl = ol;
-            *dr = or;
-        }
-    }
 }
 
 /// Lock-free / control-rate runtime telemetry shared from the WASAPI render thread.
@@ -1099,829 +842,6 @@ fn worker_main(
     running.store(false, Ordering::SeqCst);
 }
 
-/// Where a secondary render stream takes its samples from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum OutputSource {
-    Bus(BananaBus),
-    Mix(MixId),
-}
-
-/// Resolved signal feed for the secondary physical output (`A2`).
-#[cfg(any(windows, test))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SecondaryA2Source {
-    /// Voicemeeter mode (`dual_output_mirror_audition == false`): independent per-channel A2 mix.
-    IndependentA2,
-    /// Dual physical output mirroring: plays the active auditioned mix (`My Mix`, `Stream`, or `Both`).
-    Audition,
-    /// Dual physical output set to `Primary` only: keeps A2 silently clocked for instant switching.
-    Silent,
-}
-
-/// What audio `primary` (`A1` / `My Mix`) renders on each block.
-#[cfg(any(windows, test))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PrimaryFeed {
-    /// Play the active audition mix (`engine.audition_into`).
-    Audition,
-    /// Play `A1` (`My Mix`) directly while physical `B1` (`Stream`) plays its own mix simultaneously.
-    OwnMonitor,
-    /// Silence `A1` because another physical output currently owns monitoring.
-    Silent,
-}
-
-/// Resolved feed for any secondary render output slot on each render block.
-#[cfg(any(windows, test))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SecondaryFeed {
-    /// Play this slot's own bus or custom mix.
-    OwnSource,
-    /// Mirror the active audition mix (Dual Output A2 mirroring).
-    Audition,
-    /// Mirror `A1` (`My Mix`) while physical `B1` plays `Stream` simultaneously.
-    Monitor,
-    /// Silence this physical output because another mix is currently being listened to.
-    Silent,
-}
-
-/// Classifies whether a secondary output slot feeds a virtual sink (OBS/Discord/VB-Cable/Voicemeeter)
-/// rather than physical speakers/headphones.
-#[cfg(any(windows, test))]
-pub(crate) fn is_virtual_output_source(
-    source: OutputSource,
-    state: &MixerState,
-    device_is_virtual: bool,
-) -> bool {
-    match source {
-        OutputSource::Bus(BananaBus::B2) => true,
-        OutputSource::Bus(_) => device_is_virtual,
-        OutputSource::Mix(id) => {
-            device_is_virtual
-                || state
-                    .custom_mixes
-                    .iter()
-                    .any(|m| m.id == id && m.kind == MixKind::Virtual)
-        }
-    }
-}
-
-/// Pure routing decision for primary (`A1`, Headset/IEM) and secondary (`A2`, Speakers) outputs.
-/// Returns `(primary_plays_audition, a2_source)`.
-#[cfg(any(windows, test))]
-pub(crate) fn resolve_dual_output_routing(
-    master: &MasterBusState,
-    primary_id: &str,
-) -> (bool, SecondaryA2Source) {
-    if !master.dual_output_mirror_audition {
-        return (true, SecondaryA2Source::IndependentA2);
-    }
-    let has_distinct_a2 = master
-        .a2
-        .output_device_id
-        .as_deref()
-        .is_some_and(|id| !id.is_empty() && id != primary_id);
-    if !has_distinct_a2 {
-        return (true, SecondaryA2Source::IndependentA2);
-    }
-    match master.dual_output_mode {
-        DualOutputMode::Primary => (true, SecondaryA2Source::Silent),
-        DualOutputMode::Secondary => (false, SecondaryA2Source::Audition),
-        DualOutputMode::Both => (true, SecondaryA2Source::Audition),
-    }
-}
-
-/// Pure per-block listening router across `primary` (A1) and all secondary outputs.
-///
-/// - In Voicemeeter mode (`!dual_output_mirror_audition`): every bus/mix plays independently.
-/// - In standard AudTato mode (`dual_output_mirror_audition == true`):
-///   - Virtual outputs (Stream on VB-Cable/Wave Link, B2, `MixKind::Virtual`) ALWAYS keep streaming
-///     their own mix to OBS/Discord.
-///   - When listening to a single mix with its own distinct physical device (e.g. physical Stream/IEM
-///     on Focusrite or a physical Custom Mix), ONLY that physical device plays its mix while A1 and all
-///     other physical outputs are silently clocked (instant zero-reopen switch).
-///   - When listening to `Both` and `Stream`/`B1` has its own distinct physical device (e.g. `My Mix`
-///     on Speakers + `IEM` on Focusrite), BOTH play simultaneously on their own assigned devices:
-///     `A1` (and `A2` per Dual Output mode) plays `My Mix` while `B1` plays `Stream`/`IEM`.
-///   - When listening to `My Mix`, `Both` with a virtual/unassigned/shared `B1`, or a virtual/unassigned/
-///     primary-device mix, `A1` (and `A2` per Dual Output mode) plays `audition_output()` while
-///     unrelated physical outputs stay silent.
-#[cfg(any(windows, test))]
-pub(crate) fn resolve_listening_routing_into(
-    state: &MixerState,
-    primary_id: &str,
-    slots: &[(OutputSource, bool)],
-    out_feeds: &mut [SecondaryFeed],
-) -> PrimaryFeed {
-    let n = slots.len().min(out_feeds.len());
-    if !state.master.dual_output_mirror_audition {
-        out_feeds[..n].fill(SecondaryFeed::OwnSource);
-        return PrimaryFeed::OwnMonitor;
-    }
-
-    let target = state.master.effective_audition_target(&state.custom_mixes);
-    let dedicated_physical_source = match target {
-        AuditionTarget::Stream => {
-            let src = OutputSource::Bus(BananaBus::B1);
-            slots[..n]
-                .iter()
-                .any(|&(s, is_virt)| s == src && !is_virt)
-                .then_some(src)
-        }
-        AuditionTarget::Custom { id } => {
-            let src = OutputSource::Mix(id);
-            slots[..n]
-                .iter()
-                .any(|&(s, is_virt)| s == src && !is_virt)
-                .then_some(src)
-        }
-        AuditionTarget::Monitor | AuditionTarget::Both => None,
-    };
-
-    if let Some(active_src) = dedicated_physical_source {
-        for (dst, &(src, is_virt)) in out_feeds[..n].iter_mut().zip(&slots[..n]) {
-            *dst = if is_virt || src == active_src {
-                SecondaryFeed::OwnSource
-            } else {
-                SecondaryFeed::Silent
-            };
-        }
-        return PrimaryFeed::Silent;
-    }
-
-    let (primary_audible, a2_source) = resolve_dual_output_routing(&state.master, primary_id);
-    let both_split_physical_b1 = target == AuditionTarget::Both
-        && slots[..n]
-            .iter()
-            .any(|&(s, is_virt)| s == OutputSource::Bus(BananaBus::B1) && !is_virt);
-
-    if both_split_physical_b1 {
-        for (dst, &(src, is_virt)) in out_feeds[..n].iter_mut().zip(&slots[..n]) {
-            *dst = if is_virt || src == OutputSource::Bus(BananaBus::B1) {
-                SecondaryFeed::OwnSource
-            } else if src == OutputSource::Bus(BananaBus::A2) {
-                match a2_source {
-                    SecondaryA2Source::IndependentA2 => SecondaryFeed::OwnSource,
-                    SecondaryA2Source::Audition => SecondaryFeed::Monitor,
-                    SecondaryA2Source::Silent => SecondaryFeed::Silent,
-                }
-            } else {
-                SecondaryFeed::Silent
-            };
-        }
-        return if primary_audible {
-            PrimaryFeed::OwnMonitor
-        } else {
-            PrimaryFeed::Silent
-        };
-    }
-
-    for (dst, &(src, is_virt)) in out_feeds[..n].iter_mut().zip(&slots[..n]) {
-        *dst = if is_virt {
-            SecondaryFeed::OwnSource
-        } else if src == OutputSource::Bus(BananaBus::A2) {
-            match a2_source {
-                SecondaryA2Source::IndependentA2 => SecondaryFeed::OwnSource,
-                SecondaryA2Source::Audition => SecondaryFeed::Audition,
-                SecondaryA2Source::Silent => SecondaryFeed::Silent,
-            }
-        } else {
-            SecondaryFeed::Silent
-        };
-    }
-    if primary_audible {
-        PrimaryFeed::Audition
-    } else {
-        PrimaryFeed::Silent
-    }
-}
-
-#[cfg(test)]
-pub(crate) fn resolve_listening_routing(
-    state: &MixerState,
-    primary_id: &str,
-    slots: &[(OutputSource, bool)],
-) -> (PrimaryFeed, Vec<SecondaryFeed>) {
-    let mut feeds = vec![SecondaryFeed::Silent; slots.len()];
-    let primary = resolve_listening_routing_into(state, primary_id, slots, &mut feeds);
-    (primary, feeds)
-}
-
-/// Secondary render endpoints: A2/A3/B1/B2 and custom mixes with an assigned
-/// device, skipping the primary (A1) endpoint and deduplicating by device id.
-/// When a non-primary device is shared by multiple mixes, the currently listened
-/// target takes priority so switching "Listening to" always follows that mix.
-#[cfg_attr(not(windows), allow(dead_code))]
-fn secondary_targets(state: &MixerState, primary_id: &str) -> Vec<(OutputSource, String)> {
-    let mut candidates: Vec<(OutputSource, Option<&str>)> =
-        Vec::with_capacity(5 + state.custom_mixes.len());
-    if state.master.dual_output_mirror_audition {
-        match state.master.effective_audition_target(&state.custom_mixes) {
-            AuditionTarget::Custom { id } => {
-                if let Some(mix) = state.custom_mixes.iter().find(|m| m.id == id) {
-                    candidates.push((OutputSource::Mix(id), mix.output_device_id.as_deref()));
-                }
-            }
-            AuditionTarget::Stream | AuditionTarget::Both => {
-                candidates.push((
-                    OutputSource::Bus(BananaBus::B1),
-                    state.master.stream.output_device_id.as_deref(),
-                ));
-            }
-            AuditionTarget::Monitor => {}
-        }
-    }
-    for bus in [BananaBus::A2, BananaBus::A3, BananaBus::B1, BananaBus::B2] {
-        candidates.push((
-            OutputSource::Bus(bus),
-            state.master.bus(bus).output_device_id.as_deref(),
-        ));
-    }
-    for mix in &state.custom_mixes {
-        candidates.push((OutputSource::Mix(mix.id), mix.output_device_id.as_deref()));
-    }
-    let mut out: Vec<(OutputSource, String)> = Vec::new();
-    for (source, id) in candidates {
-        match id {
-            Some(id) if !id.is_empty() && id != primary_id && !out.iter().any(|(_, d)| d == id) => {
-                out.push((source, id.to_owned()));
-            }
-            _ => {}
-        }
-    }
-    out
-}
-
-/// How `AudioSource::DefaultSystemLoopback` captures "System" audio.
-#[cfg(any(windows, test))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SystemLoopbackStrategy {
-    /// Windows default render endpoint differs from AudTato's primary output (e.g. a virtual
-    /// `System` sink): endpoint loopback captures ONLY un-isolated system apps and completely
-    /// excludes Discord/games routed to other endpoints (zero bleed, zero echo).
-    DefaultEndpointLoopback,
-    /// Windows default render endpoint IS AudTato's primary output (or unavailable): endpoint
-    /// loopback would feedback-loop, so fall back to exclude-self process loopback.
-    ExcludeSelfProcessLoopback,
-}
-
-#[cfg(any(windows, test))]
-pub(crate) fn collect_all_output_device_ids(
-    state: &MixerState,
-    primary_id: &str,
-) -> std::collections::HashSet<String> {
-    let mut ids = std::collections::HashSet::new();
-    if !primary_id.is_empty() {
-        ids.insert(primary_id.to_owned());
-    }
-    for bus in BananaBus::ALL {
-        if let Some(id) = state
-            .master
-            .bus(bus)
-            .output_device_id
-            .as_deref()
-            .filter(|s| !s.is_empty())
-        {
-            ids.insert(id.to_owned());
-        }
-    }
-    for mix in &state.custom_mixes {
-        if let Some(id) = mix.output_device_id.as_deref().filter(|s| !s.is_empty()) {
-            ids.insert(id.to_owned());
-        }
-    }
-    ids
-}
-
-#[cfg(any(windows, test))]
-pub(crate) fn choose_system_loopback_strategy_for_outputs(
-    default_render_id: Option<&str>,
-    output_ids: &std::collections::HashSet<String>,
-) -> SystemLoopbackStrategy {
-    match default_render_id.filter(|id| !id.is_empty()) {
-        Some(id) if !output_ids.contains(id) => SystemLoopbackStrategy::DefaultEndpointLoopback,
-        _ => SystemLoopbackStrategy::ExcludeSelfProcessLoopback,
-    }
-}
-
-#[cfg(test)]
-pub(crate) fn choose_system_loopback_strategy(
-    default_render_id: Option<&str>,
-    primary_id: &str,
-) -> SystemLoopbackStrategy {
-    let mut ids = std::collections::HashSet::new();
-    if !primary_id.is_empty() {
-        ids.insert(primary_id.to_owned());
-    }
-    choose_system_loopback_strategy_for_outputs(default_render_id, &ids)
-}
-
-/// True when a bound capture must be reopened after AudTato's rendered output set changes:
-/// System loopback re-picks its strategy, and loopback of any active render endpoint
-/// (A1/A2/A3/B1/B2/CustomMix) would otherwise feed AudTato's own mix or mic straight back in.
-#[cfg(any(windows, test))]
-fn rebind_on_outputs_change(
-    source: &crate::domain::models::AudioSource,
-    output_ids: &std::collections::HashSet<String>,
-) -> bool {
-    use crate::domain::models::AudioSource;
-    match source {
-        AudioSource::DefaultSystemLoopback => true,
-        AudioSource::LoopbackDevice { device_id } => output_ids.contains(device_id),
-        AudioSource::Application {
-            isolated_device_id: Some(id),
-            ..
-        } => output_ids.contains(id),
-        _ => false,
-    }
-}
-
-/// Convenience wrapper for tests verifying primary-only changes.
-#[cfg(test)]
-fn rebind_on_primary_change(source: &crate::domain::models::AudioSource, primary_id: &str) -> bool {
-    let mut ids = std::collections::HashSet::new();
-    if !primary_id.is_empty() {
-        ids.insert(primary_id.to_owned());
-    }
-    rebind_on_outputs_change(source, &ids)
-}
-
-/// Control-rate capture admission result for one channel slot.
-#[cfg(any(windows, test))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CaptureDecision {
-    /// Channel has `AudioSource::None` (or an empty device/app target).
-    Inactive,
-    /// Channel is allowed to open/keep its capture stream.
-    Allow,
-    /// Suppressed because an earlier channel already claimed this capture target.
-    SuppressedDuplicate,
-    /// Refused because loopback of an active AudTato render output would cause feedback.
-    RefusedOutputLoopback,
-}
-
-/// Tracks claimed capture targets across channel order so no two strips open duplicate
-/// loopback or per-app streams and double-mix identical audio.
-#[cfg(any(windows, test))]
-#[derive(Debug, Default)]
-pub(crate) struct CaptureClaimSet {
-    loopback_devices: std::collections::HashSet<String>,
-    system_loopback_claimed: bool,
-    app_stems: std::collections::HashSet<String>,
-}
-
-#[cfg(any(windows, test))]
-impl CaptureClaimSet {
-    pub(crate) fn has_loopback_device(&self, device_id: &str) -> bool {
-        self.loopback_devices.contains(device_id)
-    }
-
-    pub(crate) fn claim(
-        &mut self,
-        source: &crate::domain::models::AudioSource,
-        default_render_id: Option<&str>,
-        output_ids: &std::collections::HashSet<String>,
-    ) -> CaptureDecision {
-        use crate::domain::models::AudioSource;
-
-        match source {
-            AudioSource::None => CaptureDecision::Inactive,
-            AudioSource::DefaultInput | AudioSource::InputDevice { .. } => CaptureDecision::Allow,
-            AudioSource::LoopbackDevice { device_id } => {
-                if device_id.is_empty() {
-                    CaptureDecision::Inactive
-                } else if output_ids.contains(device_id) {
-                    CaptureDecision::RefusedOutputLoopback
-                } else if self.loopback_devices.insert(device_id.clone()) {
-                    CaptureDecision::Allow
-                } else {
-                    CaptureDecision::SuppressedDuplicate
-                }
-            }
-            AudioSource::DefaultSystemLoopback => {
-                if self.system_loopback_claimed {
-                    return CaptureDecision::SuppressedDuplicate;
-                }
-                if choose_system_loopback_strategy_for_outputs(default_render_id, output_ids)
-                    == SystemLoopbackStrategy::DefaultEndpointLoopback
-                {
-                    if let Some(def_id) = default_render_id.filter(|id| !id.is_empty()) {
-                        if !self.loopback_devices.insert(def_id.to_owned()) {
-                            return CaptureDecision::SuppressedDuplicate;
-                        }
-                    }
-                }
-                self.system_loopback_claimed = true;
-                CaptureDecision::Allow
-            }
-            AudioSource::Application { process_name, .. } => {
-                let stem = app_discovery::process_stem(process_name);
-                if stem.is_empty() {
-                    CaptureDecision::Inactive
-                } else if self.app_stems.insert(stem) {
-                    CaptureDecision::Allow
-                } else {
-                    CaptureDecision::SuppressedDuplicate
-                }
-            }
-        }
-    }
-}
-
-/// Evaluates channel sources in order, populating `out` with per-slot capture decisions
-/// without heap-allocating the output buffer.
-#[cfg(any(windows, test))]
-pub(crate) fn resolve_capture_plan_into<'a, I>(
-    sources: I,
-    default_render_id: Option<&str>,
-    output_ids: &std::collections::HashSet<String>,
-    out: &mut [CaptureDecision],
-) -> CaptureClaimSet
-where
-    I: IntoIterator<Item = &'a crate::domain::models::AudioSource>,
-{
-    let mut claims = CaptureClaimSet::default();
-    for (src, dst) in sources.into_iter().zip(out.iter_mut()) {
-        *dst = claims.claim(src, default_render_id, output_ids);
-    }
-    claims
-}
-
-#[cfg(test)]
-pub(crate) fn resolve_capture_plan(
-    sources: &[crate::domain::models::AudioSource],
-    default_render_id: Option<&str>,
-    output_ids: &std::collections::HashSet<String>,
-) -> Vec<CaptureDecision> {
-    let mut decisions = vec![CaptureDecision::Inactive; sources.len()];
-    let _ = resolve_capture_plan_into(
-        sources.iter(),
-        default_render_id,
-        output_ids,
-        &mut decisions,
-    );
-    decisions
-}
-
-/// True only when a capture slot needs background retry probes (never for `None` or
-/// intentionally suppressed duplicate / refused-output-loopback channels).
-#[cfg(any(windows, test))]
-pub(crate) fn slot_is_unresolved(
-    has_stream: bool,
-    source: &crate::domain::models::AudioSource,
-    suppressed_duplicate: bool,
-) -> bool {
-    !has_stream && !suppressed_duplicate && *source != crate::domain::models::AudioSource::None
-}
-
-/// True when a channel requested the low-latency karaoke/anti-feedback capture path.
-#[cfg(any(windows, test))]
-pub(crate) fn is_low_latency_mic_channel(ch: &crate::domain::models::ChannelState) -> bool {
-    !ch.dsp_chain.dsp_bypass
-        && ch.dsp_chain.anti_feedback.enabled
-        && ch.dsp_chain.anti_feedback.low_latency_mic
-}
-
-/// Computes `(prefill_target, overflow_limit)` in frames for a channel's capture `JitterQueue`.
-#[cfg(any(windows, test))]
-pub(crate) fn capture_jitter_limits(
-    sample_rate: u32,
-    frames: usize,
-    low_latency: bool,
-) -> (usize, usize) {
-    let sr = sample_rate.max(1) as usize;
-    if low_latency {
-        // ~4 ms pre-fill (min 32, max 256 frames) and tight ~8–10 ms overflow trim for karaoke.
-        let target = (sr / 250).max(frames / 2).clamp(32, 256);
-        let limit = (target.saturating_mul(2)).max(frames.saturating_add(64));
-        (target, limit)
-    } else {
-        let target = (sr / 50).max(frames.saturating_mul(2));
-        (
-            target,
-            target
-                .saturating_mul(3)
-                .max(target.saturating_add(frames.saturating_mul(4))),
-        )
-    }
-}
-
-/// Tighter `(prefill_target, overflow_limit)` for OS software loopback & per-app loopback streams
-/// (clocked by `audiodg.exe` in ~10 ms packets: ~15 ms cushion absorbs 10 ms bursts cleanly
-/// without starving or false-tripping overflow trim).
-#[cfg(any(windows, test))]
-pub(crate) fn loopback_jitter_limits(sample_rate: u32, frames: usize) -> (usize, usize) {
-    let sr = sample_rate.max(1) as usize;
-    let target = (sr / 65).max(frames.saturating_mul(2)); // ~15.4 ms @ 48 kHz (738 frames)
-    let limit = target
-        .saturating_mul(3)
-        .max(target.saturating_add(frames.saturating_mul(4)));
-    (target, limit)
-}
-
-/// True when `source` is a software/process loopback clocked by Windows `audiodg.exe`.
-#[cfg(any(windows, test))]
-pub(crate) fn is_software_loopback_source(source: &crate::domain::models::AudioSource) -> bool {
-    matches!(
-        source,
-        crate::domain::models::AudioSource::DefaultSystemLoopback
-            | crate::domain::models::AudioSource::LoopbackDevice { .. }
-            | crate::domain::models::AudioSource::Application { .. }
-    )
-}
-
-/// Target pre-write hardware padding (in frames) for secondary `PollingShared`/`PollingExclusive`
-/// render endpoints: leaves ~12–18 ms of underrun armor across 10 ms Windows shared-mode wakes
-/// while keeping total latency far below 100% buffer bloat.
-#[cfg(any(windows, test))]
-pub(crate) fn secondary_target_padding(
-    sample_rate: u32,
-    frames: usize,
-    buffer_size: usize,
-) -> usize {
-    let sr = sample_rate.max(1) as usize;
-    let desired = (sr / 58).max(frames.saturating_mul(3)); // ~17.2 ms @ 48 kHz (827 frames)
-    let max_safe = ((buffer_size * 2) / 5).max(frames.min(buffer_size));
-    desired.min(max_safe).max(32.min(buffer_size))
-}
-
-/// Click-free continuous fractional-interpolation ASRC pacer for secondary render streams
-/// driven by a different hardware crystal than the primary clocking output.
-///
-/// Replaces raw ±1-sample drops/repeats (audible clicks/static) with smooth variable-rate
-/// linear interpolation across the entire block (±0.5% nominal, bit-exact unity inside deadband)
-/// plus 32-sample crossfade recovery after any underrun or severe OS stall.
-#[cfg(any(windows, test))]
-#[derive(Debug, Clone)]
-pub(crate) struct SecondaryPacer {
-    /// Last raw input sample of the previous block (virtual coordinate `0.0`; new `l[0]` is `1.0`).
-    prev_in_l: f32,
-    prev_in_r: f32,
-    /// Continuous fractional read cursor (`1.0` = exact `l[0]`).
-    read_pos: f64,
-    /// Smoothed resampling step (`1.0` = unity, `< 1.0` expands for fast DAC, `> 1.0` compresses for slow DAC).
-    step: f64,
-    /// Exponentially smoothed wake-boundary hardware padding.
-    avg_padding: f32,
-    avg_initialized: bool,
-    /// Last emitted output sample (used for smooth underrun decay and fade-in recovery).
-    last_out_l: f32,
-    last_out_r: f32,
-    /// Remaining samples in the smooth crossfade ramp after underrun/stall/feed switch.
-    fade_in_rem: u16,
-    fade_total: f32,
-    fade_from_l: f32,
-    fade_from_r: f32,
-}
-
-#[cfg(any(windows, test))]
-impl SecondaryPacer {
-    pub(crate) fn new() -> Self {
-        Self {
-            prev_in_l: 0.0,
-            prev_in_r: 0.0,
-            read_pos: 1.0,
-            step: 1.0,
-            avg_padding: 0.0,
-            avg_initialized: false,
-            last_out_l: 0.0,
-            last_out_r: 0.0,
-            fade_in_rem: 0,
-            fade_total: 32.0,
-            fade_from_l: 0.0,
-            fade_from_r: 0.0,
-        }
-    }
-
-    /// Triggers a click-free crossfade from the last emitted sample over `frames` samples.
-    pub(crate) fn trigger_crossfade(&mut self, frames: u16) {
-        self.fade_from_l = self.last_out_l;
-        self.fade_from_r = self.last_out_r;
-        self.fade_in_rem = frames;
-        self.fade_total = f32::from(frames.max(1));
-    }
-
-    /// Resamples/paces one stereo block into `out_l`/`out_r` without heap allocation (once primed).
-    /// Pass `update_clock = true` on the first sub-block of each primary WASAPI wake so splitting a
-    /// 10 ms wake into sub-blocks (`256 + 224`) does not introduce artificial padding sawtooth.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn pace_block(
-        &mut self,
-        l: &[f32],
-        r: &[f32],
-        padding: usize,
-        buffer_size: usize,
-        target_pad: usize,
-        update_clock: bool,
-        out_l: &mut Vec<f32>,
-        out_r: &mut Vec<f32>,
-    ) {
-        out_l.clear();
-        out_r.clear();
-        if !self.read_pos.is_finite() || !self.step.is_finite() {
-            self.read_pos = 1.0;
-            self.step = 1.0;
-        }
-        let block_len = l.len().min(r.len());
-        let available = buffer_size.saturating_sub(padding);
-        if block_len == 0 {
-            return;
-        }
-        if available == 0 {
-            self.prev_in_l = l[block_len - 1];
-            self.prev_in_r = r[block_len - 1];
-            self.read_pos = 1.0;
-            self.trigger_crossfade(32);
-            return;
-        }
-
-        let target = target_pad.clamp(32.min(buffer_size), (buffer_size / 2).max(1));
-
-        // 1. Hardware underrun (`padding == 0`): prepend smooth decay cushion and fade audio back in.
-        if padding == 0 {
-            let want_prepend = target.saturating_sub(block_len);
-            let prepend_decay = want_prepend.min(available.saturating_sub(block_len));
-            for _ in 0..prepend_decay {
-                self.last_out_l *= 0.92;
-                self.last_out_r *= 0.92;
-                if self.last_out_l.abs() < 1e-6 {
-                    self.last_out_l = 0.0;
-                }
-                if self.last_out_r.abs() < 1e-6 {
-                    self.last_out_r = 0.0;
-                }
-                out_l.push(self.last_out_l);
-                out_r.push(self.last_out_r);
-            }
-            self.read_pos = 1.0;
-            self.step = 1.0;
-            self.avg_padding = target as f32;
-            self.avg_initialized = true;
-            self.trigger_crossfade(32);
-        } else if update_clock {
-            if !self.avg_initialized {
-                self.avg_padding = padding as f32;
-                self.avg_initialized = true;
-            } else {
-                self.avg_padding = self.avg_padding * 0.88 + (padding as f32) * 0.12;
-            }
-            let deadband = (target / 3).max(128) as f32;
-            let err = self.avg_padding - target as f32;
-            let urgent_low = target / 3;
-            let urgent_high = (buffer_size.saturating_mul(3)) / 4;
-            let target_step: f64 = if padding < urgent_low {
-                // Fast secondary DAC approaching underrun: gently expand output smoothly.
-                0.992
-            } else if padding > urgent_high {
-                // Severe latency buildup (OS stall / slow DAC): smoothly compress without hard drops.
-                1.015
-            } else if err > deadband {
-                (1.0 + f64::from(err - deadband) * 0.000_012).clamp(1.000_05, 1.005)
-            } else if err < -deadband {
-                (1.0 - f64::from(-deadband - err) * 0.000_012).clamp(0.995, 0.999_95)
-            } else {
-                1.0
-            };
-            self.step = self.step * 0.75 + target_step * 0.25;
-            if target_step == 1.0 && (self.step - 1.0).abs() < 5e-5 {
-                self.step = 1.0;
-                if (self.read_pos - 1.0).abs() < 1e-4 {
-                    self.read_pos = 1.0;
-                }
-            }
-        }
-
-        let remaining_avail = available.saturating_sub(out_l.len());
-        // Fast bit-exact unity path when clocks are locked within deadband.
-        if (self.step - 1.0).abs() < 1e-9
-            && (self.read_pos - 1.0).abs() < 1e-9
-            && self.fade_in_rem == 0
-            && remaining_avail >= block_len
-        {
-            out_l.extend_from_slice(&l[..block_len]);
-            out_r.extend_from_slice(&r[..block_len]);
-            self.prev_in_l = l[block_len - 1];
-            self.prev_in_r = r[block_len - 1];
-            self.last_out_l = self.prev_in_l;
-            self.last_out_r = self.prev_in_r;
-            return;
-        }
-
-        // Continuous fractional linear interpolation across `[prev_in, l[0..block_len]]`.
-        let end_pos = block_len as f64;
-        while self.read_pos <= end_pos && out_l.len() < available {
-            let p = self.read_pos;
-            let (mut ol, mut or) = if p <= 0.0 {
-                (self.prev_in_l, self.prev_in_r)
-            } else if p >= end_pos {
-                (l[block_len - 1], r[block_len - 1])
-            } else {
-                let i0 = p.floor() as usize;
-                let frac = (p - i0 as f64) as f32;
-                let (s0l, s0r) = if i0 == 0 {
-                    (self.prev_in_l, self.prev_in_r)
-                } else {
-                    (l[i0 - 1], r[i0 - 1])
-                };
-                let (s1l, s1r) = (l[i0], r[i0]);
-                (s0l + (s1l - s0l) * frac, s0r + (s1r - s0r) * frac)
-            };
-            if self.fade_in_rem > 0 {
-                let total = self.fade_total.max(1.0);
-                let done = total - f32::from(self.fade_in_rem);
-                let t = (done / total).clamp(0.0, 1.0);
-                ol = self.fade_from_l * (1.0 - t) + ol * t;
-                or = self.fade_from_r * (1.0 - t) + or * t;
-                self.fade_in_rem -= 1;
-            }
-            out_l.push(ol);
-            out_r.push(or);
-            self.last_out_l = ol;
-            self.last_out_r = or;
-            self.read_pos += self.step;
-        }
-
-        if self.read_pos <= end_pos {
-            // Ran out of WASAPI free space mid-block (severe stall): resync cleanly with fade-in.
-            self.read_pos = 1.0;
-            self.trigger_crossfade(32);
-        } else {
-            self.read_pos = (self.read_pos - end_pos).clamp(0.0, 2.0);
-        }
-        self.prev_in_l = l[block_len - 1];
-        self.prev_in_r = r[block_len - 1];
-    }
-}
-
-/// Zero-allocation crossfader for `primary` (`A1`) output transitions across `PrimaryFeed` and
-/// `AuditionTarget` changes so listening switches never pop or click.
-#[cfg(any(windows, test))]
-#[derive(Debug, Clone)]
-pub(crate) struct PrimaryCrossfader {
-    prev_feed: PrimaryFeed,
-    prev_target: AuditionTarget,
-    rem: u16,
-    total: f32,
-    from_l: f32,
-    from_r: f32,
-    last_l: f32,
-    last_r: f32,
-}
-
-#[cfg(any(windows, test))]
-impl PrimaryCrossfader {
-    pub(crate) fn new() -> Self {
-        Self {
-            prev_feed: PrimaryFeed::Silent,
-            prev_target: AuditionTarget::Monitor,
-            rem: 0,
-            total: 64.0,
-            from_l: 0.0,
-            from_r: 0.0,
-            last_l: 0.0,
-            last_r: 0.0,
-        }
-    }
-
-    pub(crate) fn apply_in_place(
-        &mut self,
-        feed: PrimaryFeed,
-        target: AuditionTarget,
-        l: &mut [f32],
-        r: &mut [f32],
-    ) {
-        let n = l.len().min(r.len());
-        if n == 0 {
-            return;
-        }
-        if self.prev_feed != feed || self.prev_target != target {
-            self.from_l = self.last_l;
-            self.from_r = self.last_r;
-            self.rem = 64;
-            self.total = 64.0;
-            self.prev_feed = feed;
-            self.prev_target = target;
-        }
-        if self.rem > 0 {
-            let total = self.total.max(1.0);
-            for (sl, sr) in l[..n].iter_mut().zip(&mut r[..n]) {
-                if self.rem == 0 {
-                    break;
-                }
-                let done = total - f32::from(self.rem);
-                let t = (done / total).clamp(0.0, 1.0);
-                let nl = if sl.is_finite() { *sl } else { 0.0 };
-                let nr = if sr.is_finite() { *sr } else { 0.0 };
-                *sl = self.from_l * (1.0 - t) + nl * t;
-                *sr = self.from_r * (1.0 - t) + nr * t;
-                self.rem -= 1;
-            }
-        }
-        let tail_l = l[n - 1];
-        let tail_r = r[n - 1];
-        self.last_l = if tail_l.is_finite() { tail_l } else { 0.0 };
-        self.last_r = if tail_r.is_finite() { tail_r } else { 0.0 };
-    }
-}
 /// How often unresolved sources/outputs are retried and app PIDs re-checked.
 #[cfg(windows)]
 const REBIND_TICK: std::time::Duration = std::time::Duration::from_secs(2);
@@ -2627,7 +1547,8 @@ fn open_primary(
     config: &AudioEngineConfig,
     format: &wasapi::WaveFormat,
     buffer_hns: i64,
-) -> std::result::Result<(RenderStream, wasapi::Handle), String> {
+    prefer_exclusive: bool,
+) -> std::result::Result<(RenderStream, wasapi::Handle, bool), String> {
     use wasapi::{Direction, StreamMode};
 
     let device = match requested.filter(|id| !id.is_empty()) {
@@ -2637,21 +1558,73 @@ fn open_primary(
         None => enumerator.get_default_device(Direction::Render),
     }
     .map_err(|e| e.to_string())?;
-    let stream = if config.exclusive_mode {
-        RenderStream::open_exclusive(&device, config.sample_rate, buffer_hns, true)?
+    let render_name = device.get_friendlyname().unwrap_or_default();
+    let capture_name = enumerator
+        .get_default_device(Direction::Capture)
+        .and_then(|d| d.get_friendlyname())
+        .ok();
+    let is_combo_laptop = is_combo_headset_or_laptop_codec(&render_name, capture_name.as_deref());
+    let def_period_hns = device
+        .get_iaudioclient()
+        .and_then(|c| c.get_device_period())
+        .map(|(def, _)| def)
+        .unwrap_or(100_000);
+    let safe_buf_hns = recommended_shared_render_buffer_hns(
+        buffer_hns,
+        def_period_hns,
+        is_combo_laptop,
+        config.safe_buffer_mode,
+    );
+
+    let stream = if prefer_exclusive {
+        match RenderStream::open_exclusive(&device, config.sample_rate, buffer_hns, true) {
+            Ok(s) => s,
+            Err(err) => {
+                tracing::warn!(
+                    "Exclusive mode unavailable on `{render_name}` ({err}); falling back to shared mode"
+                );
+                let mode = StreamMode::EventsShared {
+                    autoconvert: true,
+                    buffer_duration_hns: safe_buf_hns,
+                };
+                RenderStream::open_shared(&device, format, mode)
+                    .or_else(|_| {
+                        RenderStream::open_shared(
+                            &device,
+                            format,
+                            StreamMode::EventsShared {
+                                autoconvert: true,
+                                buffer_duration_hns: buffer_hns,
+                            },
+                        )
+                    })
+                    .map_err(|e| e.to_string())?
+            }
+        }
     } else {
         let mode = StreamMode::EventsShared {
             autoconvert: true, // sets AUTOCONVERTPCM | SRC_DEFAULT_QUALITY
-            buffer_duration_hns: buffer_hns,
+            buffer_duration_hns: safe_buf_hns,
         };
-        RenderStream::open_shared(&device, format, mode).map_err(|e| e.to_string())?
+        RenderStream::open_shared(&device, format, mode)
+            .or_else(|_| {
+                RenderStream::open_shared(
+                    &device,
+                    format,
+                    StreamMode::EventsShared {
+                        autoconvert: true,
+                        buffer_duration_hns: buffer_hns,
+                    },
+                )
+            })
+            .map_err(|e| e.to_string())?
     };
     let event = stream
         .client
         .set_get_eventhandle()
         .map_err(|e| e.to_string())?;
     stream.start().map_err(|e| e.to_string())?;
-    Ok((stream, event))
+    Ok((stream, event, is_combo_laptop))
 }
 
 #[cfg(windows)]
@@ -2980,18 +1953,6 @@ fn rebind_captures(
     changed
 }
 
-#[cfg(windows)]
-fn prefers_exclusive_isolation(source: OutputSource, state: &MixerState) -> bool {
-    match source {
-        OutputSource::Mix(id) => state
-            .custom_mixes
-            .iter()
-            .any(|m| m.id == id && m.kind == MixKind::Virtual),
-        OutputSource::Bus(BananaBus::B2) => true,
-        OutputSource::Bus(_) => false,
-    }
-}
-
 /// Reconciles secondary outputs with `state`; preserves open WASAPI streams when
 /// a device merely switches source (zero-glitch listening switches), opens new
 /// targets immediately, and retries failed ones on `tick`.
@@ -3066,14 +2027,20 @@ fn run_stream(
 
     let enumerator = DeviceEnumerator::new().map_err(|e| e.to_string())?;
     let mut primary_req = state.master.monitor.output_device_id.clone();
-    let (mut primary, mut event) = open_primary(
+    let mut prev_discord_safe = state.master.discord_stream_safe;
+    let prefer_excl = |cfg: &AudioEngineConfig, st: &MixerState| {
+        cfg.exclusive_mode || (st.master.discord_stream_safe && !cfg.safe_buffer_mode)
+    };
+    let (mut primary, mut event, mut is_combo_laptop) = open_primary(
         &enumerator,
         primary_req.as_deref(),
         config,
         &format,
         buffer_hns,
+        prefer_excl(config, state),
     )?;
     telemetry.set_primary(primary.wire_format.label(), primary.exclusive);
+    let mut safe_laptop_mode = config.safe_buffer_mode || is_combo_laptop;
     let primary_id = primary.device_id.clone();
     let output_ids = collect_all_output_device_ids(state, &primary_id);
     let mut ctx = RenderCtx {
@@ -3085,10 +2052,7 @@ fn run_stream(
         primary_id,
         output_ids,
     };
-    let queue_cap = sr as usize / 5;
-    let (jitter_target, jitter_limit) = capture_jitter_limits(sr, frames, false);
-    let (loopback_target, loopback_limit) = loopback_jitter_limits(sr, frames);
-    let (low_lat_target, low_lat_limit) = capture_jitter_limits(sr, frames, true);
+    let queue_cap = sr as usize / 4;
     let mut slots: Vec<CaptureSlot> = (0..MAX_CHANNELS)
         .map(|_| CaptureSlot {
             source: AudioSource::None,
@@ -3200,18 +2164,24 @@ fn run_stream(
             *state = s;
             engine.set_state(state);
             let mut outputs_changed = false;
-            if state.master.monitor.output_device_id != primary_req {
+            if state.master.monitor.output_device_id != primary_req
+                || state.master.discord_stream_safe != prev_discord_safe
+            {
                 primary_req = state.master.monitor.output_device_id.clone();
+                prev_discord_safe = state.master.discord_stream_safe;
                 monitor_spec_dirty = true;
                 // On failure keep playing on the current endpoint; BackgroundMonitor reattaches when ready.
-                if let Ok((p, e)) = open_primary(
+                if let Ok((p, e, combo)) = open_primary(
                     &ctx.enumerator,
                     primary_req.as_deref(),
                     config,
                     &ctx.format,
                     buffer_hns,
+                    prefer_excl(config, state),
                 ) {
-                    if p.device_id != ctx.primary_id {
+                    is_combo_laptop = combo;
+                    safe_laptop_mode = config.safe_buffer_mode || is_combo_laptop;
+                    if p.device_id != ctx.primary_id || p.exclusive != primary.exclusive {
                         outputs_changed = true;
                         install_primary(
                             p,
@@ -3262,13 +2232,16 @@ fn run_stream(
             let mut force_rebind_captures = probe.rebind_captures;
             let mut force_rebind_outputs = probe.rebind_outputs;
             if probe.rebind_primary {
-                if let Ok((p, e)) = open_primary(
+                if let Ok((p, e, combo)) = open_primary(
                     &ctx.enumerator,
                     primary_req.as_deref(),
                     config,
                     &ctx.format,
                     buffer_hns,
+                    prefer_excl(config, state),
                 ) {
+                    is_combo_laptop = combo;
+                    safe_laptop_mode = config.safe_buffer_mode || is_combo_laptop;
                     if p.device_id != ctx.primary_id {
                         install_primary(
                             p,
@@ -3401,13 +2374,13 @@ fn run_stream(
                     .channels
                     .get(i)
                     .is_some_and(is_low_latency_mic_channel);
-                let (target, limit) = if low_lat {
-                    (low_lat_target, low_lat_limit)
-                } else if is_software_loopback_source(&slot.source) {
-                    (loopback_target, loopback_limit)
-                } else {
-                    (jitter_target, jitter_limit)
-                };
+                let (target, limit) = effective_capture_jitter_limits(
+                    sr,
+                    frames,
+                    &slot.source,
+                    low_lat,
+                    safe_laptop_mode,
+                );
                 slot.queue.pop_into_with_limit(
                     &mut input_l[i][..n],
                     &mut input_r[i][..n],
@@ -3598,133 +2571,6 @@ mod tests {
     }
 
     #[test]
-    fn secondary_targets_skip_primary_unassigned_and_duplicates() {
-        use crate::domain::models::{CustomMixState, MixKind};
-        let mut state = MixerState::default_studio();
-        state.master.a2.output_device_id = Some("phones".into());
-        state.master.a3.output_device_id = Some("primary".into());
-        state.master.b2.output_device_id = Some(String::new());
-        let mix = |device: &str| CustomMixState {
-            id: uuid::Uuid::new_v4(),
-            name: "Mix".into(),
-            kind: MixKind::Hardware,
-            output_device_id: Some(device.into()),
-            gain_db: 0.0,
-            muted: false,
-            color_accent: "#64748B".into(),
-        };
-        state.custom_mixes = vec![mix("phones"), mix("speakers")];
-        let speakers = state.custom_mixes[1].id;
-        assert_eq!(
-            secondary_targets(&state, "primary"),
-            [
-                (OutputSource::Bus(BananaBus::A2), "phones".to_owned()),
-                (OutputSource::Mix(speakers), "speakers".to_owned()),
-            ]
-        );
-    }
-
-    #[test]
-    fn system_loopback_uses_endpoint_only_when_default_is_separated_from_primary() {
-        use SystemLoopbackStrategy::*;
-        assert_eq!(
-            choose_system_loopback_strategy(Some("system-sink"), "headphones"),
-            DefaultEndpointLoopback
-        );
-        assert_eq!(
-            choose_system_loopback_strategy(Some("headphones"), "headphones"),
-            ExcludeSelfProcessLoopback
-        );
-        assert_eq!(
-            choose_system_loopback_strategy(None, "headphones"),
-            ExcludeSelfProcessLoopback
-        );
-        assert_eq!(
-            choose_system_loopback_strategy(Some(""), "headphones"),
-            ExcludeSelfProcessLoopback
-        );
-    }
-
-    #[test]
-    fn primary_change_rebinds_system_and_loopbacks_of_new_primary_only() {
-        use crate::domain::models::AudioSource;
-        let app = |isolated: Option<&str>| AudioSource::Application {
-            process_name: "Discord.exe".into(),
-            pid: None,
-            isolated_device_id: isolated.map(str::to_owned),
-            isolated_device_name: None,
-        };
-        let loopback = |id: &str| AudioSource::LoopbackDevice {
-            device_id: id.into(),
-        };
-        assert!(rebind_on_primary_change(
-            &AudioSource::DefaultSystemLoopback,
-            "hp"
-        ));
-        assert!(rebind_on_primary_change(&loopback("hp"), "hp"));
-        assert!(!rebind_on_primary_change(&loopback("speakers"), "hp"));
-        assert!(rebind_on_primary_change(&app(Some("hp")), "hp"));
-        assert!(!rebind_on_primary_change(&app(Some("discord-sink")), "hp"));
-        assert!(!rebind_on_primary_change(&app(None), "hp"));
-        assert!(!rebind_on_primary_change(&AudioSource::DefaultInput, "hp"));
-        assert!(!rebind_on_primary_change(
-            &AudioSource::InputDevice {
-                device_id: "hp".into()
-            },
-            "hp"
-        ));
-    }
-
-    #[test]
-    fn dual_output_routing_switches_primary_secondary_both_and_voicemeeter() {
-        let mut master = MasterBusState::default();
-        master.a2.output_device_id = Some("speakers".into());
-        master.dual_output_mirror_audition = true;
-
-        // Primary (IEM/Headset): A1 audible, A2 silent.
-        master.dual_output_mode = DualOutputMode::Primary;
-        assert_eq!(
-            resolve_dual_output_routing(&master, "iem"),
-            (true, SecondaryA2Source::Silent)
-        );
-
-        // Secondary (Speakers): A1 silent, A2 plays audition mix.
-        master.dual_output_mode = DualOutputMode::Secondary;
-        assert_eq!(
-            resolve_dual_output_routing(&master, "iem"),
-            (false, SecondaryA2Source::Audition)
-        );
-
-        // Both: BOTH A1 and A2 play audition mix simultaneously.
-        master.dual_output_mode = DualOutputMode::Both;
-        assert_eq!(
-            resolve_dual_output_routing(&master, "iem"),
-            (true, SecondaryA2Source::Audition)
-        );
-
-        // If A2 is the same device as A1 (or unset), never silence A1.
-        assert_eq!(
-            resolve_dual_output_routing(&master, "speakers"),
-            (true, SecondaryA2Source::IndependentA2)
-        );
-        master.a2.output_device_id = None;
-        master.dual_output_mode = DualOutputMode::Secondary;
-        assert_eq!(
-            resolve_dual_output_routing(&master, "iem"),
-            (true, SecondaryA2Source::IndependentA2)
-        );
-
-        // Voicemeeter mode (`dual_output_mirror_audition == false`): independent A2 bus routing.
-        master.a2.output_device_id = Some("speakers".into());
-        master.dual_output_mirror_audition = false;
-        master.dual_output_mode = DualOutputMode::Secondary;
-        assert_eq!(
-            resolve_dual_output_routing(&master, "iem"),
-            (true, SecondaryA2Source::IndependentA2)
-        );
-    }
-
-    #[test]
     fn meters_changed_skips_idle_noise_and_fires_on_visible_deltas() {
         use crate::domain::models::ChannelMeter;
 
@@ -3742,6 +2588,7 @@ mod tests {
                     clipping: clip,
                     gate_open: false,
                     comp_gain_reduction_db: gr,
+                    ..MeterReading::default()
                 },
             }],
             monitor_master: MeterReading::default(),
@@ -3776,64 +2623,6 @@ mod tests {
         assert!(meters_changed(&silent, &make(500, -96.0, false, -1.5)));
     }
 
-    #[test]
-    fn jitter_queue_prefills_decays_smoothly_and_crossfades_overflow() {
-        let mut q = JitterQueue::with_capacity(4_096);
-        let target = 64usize;
-        let mut out_l = [0.0f32; 32];
-        let mut out_r = [0.0f32; 32];
-
-        // Below target pre-fill: stays unprimed and emits silence without draining.
-        for _ in 0..32 {
-            q.l.push_back(0.8);
-            q.r.push_back(0.8);
-        }
-        q.pop_into(&mut out_l, &mut out_r, target);
-        assert!(!q.primed);
-        assert_eq!(q.l.len(), 32);
-        assert!(out_l.iter().all(|&s| s == 0.0));
-
-        // Once filled to target, primes and outputs audio cleanly.
-        for _ in 0..32 {
-            q.l.push_back(0.8);
-            q.r.push_back(0.8);
-        }
-        q.pop_into(&mut out_l, &mut out_r, target);
-        assert!(q.primed);
-        assert!(out_l.iter().all(|&s| (s - 0.8).abs() < 1e-6));
-
-        // Underrun decays smoothly (~0.94x) instead of hard-dropping to 0.0, and unprimes.
-        let mut big_l = [0.0f32; 64];
-        let mut big_r = [0.0f32; 64];
-        q.pop_into(&mut big_l, &mut big_r, target);
-        assert!(!q.primed);
-        assert!((big_l[31] - 0.8).abs() < 1e-6);
-        assert!(
-            (big_l[32] - 0.8 * 0.94).abs() < 1e-5,
-            "first underrun sample must decay smoothly, got {}",
-            big_l[32]
-        );
-        assert!(big_l[63] < big_l[32] && big_l[63] > 0.0);
-
-        // Overflow (> target * 3) trims back to target with a 32-sample crossfade.
-        q.clear();
-        for _ in 0..100 {
-            q.l.push_back(0.2);
-            q.r.push_back(0.2);
-        }
-        for _ in 0..150 {
-            q.l.push_back(0.9);
-            q.r.push_back(0.9);
-        }
-        q.pop_into(&mut out_l, &mut out_r, target);
-        assert!(q.primed);
-        assert_eq!(q.l.len(), target - 32);
-        // First sample blends from old head (0.2), rising smoothly toward new tail (0.9).
-        assert!((out_l[0] - 0.2).abs() < 1e-5);
-        assert!(out_l[16] > 0.45 && out_l[16] < 0.65);
-        assert!(out_l[31] > 0.85);
-    }
-
     #[cfg(windows)]
     #[test]
     fn wasapi_probe_and_list_do_not_poison_caller_com_apartment() {
@@ -3852,307 +2641,31 @@ mod tests {
         handle.join().expect("COM STA regression thread panicked");
     }
 
+    #[cfg(windows)]
     #[test]
-    fn listening_routing_follows_active_mix_and_silences_other_physical_outputs() {
-        use crate::domain::models::{AuditionMode, CustomMixState};
-
-        let mut state = MixerState::empty();
-        state.master.dual_output_mirror_audition = true;
-        state.master.dual_output_mode = DualOutputMode::Primary;
-        state.master.monitor.output_device_id = Some("speakers".into());
-        state.master.stream.output_device_id = Some("focusrite".into()); // physical IEM on B1
-
-        let micfx_id = MixId::new_v4();
-        let hp_id = MixId::new_v4();
-        state.custom_mixes = vec![
-            CustomMixState {
-                id: micfx_id,
-                name: "MicFX".into(),
-                kind: MixKind::Virtual,
-                output_device_id: Some("vbcable".into()),
-                gain_db: 0.0,
-                muted: false,
-                color_accent: "#F97316".into(),
-            },
-            CustomMixState {
-                id: hp_id,
-                name: "Headphones".into(),
-                kind: MixKind::Hardware,
-                output_device_id: Some("usb-hp".into()),
-                gain_db: 0.0,
-                muted: false,
-                color_accent: "#8B5CF6".into(),
-            },
-        ];
-
-        let slots = [
-            (OutputSource::Bus(BananaBus::B1), false), // physical Focusrite
-            (OutputSource::Mix(micfx_id), true),       // virtual MicFX
-            (OutputSource::Mix(hp_id), false),         // physical USB Headphones
-        ];
-
-        // 1. Listening to My Mix (A1): primary plays, physical B1 & Headphones silent, virtual MicFX live.
-        state.master.audition_mode = AuditionMode::Monitor;
-        state.master.monitor_output_mix = OutputBus::Monitor;
-        state.master.audition_custom_mix_id = None;
-        assert_eq!(
-            resolve_listening_routing(&state, "speakers", &slots),
-            (
-                PrimaryFeed::Audition,
-                vec![
-                    SecondaryFeed::Silent,
-                    SecondaryFeed::OwnSource,
-                    SecondaryFeed::Silent,
-                ]
-            )
-        );
-
-        // 2. Listening to IEM (physical B1): primary (Speakers) silenced, Focusrite plays B1, virtual MicFX live.
-        state.master.audition_mode = AuditionMode::Stream;
-        state.master.monitor_output_mix = OutputBus::Stream;
-        assert_eq!(
-            resolve_listening_routing(&state, "speakers", &slots),
-            (
-                PrimaryFeed::Silent,
-                vec![
-                    SecondaryFeed::OwnSource,
-                    SecondaryFeed::OwnSource,
-                    SecondaryFeed::Silent,
-                ]
-            )
-        );
-
-        // 3. Listening to Both Mixes with physical B1 (Speakers + Focusrite IEM): BOTH play their own mixes
-        //    simultaneously, virtual MicFX keeps streaming, unrelated physical Headphones stay silent.
-        state.master.audition_mode = AuditionMode::Both;
-        state.master.monitor_output_mix = OutputBus::Monitor;
-        assert_eq!(
-            resolve_listening_routing(&state, "speakers", &slots),
-            (
-                PrimaryFeed::OwnMonitor,
-                vec![
-                    SecondaryFeed::OwnSource,
-                    SecondaryFeed::OwnSource,
-                    SecondaryFeed::Silent,
-                ]
-            )
-        );
-
-        // 3b. Listening to Both Mixes when B1 is virtual (e.g. OBS VB-Cable): primary plays combined Audition,
-        //     virtual B1 keeps streaming its own Stream mix.
-        let virtual_b1_slots = [
-            (OutputSource::Bus(BananaBus::B1), true),
-            (OutputSource::Mix(micfx_id), true),
-        ];
-        assert_eq!(
-            resolve_listening_routing(&state, "speakers", &virtual_b1_slots),
-            (
-                PrimaryFeed::Audition,
-                vec![SecondaryFeed::OwnSource, SecondaryFeed::OwnSource]
-            )
-        );
-
-        // 3c. Listening to Both Mixes with a 3rd physical A2 mirroring A1 + physical B1 on Focusrite:
-        //     A1 + A2 carry My Mix while Focusrite carries IEM.
-        state.master.a2.output_device_id = Some("desk-monitors".into());
-        state.master.dual_output_mode = DualOutputMode::Both;
-        let three_out_slots = [
-            (OutputSource::Bus(BananaBus::A2), false),
-            (OutputSource::Bus(BananaBus::B1), false),
-        ];
-        assert_eq!(
-            resolve_listening_routing(&state, "speakers", &three_out_slots),
-            (
-                PrimaryFeed::OwnMonitor,
-                vec![SecondaryFeed::Monitor, SecondaryFeed::OwnSource]
-            )
-        );
-        state.master.a2.output_device_id = None;
-        state.master.dual_output_mode = DualOutputMode::Primary;
-
-        // 4. Listening to Headphones (physical custom mix): primary & Focusrite silenced, Headphones plays, virtual MicFX live.
-        state.master.audition_custom_mix_id = Some(hp_id);
-        assert_eq!(
-            resolve_listening_routing(&state, "speakers", &slots),
-            (
-                PrimaryFeed::Silent,
-                vec![
-                    SecondaryFeed::Silent,
-                    SecondaryFeed::OwnSource,
-                    SecondaryFeed::OwnSource,
-                ]
-            )
-        );
-
-        // 5. Listening to virtual MicFX: primary previews MicFX, virtual MicFX keeps streaming, physical outs silent.
-        state.master.audition_custom_mix_id = Some(micfx_id);
-        assert_eq!(
-            resolve_listening_routing(&state, "speakers", &slots),
-            (
-                PrimaryFeed::Audition,
-                vec![
-                    SecondaryFeed::Silent,
-                    SecondaryFeed::OwnSource,
-                    SecondaryFeed::Silent,
-                ]
-            )
-        );
-
-        // 6. Voicemeeter mode (`dual_output_mirror_audition == false`): every output plays independently
-        //    on its own bus (`PrimaryFeed::OwnMonitor`), never bleeding stale Wave Link audition state.
-        state.master.audition_mode = AuditionMode::Stream;
-        state.master.audition_custom_mix_id = Some(micfx_id);
-        state.master.dual_output_mirror_audition = false;
-        assert_eq!(
-            resolve_listening_routing(&state, "speakers", &slots),
-            (
-                PrimaryFeed::OwnMonitor,
-                vec![
-                    SecondaryFeed::OwnSource,
-                    SecondaryFeed::OwnSource,
-                    SecondaryFeed::OwnSource,
-                ]
-            )
-        );
-    }
-
-    #[test]
-    fn secondary_targets_ignores_stale_audition_in_voicemeeter_mode() {
-        use crate::domain::models::{AuditionMode, CustomMixState};
-
-        let mut state = MixerState::empty();
-        state.master.dual_output_mirror_audition = false;
-        state.master.a2.output_device_id = Some("speakers".into());
-        state.master.stream.output_device_id = Some("speakers".into());
-        let mix_id = MixId::new_v4();
-        state.custom_mixes.push(CustomMixState {
-            id: mix_id,
-            name: "Karaoke".into(),
-            kind: MixKind::Hardware,
-            output_device_id: Some("speakers".into()),
-            gain_db: 0.0,
-            muted: false,
-            color_accent: "#F97316".into(),
-        });
-        state.master.audition_mode = AuditionMode::Stream;
-        state.master.audition_custom_mix_id = Some(mix_id);
-        assert_eq!(
-            secondary_targets(&state, "focusrite"),
-            vec![(OutputSource::Bus(BananaBus::A2), "speakers".to_owned())]
-        );
-    }
-
-    #[test]
-    fn secondary_targets_prioritizes_active_audition_mix_on_shared_device() {
-        use crate::domain::models::CustomMixState;
-
-        let mut state = MixerState::empty();
-        state.master.a2.output_device_id = Some("speakers".into());
-        let mix_id = MixId::new_v4();
-        state.custom_mixes.push(CustomMixState {
-            id: mix_id,
-            name: "Karaoke".into(),
-            kind: MixKind::Hardware,
-            output_device_id: Some("speakers".into()),
-            gain_db: 0.0,
-            muted: false,
-            color_accent: "#F97316".into(),
-        });
-        state.master.audition_custom_mix_id = Some(mix_id);
-        assert_eq!(
-            secondary_targets(&state, "focusrite"),
-            vec![(OutputSource::Mix(mix_id), "speakers".to_owned())]
-        );
-
-        // When Listening to Both Mixes and B1 + A2 share the same non-primary device, B1 wins.
-        state.master.audition_custom_mix_id = None;
-        state.master.audition_mode = crate::domain::models::AuditionMode::Both;
-        state.master.stream.output_device_id = Some("speakers".into());
-        assert_eq!(
-            secondary_targets(&state, "focusrite"),
-            vec![(OutputSource::Bus(BananaBus::B1), "speakers".to_owned())]
-        );
-    }
-
-    #[test]
-    fn all_outputs_loopback_exclusion_blocks_stream_and_custom_mix_outputs() {
-        use crate::domain::models::{AudioSource, CustomMixState};
-
-        let mut state = MixerState::empty();
-        state.master.monitor.output_device_id = Some("speakers".into());
-        state.master.stream.output_device_id = Some("focusrite".into());
-        state.custom_mixes.push(CustomMixState {
-            id: MixId::new_v4(),
-            name: "MicFX".into(),
-            kind: MixKind::Virtual,
-            output_device_id: Some("vbcable".into()),
-            gain_db: 0.0,
-            muted: false,
-            color_accent: "#F97316".into(),
-        });
-
-        let outputs = collect_all_output_device_ids(&state, "speakers");
-        assert!(outputs.contains("speakers"));
-        assert!(outputs.contains("focusrite"));
-        assert!(outputs.contains("vbcable"));
-
-        // If OS default playback is Focusrite (B1) or vbcable (MicFX), System must use ExcludeSelf.
-        assert_eq!(
-            choose_system_loopback_strategy_for_outputs(Some("focusrite"), &outputs),
-            SystemLoopbackStrategy::ExcludeSelfProcessLoopback
-        );
-        assert_eq!(
-            choose_system_loopback_strategy_for_outputs(Some("vbcable"), &outputs),
-            SystemLoopbackStrategy::ExcludeSelfProcessLoopback
-        );
-        assert_eq!(
-            choose_system_loopback_strategy_for_outputs(Some("clean-sys-sink"), &outputs),
-            SystemLoopbackStrategy::DefaultEndpointLoopback
-        );
-
-        let app_on_cable = AudioSource::Application {
-            process_name: "Spotify.exe".into(),
-            pid: None,
-            isolated_device_id: Some("vbcable".into()),
-            isolated_device_name: None,
+    fn capture_slot_unresolved_respects_suppressed_duplicate() {
+        use crate::domain::models::AudioSource;
+        let loopback_a = AudioSource::LoopbackDevice {
+            device_id: "vm-vaio".into(),
         };
-        assert!(rebind_on_outputs_change(&app_on_cable, &outputs));
-        assert!(rebind_on_outputs_change(
-            &AudioSource::LoopbackDevice {
-                device_id: "focusrite".into()
-            },
-            &outputs
-        ));
-    }
-
-    #[test]
-    fn low_latency_mic_jitter_limits_bypass_20ms_cushion() {
-        use crate::domain::models::{ChannelConfig, ChannelState};
-
-        let (norm_target, norm_limit) = capture_jitter_limits(48_000, 256, false);
-        let (low_target, low_limit) = capture_jitter_limits(48_000, 256, true);
-        assert!(norm_target >= 960, "normal cushion should be ~20 ms");
-        assert!(
-            low_target <= 256 && low_limit < norm_target && low_limit < norm_limit,
-            "low-latency mic path must drop well below normal 20 ms cushion: target={low_target}, limit={low_limit}"
-        );
-
-        let mut ch = ChannelState::from_config(
-            ChannelConfig {
-                name: "Mic".into(),
-                kind: ChannelKind::Mic,
-                input_device_id: None,
-                color_accent: None,
-                source: None,
-            },
-            0,
-        );
-        assert!(!is_low_latency_mic_channel(&ch));
-        ch.dsp_chain.anti_feedback.enabled = true;
-        ch.dsp_chain.anti_feedback.low_latency_mic = true;
-        assert!(is_low_latency_mic_channel(&ch));
-        ch.dsp_chain.dsp_bypass = true;
-        assert!(!is_low_latency_mic_channel(&ch));
+        let suppressed_slot = CaptureSlot {
+            source: loopback_a.clone(),
+            stream: None,
+            pid: None,
+            bound_default_render_id: None,
+            suppressed_duplicate: true,
+            queue: JitterQueue::with_capacity(64),
+        };
+        assert!(!suppressed_slot.unresolved());
+        let active_slot = CaptureSlot {
+            source: loopback_a,
+            stream: None,
+            pid: None,
+            bound_default_render_id: None,
+            suppressed_duplicate: false,
+            queue: JitterQueue::with_capacity(64),
+        };
+        assert!(active_slot.unresolved());
     }
 
     #[test]
@@ -4189,480 +2702,6 @@ mod tests {
         assert_eq!(i16::from_le_bytes(buf[0..2].try_into().unwrap()), 32_767);
         assert_eq!(i16::from_le_bytes(buf[6..8].try_into().unwrap()), 32_767); // 2.0 clamped
         assert_eq!(i16::from_le_bytes(buf[12..14].try_into().unwrap()), 0); // NaN -> 0
-    }
-
-    #[test]
-    fn secondary_pacer_absorbs_crystal_drift_smoothly_without_step_clicks() {
-        let buf = 2_048; // ~42.7 ms @ 48 kHz
-        let block = 256;
-        let target = secondary_target_padding(48_000, block, buf);
-        assert!(
-            target >= 720 && target <= buf / 2,
-            "target padding should give solid >10 ms wake armor inside 42 ms buffer, got {target}"
-        );
-
-        let mut pacer = SecondaryPacer::new();
-        let mut out_l = Vec::with_capacity(2_048);
-        let mut out_r = Vec::with_capacity(2_048);
-
-        // 1. Steady state inside deadband: 100% bit-exact unity passthrough.
-        let sine = |start: usize, len: usize| -> Vec<f32> {
-            (0..len)
-                .map(|k| {
-                    (2.0 * std::f32::consts::PI * 1_500.0 * (start + k) as f32 / 48_000.0).sin()
-                        * 0.6
-                })
-                .collect()
-        };
-        let b0 = sine(0, block);
-        pacer.pace_block(&b0, &b0, target, buf, target, true, &mut out_l, &mut out_r);
-        assert_eq!(out_l, b0, "steady state inside deadband must be bit-exact");
-
-        // 2. Fast secondary DAC (low padding) + slow secondary DAC (high padding):
-        //    output count adapts smoothly with ZERO step-discontinuity clicks across 80 blocks!
-        let mut prev_sample = *out_l.last().unwrap();
-        let max_expected_step = 0.6 * (2.0 * std::f32::consts::PI * 1_500.0 / 48_000.0) * 1.15;
-        let mut expanded_total = 0usize;
-        for blk in 1..40 {
-            let sig = sine(blk * block, block);
-            // Simulate fast DAC draining below target - deadband.
-            pacer.pace_block(
-                &sig,
-                &sig,
-                target / 4,
-                buf,
-                target,
-                true,
-                &mut out_l,
-                &mut out_r,
-            );
-            expanded_total += out_l.len();
-            for &s in &out_l {
-                assert!(
-                    (s - prev_sample).abs() <= max_expected_step,
-                    "fast-clock ASRC step click detected: {} -> {} (diff {})",
-                    prev_sample,
-                    s,
-                    (s - prev_sample).abs()
-                );
-                prev_sample = s;
-            }
-        }
-        assert!(
-            expanded_total > 39 * block,
-            "fast-clock pacer must smoothly produce extra frames ({expanded_total} vs {})",
-            39 * block
-        );
-
-        let mut compressed_total = 0usize;
-        for blk in 40..80 {
-            let sig = sine(blk * block, block);
-            // Simulate slow DAC piling up near 80% buffer.
-            pacer.pace_block(
-                &sig,
-                &sig,
-                (buf * 4) / 5,
-                buf,
-                target,
-                true,
-                &mut out_l,
-                &mut out_r,
-            );
-            compressed_total += out_l.len();
-            for &s in &out_l {
-                assert!(
-                    (s - prev_sample).abs() <= max_expected_step,
-                    "slow-clock ASRC step click detected: {} -> {} (diff {})",
-                    prev_sample,
-                    s,
-                    (s - prev_sample).abs()
-                );
-                prev_sample = s;
-            }
-        }
-        assert!(
-            compressed_total < 40 * block,
-            "slow-clock pacer must smoothly compress frames ({compressed_total} vs {})",
-            40 * block
-        );
-
-        // 3. Complete underrun (`padding == 0`): prepends smooth decay AND fades audio back in click-free.
-        let b80 = sine(80 * block, block);
-        pacer.pace_block(&b80, &b80, 0, buf, target, true, &mut out_l, &mut out_r);
-        assert!(out_l.len() > block && out_l.len() <= buf);
-        for &s in &out_l {
-            assert!(
-                (s - prev_sample).abs() <= max_expected_step.max(0.15),
-                "underrun recovery click detected: {} -> {}",
-                prev_sample,
-                s
-            );
-            prev_sample = s;
-        }
-    }
-
-    #[test]
-    fn loopback_jitter_limits_tighter_than_usb_mic_and_asrc_eliminates_clicks() {
-        let (usb_target, usb_limit) = capture_jitter_limits(48_000, 256, false);
-        let (loop_target, loop_limit) = loopback_jitter_limits(48_000, 256);
-        assert!(
-            loop_target < usb_target && loop_limit < usb_limit,
-            "software loopback should use tighter latency bounds than USB mic: loop=({loop_target},{loop_limit}) usb=({usb_target},{usb_limit})"
-        );
-        assert!(is_software_loopback_source(
-            &crate::domain::models::AudioSource::DefaultSystemLoopback
-        ));
-        assert!(!is_software_loopback_source(
-            &crate::domain::models::AudioSource::DefaultInput
-        ));
-
-        // Simulate a capture clock running 0.25% faster than render on a 2 kHz sine wave:
-        // JitterQueue must absorb drift via smooth fractional ASRC with zero step clicks.
-        let mut q = JitterQueue::with_capacity(4_096);
-        let target = 256;
-        let limit = 1_024;
-        let mut out_l = [0.0f32; 64];
-        let mut out_r = [0.0f32; 64];
-        let mut sample_idx = 0usize;
-        let push_sine = |q: &mut JitterQueue, count: usize, idx: &mut usize| {
-            for _ in 0..count {
-                let v = (2.0 * std::f32::consts::PI * 2_000.0 * *idx as f32 / 48_000.0).sin() * 0.7;
-                q.l.push_back(v);
-                q.r.push_back(v);
-                *idx += 1;
-            }
-        };
-        push_sine(&mut q, target + 220, &mut sample_idx);
-        let max_step = 0.7 * (2.0 * std::f32::consts::PI * 2_000.0 / 48_000.0) * 1.15;
-        let mut prev: Option<f32> = None;
-        for blk in 0..80 {
-            // Fast capture: push 64 samples plus 1 extra every 5th block (~0.3% fast).
-            push_sine(&mut q, if blk % 5 == 0 { 65 } else { 64 }, &mut sample_idx);
-            q.pop_into_with_limit(&mut out_l, &mut out_r, target, limit);
-            for &s in &out_l {
-                if let Some(p) = prev {
-                    assert!(
-                        (s - p).abs() <= max_step,
-                        "JitterQueue ASRC step click on fast capture: {p} -> {s} (diff {})",
-                        (s - p).abs()
-                    );
-                }
-                prev = Some(s);
-            }
-        }
-        assert!(
-            q.l.len() < limit,
-            "ASRC drift compensation must stabilize queue well below overflow_limit (got {})",
-            q.l.len()
-        );
-    }
-
-    #[test]
-    fn capture_plan_deduplicates_loopback_devices_and_prevents_retry_spin() {
-        use crate::domain::models::AudioSource;
-        use CaptureDecision::*;
-
-        let outputs = std::collections::HashSet::from(["render-a1".to_owned()]);
-        let loopback_a = AudioSource::LoopbackDevice {
-            device_id: "vm-vaio".into(),
-        };
-        let loopback_b = AudioSource::LoopbackDevice {
-            device_id: "vm-aux".into(),
-        };
-
-        let plan = resolve_capture_plan(
-            &[
-                loopback_a.clone(),
-                loopback_a.clone(),
-                loopback_a.clone(),
-                loopback_b.clone(),
-            ],
-            Some("speakers"),
-            &outputs,
-        );
-        assert_eq!(
-            plan,
-            vec![Allow, SuppressedDuplicate, SuppressedDuplicate, Allow]
-        );
-        assert!(slot_is_unresolved(false, &loopback_a, false));
-        assert!(!slot_is_unresolved(false, &loopback_a, true));
-
-        #[cfg(windows)]
-        {
-            let suppressed_slot = CaptureSlot {
-                source: loopback_a.clone(),
-                stream: None,
-                pid: None,
-                bound_default_render_id: None,
-                suppressed_duplicate: true,
-                queue: JitterQueue::with_capacity(64),
-            };
-            assert!(!suppressed_slot.unresolved());
-            let active_slot = CaptureSlot {
-                source: loopback_a,
-                stream: None,
-                pid: None,
-                bound_default_render_id: None,
-                suppressed_duplicate: false,
-                queue: JitterQueue::with_capacity(64),
-            };
-            assert!(active_slot.unresolved());
-        }
-    }
-
-    #[test]
-    fn capture_plan_deduplicates_system_loopback_and_shared_default_endpoint() {
-        use crate::domain::models::AudioSource;
-        use CaptureDecision::*;
-
-        let outputs = std::collections::HashSet::from(["render-a1".to_owned()]);
-        let default_loop = AudioSource::LoopbackDevice {
-            device_id: "sys-sink".into(),
-        };
-        let other_loop = AudioSource::LoopbackDevice {
-            device_id: "aux-sink".into(),
-        };
-
-        // Duplicate DefaultSystemLoopback under DefaultEndpointLoopback & ExcludeSelfProcessLoopback.
-        assert_eq!(
-            resolve_capture_plan(
-                &[
-                    AudioSource::DefaultSystemLoopback,
-                    AudioSource::DefaultSystemLoopback
-                ],
-                Some("sys-sink"),
-                &outputs,
-            ),
-            vec![Allow, SuppressedDuplicate]
-        );
-        assert_eq!(
-            resolve_capture_plan(
-                &[
-                    AudioSource::DefaultSystemLoopback,
-                    AudioSource::DefaultSystemLoopback
-                ],
-                Some("render-a1"),
-                &outputs,
-            ),
-            vec![Allow, SuppressedDuplicate]
-        );
-
-        // DefaultSystemLoopback first -> LoopbackDevice on the same default endpoint is suppressed.
-        assert_eq!(
-            resolve_capture_plan(
-                &[
-                    AudioSource::DefaultSystemLoopback,
-                    default_loop.clone(),
-                    other_loop.clone(),
-                ],
-                Some("sys-sink"),
-                &outputs,
-            ),
-            vec![Allow, SuppressedDuplicate, Allow]
-        );
-
-        // LoopbackDevice on default endpoint first -> DefaultSystemLoopback is suppressed.
-        assert_eq!(
-            resolve_capture_plan(
-                &[default_loop, AudioSource::DefaultSystemLoopback, other_loop,],
-                Some("sys-sink"),
-                &outputs,
-            ),
-            vec![Allow, SuppressedDuplicate, Allow]
-        );
-    }
-
-    #[test]
-    fn capture_plan_deduplicates_app_stems_and_refuses_active_output_loopback() {
-        use crate::domain::models::AudioSource;
-        use CaptureDecision::*;
-
-        let outputs = std::collections::HashSet::from(["render-a1".to_owned(), "obs-b1".into()]);
-        let app = |name: &str| AudioSource::Application {
-            process_name: name.into(),
-            pid: None,
-            isolated_device_id: None,
-            isolated_device_name: None,
-        };
-
-        assert_eq!(
-            resolve_capture_plan(
-                &[
-                    app("Spotify.exe"),
-                    app("spotify"),
-                    app("SPOTIFY.EXE"),
-                    app("Discord.exe"),
-                ],
-                Some("sys-sink"),
-                &outputs,
-            ),
-            vec![Allow, SuppressedDuplicate, SuppressedDuplicate, Allow]
-        );
-
-        let output_loop = AudioSource::LoopbackDevice {
-            device_id: "obs-b1".into(),
-        };
-        assert_eq!(
-            resolve_capture_plan(
-                std::slice::from_ref(&output_loop),
-                Some("sys-sink"),
-                &outputs
-            ),
-            vec![RefusedOutputLoopback]
-        );
-        assert!(!slot_is_unresolved(false, &output_loop, true));
-    }
-
-    #[test]
-    fn secondary_pacer_crossfades_cleanly_to_and_from_silent() {
-        let buf = 2_048;
-        let block = 256;
-        let target = secondary_target_padding(48_000, block, buf);
-        let mut pacer = SecondaryPacer::new();
-        let mut out_l = Vec::with_capacity(2_048);
-        let mut out_r = Vec::with_capacity(2_048);
-
-        let sine: Vec<f32> = (0..block)
-            .map(|k| (2.0 * std::f32::consts::PI * 1_500.0 * (k + 9) as f32 / 48_000.0).sin() * 0.6)
-            .collect();
-        pacer.pace_block(
-            &sine, &sine, target, buf, target, true, &mut out_l, &mut out_r,
-        );
-        assert_eq!(out_l, sine);
-        let mut prev = *out_l.last().unwrap();
-        assert!(prev.abs() > 0.3);
-
-        // Switch to silence with 64-sample crossfade: smooth ramp with zero pop, exact 0.0 after.
-        let silence = vec![0.0f32; block];
-        pacer.trigger_crossfade(64);
-        pacer.pace_block(
-            &silence, &silence, target, buf, target, true, &mut out_l, &mut out_r,
-        );
-        assert_eq!(out_l.len(), block);
-        let max_fade_step = prev.abs() / 64.0 + 1e-4;
-        for &s in &out_l[..64] {
-            assert!(
-                (s - prev).abs() <= max_fade_step,
-                "fade-to-silent step click: {prev} -> {s}"
-            );
-            prev = s;
-        }
-        assert!(out_l[64..].iter().all(|&s| s == 0.0));
-
-        // Switch back from silence to a peak-starting cosine wave: smooth ramp up, exact steady state.
-        let cosine: Vec<f32> = (0..block)
-            .map(|k| (2.0 * std::f32::consts::PI * 1_500.0 * k as f32 / 48_000.0).cos() * 0.6)
-            .collect();
-        pacer.trigger_crossfade(64);
-        pacer.pace_block(
-            &cosine, &cosine, target, buf, target, true, &mut out_l, &mut out_r,
-        );
-        assert_eq!(out_l.len(), block);
-        assert_eq!(out_l[0], 0.0);
-        prev = 0.0;
-        let max_cos_step =
-            0.6 * (2.0 * std::f32::consts::PI * 1_500.0 / 48_000.0) + (0.6 / 64.0) + 1e-3;
-        for &s in &out_l {
-            assert!(
-                (s - prev).abs() <= max_cos_step,
-                "fade-from-silent step click: {prev} -> {s}"
-            );
-            prev = s;
-        }
-        assert_eq!(&out_l[64..], &cosine[64..]);
-
-        // NaN/Inf cursor guard resets cleanly to finite output.
-        pacer.read_pos = f64::NAN;
-        pacer.step = f64::INFINITY;
-        pacer.pace_block(
-            &cosine, &cosine, target, buf, target, true, &mut out_l, &mut out_r,
-        );
-        assert!(!out_l.is_empty() && out_l.iter().all(|s| s.is_finite()));
-    }
-
-    #[test]
-    fn primary_crossfader_ramps_smoothly_on_feed_or_target_switch() {
-        let mut xf = PrimaryCrossfader::new();
-        let mut l = vec![0.8f32; 128];
-        let mut r = vec![-0.8f32; 128];
-
-        // Prime initial steady state on Monitor audition.
-        xf.apply_in_place(
-            PrimaryFeed::Audition,
-            AuditionTarget::Monitor,
-            &mut l,
-            &mut r,
-        );
-        assert!(l[64..].iter().all(|&s| (s - 0.8).abs() < 1e-6));
-
-        // Switch AuditionTarget -> Stream with inverted polarity (-0.8 / +0.8): smooth 64-sample ramp.
-        l.fill(-0.8);
-        r.fill(0.8);
-        xf.apply_in_place(
-            PrimaryFeed::Audition,
-            AuditionTarget::Stream,
-            &mut l,
-            &mut r,
-        );
-        assert!((l[0] - 0.8).abs() < 1e-6);
-        assert!((r[0] + 0.8).abs() < 1e-6);
-        let mut prev_l = l[0];
-        for &s in &l[1..64] {
-            assert!((s - prev_l).abs() <= (1.6 / 64.0) + 1e-4);
-            assert!(s <= prev_l);
-            prev_l = s;
-        }
-        assert!(l[64..].iter().all(|&s| (s + 0.8).abs() < 1e-6));
-        assert!(r[64..].iter().all(|&s| (s - 0.8).abs() < 1e-6));
-
-        // Switch PrimaryFeed -> Silent: ramps smoothly to 0.0.
-        l.fill(0.0);
-        r.fill(0.0);
-        xf.apply_in_place(PrimaryFeed::Silent, AuditionTarget::Stream, &mut l, &mut r);
-        assert!((l[0] + 0.8).abs() < 1e-6);
-        assert!(l[64..].iter().all(|&s| s == 0.0));
-
-        // Switch PrimaryFeed -> OwnMonitor: ramps smoothly from 0.0 to 0.5.
-        l.fill(0.5);
-        r.fill(0.5);
-        xf.apply_in_place(
-            PrimaryFeed::OwnMonitor,
-            AuditionTarget::Stream,
-            &mut l,
-            &mut r,
-        );
-        assert_eq!(l[0], 0.0);
-        assert!(l[32] > 0.2 && l[32] < 0.3);
-        assert!(l[64..].iter().all(|&s| (s - 0.5).abs() < 1e-6));
-    }
-
-    #[test]
-    fn jitter_queue_lazy_alloc_release_and_settled_silent() {
-        let mut q = JitterQueue::empty();
-        assert_eq!(q.l.capacity(), 0);
-        assert_eq!(q.r.capacity(), 0);
-        assert!(q.is_settled_silent());
-
-        q.ensure_capacity(512);
-        assert!(q.l.capacity() >= 512);
-        assert!(q.r.capacity() >= 512);
-        assert!(q.is_settled_silent());
-
-        for _ in 0..64 {
-            q.l.push_back(0.5);
-            q.r.push_back(0.5);
-        }
-        assert!(!q.is_settled_silent());
-
-        let mut out_l = [0.0f32; 32];
-        let mut out_r = [0.0f32; 32];
-        q.pop_into(&mut out_l, &mut out_r, 64);
-        assert!(!q.is_settled_silent());
-
-        q.release();
-        assert_eq!(q.l.capacity(), 0);
-        assert_eq!(q.r.capacity(), 0);
-        assert!(q.is_settled_silent());
     }
 
     #[test]

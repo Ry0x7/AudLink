@@ -8,23 +8,29 @@ use tokio::sync::{broadcast, watch};
 
 use uuid::Uuid;
 
-use crate::audio::app_routing::{
-    classify_virtual_sink, detect_virtual_sink_summary, VirtualSinkProvider,
-};
+use crate::audio::app_routing::{detect_virtual_sink_summary, VirtualSinkProvider};
 use crate::domain::models::{
     infer_channel_kind_for_app, AntiFeedbackConfig, AudioAppInfo, AudioDeviceInfo, AudioDirection,
     AudioEngineConfig, AudioEngineStatus, AudioSource, AuditionMode, AuditionTarget,
     AutoSeparateSummary, BananaBus, BusPatch, ChannelConfig, ChannelId, ChannelKind,
-    ChannelMixSend, ChannelPatch, ChannelState, CustomMixPatch, CustomMixState, DspChainConfig,
-    DualOutputMode, EndpointAppSession, InputChannelMode, IntellipanConfig, MasterBusState,
-    MeterSnapshot, MixColumnId, MixId, MixKind, MixerEvent, MixerSnapshot, MixerState, OutputBus,
-    PluginDescriptor, PluginParamValue, PluginSlotState, Profile, ProfileSummary, RecorderStatus,
-    RecordingSource, RoutingDiagnostics, SimpleFxConfig, SoundPad, SpatialConfig, SpatialPreset,
-    VoicePreset, WavBitDepth, MAX_CHANNELS, MAX_CHANNEL_PLUGINS, MAX_CUSTOM_MIXES, MAX_GAIN_DB,
-    MAX_NAME_LEN, MAX_PLUGIN_PARAMS, MIN_GAIN_DB,
+    ChannelMixSend, ChannelPatch, ChannelState, CustomMixPatch, CustomMixState,
+    DiscordStreamSafeSummary, DspChainConfig, DualOutputMode, EndpointAppSession, InputChannelMode,
+    IntellipanConfig, MasterBusState, MeterSnapshot, MixColumnId, MixId, MixKind, MixerEvent,
+    MixerSnapshot, MixerState, OutputBus, PluginDescriptor, PluginParamValue, PluginSlotState,
+    Profile, ProfileSummary, RecorderStatus, RecordingSource, RoutingDiagnostics, SimpleFxConfig,
+    SoundPad, SpatialConfig, SpatialPreset, VoicePreset, WavBitDepth, MAX_CHANNELS,
+    MAX_CHANNEL_PLUGINS, MAX_CUSTOM_MIXES, MAX_GAIN_DB, MAX_NAME_LEN, MAX_PLUGIN_PARAMS,
+    MIN_GAIN_DB,
 };
 use crate::domain::ports::{AudioBackend, ProfileRepository};
 use crate::domain::presets::{apply_simple_comp_gate, apply_voice_preset};
+use crate::domain::routing_guard::{
+    analyze_routing_diagnostics, analyze_routing_diagnostics_with_status,
+    apply_app_source_echo_safe_routes, detach_isolated_apps_from_device,
+    detach_loopback_channels_from_device, guard_unisolated_system_overlap, is_known_audio_app,
+    is_mic_or_stream_mix_name, is_voice_chat_channel, is_voice_chat_process, process_stem_key,
+    validate_source_conflicts,
+};
 use crate::domain::validation::{
     validate_anti_feedback, validate_audio_source, validate_bus_patch, validate_channel_config,
     validate_channel_patch, validate_color_accent, validate_custom_mix_patch, validate_dsp_chain,
@@ -130,6 +136,7 @@ impl MixerService {
             config.color_accent = Some(validate_color_accent("color_accent", &color)?);
         }
         let mut isolated_for_rollback: Option<AudioSource> = None;
+        let mut guard_devices: Option<Vec<AudioDeviceInfo>> = None;
         if let Some(source) = config.source.take() {
             let valid = validate_audio_source(&source)?;
             validate_source_conflicts(&self.state.read(), None, &valid)?;
@@ -137,6 +144,9 @@ impl MixerService {
             let resolved = self.try_isolate_source(valid, config.kind, None);
             if !was_isolated && resolved.is_isolated() {
                 isolated_for_rollback = Some(resolved.clone());
+            }
+            if matches!(resolved, AudioSource::Application { .. }) {
+                guard_devices = Some(self.audio.list_devices().unwrap_or_default());
             }
             config.source = Some(resolved);
         }
@@ -153,10 +163,20 @@ impl MixerService {
             }
             let mut ch = ChannelState::from_config(config, state.channels.len());
             apply_app_source_echo_safe_routes(&mut ch);
+            let is_app = matches!(ch.source, AudioSource::Application { .. });
             state.channels.push(ch.clone());
-            Ok(ch)
+            let guarded_sys = if is_app {
+                guard_devices
+                    .as_deref()
+                    .filter(|devs| guard_unisolated_system_overlap(state, devs))
+                    .map(|_| collect_system_loopback_channels(state))
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            Ok((ch, guarded_sys))
         });
-        let (channel, revision) = match res {
+        let ((channel, guarded_sys), revision) = match res {
             Ok(pair) => pair,
             Err(err) => {
                 if let Some(src) = isolated_for_rollback {
@@ -170,6 +190,12 @@ impl MixerService {
             revision,
             channel: Box::new(channel.clone()),
         });
+        for sys_ch in guarded_sys {
+            self.emit(MixerEvent::ChannelUpdated {
+                revision,
+                channel: Box::new(sys_ch),
+            });
+        }
         Ok(channel)
     }
 
@@ -200,6 +226,7 @@ impl MixerService {
         let source = self.try_isolate_source(raw_source, kind, None);
         let is_isolated = source.is_isolated();
         let rollback_source = is_isolated.then(|| source.clone());
+        let devices = self.audio.list_devices().unwrap_or_default();
 
         let res = self.mutate_state(|state| {
             if state.channels.len() >= MAX_CHANNELS {
@@ -218,14 +245,16 @@ impl MixerService {
                 },
                 state.channels.len(),
             );
-            // Isolated apps are off physical speakers, so route to BOTH A1 + B1.
-            // Process-loopback fallback stays off A1 by default to prevent speaker doubling.
-            ch.set_route(BananaBus::A1, is_isolated);
-            ch.set_route(BananaBus::B1, true);
+            apply_app_source_echo_safe_routes(&mut ch);
             state.channels.push(ch.clone());
-            Ok(ch)
+            let guarded_sys = if guard_unisolated_system_overlap(state, &devices) {
+                collect_system_loopback_channels(state)
+            } else {
+                Vec::new()
+            };
+            Ok((ch, guarded_sys))
         });
-        let (channel, revision) = match res {
+        let ((channel, guarded_sys), revision) = match res {
             Ok(pair) => pair,
             Err(err) => {
                 if let Some(src) = rollback_source {
@@ -239,6 +268,12 @@ impl MixerService {
             revision,
             channel: Box::new(channel.clone()),
         });
+        for sys_ch in guarded_sys {
+            self.emit(MixerEvent::ChannelUpdated {
+                revision,
+                channel: Box::new(sys_ch),
+            });
+        }
         Ok(channel)
     }
 
@@ -248,6 +283,7 @@ impl MixerService {
         let existing = self.get_channel(id)?;
         let old_source = existing.source.clone();
         let mut isolated_for_rollback: Option<AudioSource> = None;
+        let mut guard_devices: Option<Vec<AudioDeviceInfo>> = None;
         if let Some(source) = patch.source.take() {
             let valid = validate_audio_source(&source)?;
             validate_source_conflicts(&self.state.read(), Some(id), &valid)?;
@@ -257,6 +293,9 @@ impl MixerService {
             if !was_isolated && resolved.is_isolated() {
                 isolated_for_rollback = Some(resolved.clone());
             }
+            if matches!(resolved, AudioSource::Application { .. }) {
+                guard_devices = Some(self.audio.list_devices().unwrap_or_default());
+            }
             patch.source = Some(resolved);
         }
 
@@ -264,86 +303,100 @@ impl MixerService {
             if let Some(ref src) = patch.source {
                 validate_source_conflicts(state, Some(id), src)?;
             }
-            let ch = state
-                .channels
-                .iter_mut()
-                .find(|c| c.id == id)
-                .ok_or_else(|| AudTatoError::not_found("channel", id.to_string()))?;
+            let mut bound_app = false;
+            let updated_ch = {
+                let ch = state
+                    .channels
+                    .iter_mut()
+                    .find(|c| c.id == id)
+                    .ok_or_else(|| AudTatoError::not_found("channel", id.to_string()))?;
 
-            if let Some(name) = patch.name {
-                ch.name = validate_name("name", &name)?;
-            }
-            if let Some(kind) = patch.kind {
-                ch.kind = kind;
-            }
-            if let Some(color) = patch.color_accent {
-                ch.color_accent = validate_color_accent("color_accent", &color)?;
-            }
-            if let Some(device_id) = patch.input_device_id {
-                ch.set_legacy_input_device(&device_id);
-            }
-            if let Some(source) = patch.source {
-                ch.set_source(source);
-                apply_app_source_echo_safe_routes(ch);
-            }
-            if let Some(input_mode) = patch.input_mode {
-                ch.input_mode = input_mode;
-            }
-            if let Some(trim_db) = patch.input_gain_db {
-                ch.input_gain_db = trim_db;
-            }
-            if let Some(inv) = patch.phase_invert {
-                ch.phase_invert = inv;
-            }
-            if let Some(pan) = patch.pan {
-                ch.pan = pan;
-            }
-            if let Some(linked) = patch.linked_faders {
-                ch.linked_faders = linked;
-            }
+                if let Some(name) = patch.name {
+                    ch.name = validate_name("name", &name)?;
+                }
+                if let Some(kind) = patch.kind {
+                    ch.kind = kind;
+                }
+                if let Some(color) = patch.color_accent {
+                    ch.color_accent = validate_color_accent("color_accent", &color)?;
+                }
+                if let Some(device_id) = patch.input_device_id {
+                    ch.set_legacy_input_device(&device_id);
+                }
+                if let Some(source) = patch.source {
+                    bound_app = matches!(source, AudioSource::Application { .. });
+                    ch.set_source(source);
+                    apply_app_source_echo_safe_routes(ch);
+                }
+                if let Some(input_mode) = patch.input_mode {
+                    ch.input_mode = input_mode;
+                }
+                if let Some(trim_db) = patch.input_gain_db {
+                    ch.input_gain_db = trim_db;
+                }
+                if let Some(inv) = patch.phase_invert {
+                    ch.phase_invert = inv;
+                }
+                if let Some(pan) = patch.pan {
+                    ch.pan = pan;
+                }
+                if let Some(linked) = patch.linked_faders {
+                    ch.linked_faders = linked;
+                }
 
-            apply_channel_gains(ch, patch.monitor_gain_db, patch.stream_gain_db);
+                apply_channel_gains(ch, patch.monitor_gain_db, patch.stream_gain_db);
 
-            if let Some(muted) = patch.monitor_muted {
-                ch.monitor_muted = muted;
-            }
-            if let Some(muted) = patch.stream_muted {
-                ch.stream_muted = muted;
-            }
-            if let Some(solo) = patch.solo {
-                ch.solo = solo;
-            }
-            if let Some(routes) = patch.bus_routes {
-                ch.set_bus_routes(routes);
-            }
-            if let Some(route) = patch.route_to_monitor {
-                ch.set_route(BananaBus::A1, route);
-            }
-            if let Some(route) = patch.route_to_stream {
-                ch.set_route(BananaBus::B1, route);
-            }
-            if let Some(dsp) = patch.dsp_chain {
-                ch.dsp_chain = dsp;
-            }
-            if let Some(mono) = patch.mono {
-                ch.mono = mono;
-            }
-            if let Some(hidden) = patch.hidden {
-                ch.hidden = hidden;
-            }
-            if let Some(mut pan) = patch.intellipan {
-                pan.sync_active_xy();
-                ch.intellipan = pan;
-            }
-            if let Some(fx) = patch.simple_fx {
-                ch.simple_fx = fx;
-                apply_simple_comp_gate(fx.comp_amount, fx.gate_amount, &mut ch.dsp_chain);
-            }
+                if let Some(muted) = patch.monitor_muted {
+                    ch.monitor_muted = muted;
+                }
+                if let Some(muted) = patch.stream_muted {
+                    ch.stream_muted = muted;
+                }
+                if let Some(solo) = patch.solo {
+                    ch.solo = solo;
+                }
+                if let Some(routes) = patch.bus_routes {
+                    ch.set_bus_routes(routes);
+                }
+                if let Some(route) = patch.route_to_monitor {
+                    ch.set_route(BananaBus::A1, route);
+                }
+                if let Some(route) = patch.route_to_stream {
+                    ch.set_route(BananaBus::B1, route);
+                }
+                if let Some(dsp) = patch.dsp_chain {
+                    ch.dsp_chain = dsp;
+                }
+                if let Some(mono) = patch.mono {
+                    ch.mono = mono;
+                }
+                if let Some(hidden) = patch.hidden {
+                    ch.hidden = hidden;
+                }
+                if let Some(mut pan) = patch.intellipan {
+                    pan.sync_active_xy();
+                    ch.intellipan = pan;
+                }
+                if let Some(fx) = patch.simple_fx {
+                    ch.simple_fx = fx;
+                    apply_simple_comp_gate(fx.comp_amount, fx.gate_amount, &mut ch.dsp_chain);
+                }
 
-            ch.sync_linear_gains();
-            Ok(ch.clone())
+                ch.sync_linear_gains();
+                ch.clone()
+            };
+            let guarded_sys = if bound_app {
+                guard_devices
+                    .as_deref()
+                    .filter(|devs| guard_unisolated_system_overlap(state, devs))
+                    .map(|_| collect_system_loopback_channels(state))
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            Ok((updated_ch, guarded_sys))
         });
-        let (updated, revision) = match res {
+        let ((updated, guarded_sys), revision) = match res {
             Ok(pair) => pair,
             Err(err) => {
                 if let Some(src) = isolated_for_rollback {
@@ -361,6 +414,12 @@ impl MixerService {
             revision,
             channel: Box::new(updated.clone()),
         });
+        for sys_ch in guarded_sys {
+            self.emit(MixerEvent::ChannelUpdated {
+                revision,
+                channel: Box::new(sys_ch),
+            });
+        }
         Ok(updated)
     }
 
@@ -1673,8 +1732,141 @@ impl MixerService {
     /// loopback conflicts on the live mixer state.
     pub fn routing_diagnostics(&self) -> Result<RoutingDiagnostics> {
         let devices = self.audio.list_devices()?;
+        let status = self.audio.status();
         let guard = self.state.read();
-        Ok(analyze_routing_diagnostics(&guard, &devices))
+        Ok(analyze_routing_diagnostics_with_status(
+            &guard,
+            &devices,
+            Some(&status),
+        ))
+    }
+
+    /// Enables or disables one-click Discord Stream Safe protection:
+    /// - Keeps voice-chat strips (Discord/Teams/Zoom) out of `Stream Mix` (`B1`) and `MicFX`.
+    /// - Keeps non-Mic strips out of `MicFX`-named virtual mic mixes.
+    /// - Guards overlapping `DefaultSystemLoopback` (`System`) when per-app channels are active.
+    /// - Prefers Exclusive Monitor (`A1`) so AudTato's output stays hidden from Discord's whole-screen
+    ///   capture; falls back to direct Discord passthrough on Shared-only endpoints.
+    pub fn set_discord_stream_safe(&self, enabled: bool) -> Result<DiscordStreamSafeSummary> {
+        if !enabled {
+            self.mutate_and_broadcast(|state| {
+                state.master.discord_stream_safe = false;
+                Ok(())
+            })?;
+            let status = self.audio.status();
+            return Ok(DiscordStreamSafeSummary {
+                enabled: false,
+                exclusive_monitor_active: status.exclusive_active,
+                direct_discord_passthrough: false,
+                voice_channels_protected: 0,
+                system_overlap_resolved: false,
+                notes: vec!["Discord Stream Safe protection turned off.".into()],
+            });
+        }
+
+        let devices = self.audio.list_devices()?;
+        let status = self.audio.status();
+        let exclusive_active = status.exclusive_active;
+        let mut to_release: Vec<AudioSource> = Vec::new();
+
+        let summary = self.mutate_and_broadcast(|state| {
+            state.master.discord_stream_safe = true;
+            let mut voice_protected = 0usize;
+            let mic_mix_ids: Vec<(MixId, String)> = state
+                .custom_mixes
+                .iter()
+                .filter(|m| is_mic_or_stream_mix_name(&m.name))
+                .map(|m| (m.id, m.name.to_ascii_lowercase()))
+                .collect();
+
+            for ch in &mut state.channels {
+                if is_voice_chat_channel(ch) {
+                    let mut touched = false;
+                    if ch.route_to_stream {
+                        ch.set_route(BananaBus::B1, false);
+                        touched = true;
+                    }
+                    for &(mix_id, _) in &mic_mix_ids {
+                        if let Some(send) = ch.custom_sends.iter_mut().find(|s| s.mix_id == mix_id)
+                        {
+                            if send.routed {
+                                send.routed = false;
+                                touched = true;
+                            }
+                        }
+                    }
+                    if !exclusive_active {
+                        if let AudioSource::Application {
+                            isolated_device_id: Some(_),
+                            ..
+                        } = &ch.source
+                        {
+                            to_release.push(ch.source.clone());
+                            if let AudioSource::Application {
+                                isolated_device_id,
+                                isolated_device_name,
+                                ..
+                            } = &mut ch.source
+                            {
+                                *isolated_device_id = None;
+                                *isolated_device_name = None;
+                            }
+                            touched = true;
+                        }
+                        for bus in [BananaBus::A1, BananaBus::A2, BananaBus::A3, BananaBus::B2] {
+                            if ch.bus_routes.get(bus) {
+                                ch.set_route(bus, false);
+                                touched = true;
+                            }
+                        }
+                    }
+                    if touched {
+                        voice_protected += 1;
+                    }
+                } else if ch.kind != ChannelKind::Mic {
+                    for &(mix_id, ref lower_name) in &mic_mix_ids {
+                        if lower_name.contains("mic") {
+                            if let Some(send) =
+                                ch.custom_sends.iter_mut().find(|s| s.mix_id == mix_id)
+                            {
+                                send.routed = false;
+                            }
+                        }
+                    }
+                }
+            }
+
+            let system_overlap_resolved = guard_unisolated_system_overlap(state, &devices);
+            let mut notes = Vec::new();
+            if exclusive_active {
+                notes.push("Exclusive Monitor is active: Discord peer voices stay private in your headset during whole-screen shares.".into());
+            } else {
+                notes.push("Shared-only audio device detected: enabled direct Discord passthrough so Discord's own exclusion hides peer voices on full-screen shares.".into());
+            }
+            if voice_protected > 0 {
+                notes.push(format!(
+                    "Protected {voice_protected} voice channel(s) against stream feedback."
+                ));
+            }
+            if system_overlap_resolved {
+                notes.push("Muted overlapping System loopback routes so games don't double into Discord/Stream.".into());
+            }
+
+            Ok(DiscordStreamSafeSummary {
+                enabled: true,
+                exclusive_monitor_active: exclusive_active,
+                direct_discord_passthrough: !exclusive_active,
+                voice_channels_protected: voice_protected,
+                system_overlap_resolved,
+                notes,
+            })
+        })?;
+
+        for src in &to_release {
+            self.release_isolated_source(src);
+        }
+
+        Ok(summary)
     }
 
     /// Atomically clears duplicate/output-conflict loopback sources and guards un-isolated
@@ -1707,16 +1899,8 @@ impl MixerService {
                     fixes += 1;
                 }
             }
-            if diag.system_overlap_warning {
-                for ch in &mut state.channels {
-                    if ch.source == AudioSource::DefaultSystemLoopback
-                        && (ch.route_to_monitor || ch.route_to_stream)
-                    {
-                        ch.set_route(BananaBus::A1, false);
-                        ch.set_route(BananaBus::B1, false);
-                        fixes += 1;
-                    }
-                }
+            if guard_unisolated_system_overlap(state, &devices) {
+                fixes += collect_system_loopback_channels(state).len();
             }
             Ok(fixes)
         })
@@ -1753,6 +1937,10 @@ impl MixerService {
                 .collect()
         };
 
+        let sys_was_routed = self.state.read().channels.iter().any(|c| {
+            c.source == AudioSource::DefaultSystemLoopback
+                && (c.route_to_monitor || c.route_to_stream)
+        });
         let mut summary = AutoSeparateSummary::default();
         for app in candidates {
             let app_stem = process_stem_key(&app.process_name);
@@ -1814,28 +2002,13 @@ impl MixerService {
             }
         }
 
+        let devices = self.audio.list_devices()?;
         let diag = self.routing_diagnostics()?;
         summary.single_interface_mode = diag.single_interface_mode;
 
         if !diag.system_isolated {
             let (guarded_state, revision) = self.mutate_state(|state| {
-                let has_app = state
-                    .channels
-                    .iter()
-                    .any(|c| matches!(c.source, AudioSource::Application { .. }));
-                if !has_app {
-                    return Ok(None);
-                }
-                let mut changed = false;
-                for ch in &mut state.channels {
-                    if ch.source == AudioSource::DefaultSystemLoopback
-                        && (ch.route_to_monitor || ch.route_to_stream)
-                    {
-                        ch.set_route(BananaBus::A1, false);
-                        ch.set_route(BananaBus::B1, false);
-                        changed = true;
-                    }
-                }
+                let changed = guard_unisolated_system_overlap(state, &devices);
                 Ok(changed.then(|| state.clone()))
             })?;
             if let Some(mut next_state) = guarded_state {
@@ -1845,6 +2018,19 @@ impl MixerService {
                     state: Box::new(next_state),
                 });
                 summary.system_overlap_guarded = true;
+            } else if sys_was_routed {
+                let guard = self.state.read();
+                let has_app = guard
+                    .channels
+                    .iter()
+                    .any(|c| matches!(c.source, AudioSource::Application { .. }));
+                let sys_still_routed = guard.channels.iter().any(|c| {
+                    c.source == AudioSource::DefaultSystemLoopback
+                        && (c.route_to_monitor || c.route_to_stream)
+                });
+                if has_app && !sys_still_routed {
+                    summary.system_overlap_guarded = true;
+                }
             }
         }
 
@@ -1862,20 +2048,34 @@ impl MixerService {
         let resolved = self.try_isolate_source(source, existing.kind, Some(id));
         let newly_isolated = !was_isolated && resolved.is_isolated();
         let rollback = newly_isolated.then(|| resolved.clone());
+        let is_app = matches!(resolved, AudioSource::Application { .. });
+        let devices = if is_app {
+            self.audio.list_devices().unwrap_or_default()
+        } else {
+            Vec::new()
+        };
 
         let res = self.mutate_state(|state| {
             validate_source_conflicts(state, Some(id), &resolved)?;
-            let ch = state
-                .channels
-                .iter_mut()
-                .find(|c| c.id == id)
-                .ok_or_else(|| AudTatoError::not_found("channel", id.to_string()))?;
-            ch.set_source(resolved);
-            apply_app_source_echo_safe_routes(ch);
-            Ok(ch.clone())
+            let updated_ch = {
+                let ch = state
+                    .channels
+                    .iter_mut()
+                    .find(|c| c.id == id)
+                    .ok_or_else(|| AudTatoError::not_found("channel", id.to_string()))?;
+                ch.set_source(resolved);
+                apply_app_source_echo_safe_routes(ch);
+                ch.clone()
+            };
+            let guarded_sys = if is_app && guard_unisolated_system_overlap(state, &devices) {
+                collect_system_loopback_channels(state)
+            } else {
+                Vec::new()
+            };
+            Ok((updated_ch, guarded_sys))
         });
         match res {
-            Ok((updated, revision)) => {
+            Ok(((updated, guarded_sys), revision)) => {
                 if old_source.is_isolated() && old_source != updated.source {
                     self.release_isolated_source(&old_source);
                 }
@@ -1883,6 +2083,12 @@ impl MixerService {
                     revision,
                     channel: Box::new(updated.clone()),
                 });
+                for sys_ch in guarded_sys {
+                    self.emit(MixerEvent::ChannelUpdated {
+                        revision,
+                        channel: Box::new(sys_ch),
+                    });
+                }
                 Ok(updated)
             }
             Err(err) => {
@@ -2351,32 +2557,53 @@ impl MixerService {
         &self,
         exclude_channel: Option<ChannelId>,
     ) -> (Vec<String>, Vec<String>) {
-        let guard = self.state.read();
-        let mut blocked = Vec::new();
-        let mut app_used = Vec::new();
-        for ch in &guard.channels {
-            if Some(ch.id) == exclude_channel {
-                continue;
+        let (mut blocked, app_used) = {
+            let guard = self.state.read();
+            let mut blocked = Vec::new();
+            let mut app_used = Vec::new();
+            for ch in &guard.channels {
+                if Some(ch.id) == exclude_channel {
+                    continue;
+                }
+                if let Some(id) = ch.source.device_id() {
+                    blocked.push(id.to_owned());
+                }
+                if let AudioSource::Application {
+                    isolated_device_id: Some(id),
+                    ..
+                } = &ch.source
+                {
+                    app_used.push(id.clone());
+                }
             }
-            if let Some(id) = ch.source.device_id() {
-                blocked.push(id.to_owned());
+            for bus in BananaBus::ALL {
+                if let Some(id) = &guard.master.bus(bus).output_device_id {
+                    blocked.push(id.clone());
+                }
             }
-            if let AudioSource::Application {
-                isolated_device_id: Some(id),
-                ..
-            } = &ch.source
-            {
-                app_used.push(id.clone());
+            for mix in &guard.custom_mixes {
+                if let Some(id) = &mix.output_device_id {
+                    blocked.push(id.clone());
+                }
             }
-        }
-        for bus in BananaBus::ALL {
-            if let Some(id) = &guard.master.bus(bus).output_device_id {
-                blocked.push(id.clone());
-            }
-        }
-        for mix in &guard.custom_mixes {
-            if let Some(id) = &mix.output_device_id {
-                blocked.push(id.clone());
+            (blocked, app_used)
+        };
+        if let Ok(devices) = self.audio.list_devices() {
+            let sinks = detect_virtual_sink_summary(&devices);
+            if let Some((discord_sink, provider)) = &sinks.recommended_discord_output {
+                let lower = discord_sink.name.to_ascii_lowercase();
+                let is_discord_feed_endpoint = *provider == VirtualSinkProvider::VbCable
+                    || lower.contains("stream")
+                    || lower.contains("mic")
+                    || lower.contains("cable input");
+                let has_other_sink = sinks
+                    .available_sinks
+                    .iter()
+                    .any(|(d, _)| d.id != discord_sink.id && !blocked.contains(&d.id));
+                if is_discord_feed_endpoint && has_other_sink && !blocked.contains(&discord_sink.id)
+                {
+                    blocked.push(discord_sink.id.clone());
+                }
             }
         }
         (blocked, app_used)
@@ -2410,6 +2637,17 @@ impl MixerService {
         else {
             return source;
         };
+        if (kind == ChannelKind::VoiceChat || is_voice_chat_process(&process_name))
+            && self.state.read().master.discord_stream_safe
+            && !self.audio.status().exclusive_active
+        {
+            return AudioSource::Application {
+                process_name,
+                pid,
+                isolated_device_id: None,
+                isolated_device_name: None,
+            };
+        }
         let Some(resolved_pid) = self.resolve_app_pid(&process_name, pid) else {
             return AudioSource::Application {
                 process_name,
@@ -2456,317 +2694,13 @@ impl MixerService {
     }
 }
 
-/// Pure diagnostic analyzer inspecting virtual sink availability, single-interface echo risk,
-/// and duplicate or feedback-causing loopback assignments.
-pub fn analyze_routing_diagnostics(
-    state: &MixerState,
-    devices: &[AudioDeviceInfo],
-) -> RoutingDiagnostics {
-    let sinks = detect_virtual_sink_summary(devices);
-    let virtual_sink_count = sinks.available_sinks.len();
-    let single_interface_mode = virtual_sink_count == 0;
-    let voicemeeter_detected = devices
+fn collect_system_loopback_channels(state: &MixerState) -> Vec<ChannelState> {
+    state
+        .channels
         .iter()
-        .any(|d| classify_virtual_sink(d) == Some(VirtualSinkProvider::Voicemeeter));
-
-    let default_output_id = devices
-        .iter()
-        .find(|d| d.direction == AudioDirection::Output && d.is_default)
-        .map(|d| d.id.as_str());
-
-    let mut effective_output_ids: HashSet<&str> = HashSet::new();
-    let effective_a1 = state
-        .master
-        .monitor
-        .output_device_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or(default_output_id);
-    if let Some(id) = effective_a1 {
-        effective_output_ids.insert(id);
-    }
-    for bus in [BananaBus::A2, BananaBus::A3, BananaBus::B1, BananaBus::B2] {
-        if let Some(id) = state
-            .master
-            .bus(bus)
-            .output_device_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            effective_output_ids.insert(id);
-        }
-    }
-    for mix in &state.custom_mixes {
-        if let Some(id) = mix
-            .output_device_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            effective_output_ids.insert(id);
-        }
-    }
-
-    let system_isolated = default_output_id.is_some_and(|id| !effective_output_ids.contains(id));
-
-    let mut unisolated_app_channels = Vec::new();
-    let mut duplicate_loopback_channels = Vec::new();
-    let mut output_loopback_conflicts = Vec::new();
-    let mut seen_default_system = false;
-    let mut seen_loopbacks: HashSet<&str> = HashSet::new();
-
-    for ch in &state.channels {
-        match &ch.source {
-            AudioSource::Application { .. } if !ch.source.is_isolated() => {
-                unisolated_app_channels.push(ch.id);
-            }
-            AudioSource::DefaultSystemLoopback => {
-                if seen_default_system {
-                    duplicate_loopback_channels.push(ch.id);
-                } else {
-                    seen_default_system = true;
-                }
-            }
-            AudioSource::LoopbackDevice { device_id } => {
-                let id = device_id.trim();
-                if !seen_loopbacks.insert(id) {
-                    duplicate_loopback_channels.push(ch.id);
-                }
-                if effective_output_ids.contains(id) {
-                    output_loopback_conflicts.push(ch.id);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    let system_overlap_warning = !system_isolated
-        && state
-            .channels
-            .iter()
-            .filter(|c| c.source == AudioSource::DefaultSystemLoopback)
-            .any(|sys_ch| {
-                state
-                    .channels
-                    .iter()
-                    .filter(|c| matches!(c.source, AudioSource::Application { .. }))
-                    .any(|app_ch| {
-                        BananaBus::ALL
-                            .into_iter()
-                            .any(|b| sys_ch.bus_routes.get(b) && app_ch.bus_routes.get(b))
-                            || state.custom_mixes.iter().any(|m| {
-                                let col = MixColumnId::Custom { id: m.id };
-                                sys_ch.is_routed_to_mix(col) && app_ch.is_routed_to_mix(col)
-                            })
-                    })
-            });
-
-    RoutingDiagnostics {
-        virtual_sink_count,
-        single_interface_mode,
-        system_isolated,
-        voicemeeter_detected,
-        recommended_system_sink_id: sinks
-            .recommended_system_output
-            .as_ref()
-            .map(|(d, _)| d.id.clone()),
-        recommended_system_sink_name: sinks
-            .recommended_system_output
-            .as_ref()
-            .map(|(d, _)| d.name.clone()),
-        recommended_discord_sink_name: sinks
-            .recommended_discord_output
-            .as_ref()
-            .map(|(d, _)| d.name.clone()),
-        unisolated_app_channels,
-        system_overlap_warning,
-        duplicate_loopback_channels,
-        output_loopback_conflicts,
-    }
-}
-
-fn validate_source_conflicts(
-    state: &MixerState,
-    exclude_channel: Option<ChannelId>,
-    source: &AudioSource,
-) -> Result<()> {
-    match source {
-        AudioSource::LoopbackDevice { device_id } => {
-            let target = device_id.trim();
-            let output_match = BananaBus::ALL.into_iter().any(|b| {
-                state
-                    .master
-                    .bus(b)
-                    .output_device_id
-                    .as_deref()
-                    .is_some_and(|id| id.trim() == target)
-            }) || state.custom_mixes.iter().any(|m| {
-                m.output_device_id
-                    .as_deref()
-                    .is_some_and(|id| id.trim() == target)
-            });
-            if output_match {
-                return Err(AudTatoError::validation(
-                    "source",
-                    "capturing an active output interface causes feedback/repeated audio; pick a running App or a separate virtual input instead",
-                ));
-            }
-            if let Some(other) = state.channels.iter().find(|c| {
-                Some(c.id) != exclude_channel
-                    && matches!(&c.source, AudioSource::LoopbackDevice { device_id: id } if id.trim() == target)
-            }) {
-                return Err(AudTatoError::validation(
-                    "source",
-                    format!(
-                        "\"{}\" already captures this playback device; using one playback interface on multiple channels repeats the same audio; pick a running App or use Auto-Separate Apps instead.",
-                        other.name
-                    ),
-                ));
-            }
-        }
-        AudioSource::DefaultSystemLoopback => {
-            if let Some(other) = state.channels.iter().find(|c| {
-                Some(c.id) != exclude_channel && c.source == AudioSource::DefaultSystemLoopback
-            }) {
-                return Err(AudTatoError::validation(
-                    "source",
-                    format!(
-                        "\"{}\" already captures System Audio; use Per-App capture or Auto-Separate Apps to split apps onto separate channels.",
-                        other.name
-                    ),
-                ));
-            }
-        }
-        AudioSource::Application { process_name, .. } => {
-            let stem = process_stem_key(process_name);
-            if let Some(other) = state.channels.iter().find(|c| {
-                Some(c.id) != exclude_channel
-                    && matches!(
-                        &c.source,
-                        AudioSource::Application { process_name: p, .. }
-                            if process_stem_key(p) == stem
-                    )
-            }) {
-                return Err(AudTatoError::validation(
-                    "source",
-                    format!("this app is already assigned to \"{}\".", other.name),
-                ));
-            }
-        }
-        AudioSource::None | AudioSource::DefaultInput | AudioSource::InputDevice { .. } => {}
-    }
-    Ok(())
-}
-
-/// Keeps app sources echo-safe: isolated apps route to both A1 + B1; un-isolated process
-/// loopback disables A1 (to avoid doubling desktop speakers) and ensures B1 or another non-A1 mix.
-fn apply_app_source_echo_safe_routes(ch: &mut ChannelState) {
-    if !matches!(ch.source, AudioSource::Application { .. }) {
-        return;
-    }
-    if ch.source.is_isolated() {
-        ch.set_route(BananaBus::A1, true);
-        ch.set_route(BananaBus::B1, true);
-    } else {
-        ch.set_route(BananaBus::A1, false);
-        let has_non_a1_route = ch.route_to_stream
-            || ch.bus_routes.a2
-            || ch.bus_routes.a3
-            || ch.bus_routes.b2
-            || ch.custom_sends.iter().any(|s| s.routed);
-        if !has_non_a1_route {
-            ch.set_route(BananaBus::B1, true);
-        }
-    }
-}
-
-/// Clears any `LoopbackDevice` channel matching `device_id` back to `AudioSource::None` so
-/// assigning a playback device to an output bus or custom mix never leaves a feedback loop.
-fn detach_loopback_channels_from_device(state: &mut MixerState, device_id: &str) -> usize {
-    let target = device_id.trim();
-    let mut cleared = 0usize;
-    for ch in &mut state.channels {
-        if matches!(&ch.source, AudioSource::LoopbackDevice { device_id: id } if id.trim() == target)
-        {
-            ch.set_source(AudioSource::None);
-            cleared += 1;
-        }
-    }
-    cleared
-}
-
-fn is_known_audio_app(process_name: &str) -> bool {
-    let stem = process_stem_key(process_name);
-    matches!(
-        stem.as_str(),
-        "discord"
-            | "teams"
-            | "ms-teams"
-            | "zoom"
-            | "slack"
-            | "ts3client_win64"
-            | "spotify"
-            | "spotifast"
-            | "itunes"
-            | "applemusic"
-            | "foobar2000"
-            | "musicbee"
-            | "vlc"
-            | "chrome"
-            | "msedge"
-            | "firefox"
-            | "brave"
-            | "opera"
-            | "vivaldi"
-            | "arc"
-            | "valorant"
-            | "valorant-win64-shipping"
-            | "cs2"
-            | "csgo"
-            | "dota2"
-            | "r5apex"
-            | "overwatch"
-            | "obs64"
-            | "steam"
-            | "fortniteclient-win64-shipping"
-            | "robloxplayerbeta"
-            | "leagueclientux"
-            | "eldenring"
-            | "minecraft"
-            | "javaw"
-    ) || stem.contains("shipping")
-}
-
-/// Detaches any isolated `AudioSource::Application` channels that pointed at `device_id`
-/// so assigning an output bus or custom mix (such as `MicFX`) to a virtual sink never
-/// causes an app channel to share that sink with AudTato's own mic/mix output.
-fn detach_isolated_apps_from_device(state: &mut MixerState, device_id: &str) -> Vec<AudioSource> {
-    let mut released = Vec::new();
-    for ch in &mut state.channels {
-        let collides = matches!(
-            &ch.source,
-            AudioSource::Application {
-                isolated_device_id: Some(id),
-                ..
-            } if id == device_id
-        );
-        if collides {
-            released.push(ch.source.clone());
-            if let AudioSource::Application {
-                isolated_device_id,
-                isolated_device_name,
-                ..
-            } = &mut ch.source
-            {
-                *isolated_device_id = None;
-                *isolated_device_name = None;
-            }
-            apply_app_source_echo_safe_routes(ch);
-        }
-    }
-    released
+        .filter(|c| c.source == AudioSource::DefaultSystemLoopback)
+        .cloned()
+        .collect()
 }
 
 fn isolated_source_key(source: &AudioSource) -> Option<(String, String)> {
@@ -2781,11 +2715,6 @@ fn isolated_source_key(source: &AudioSource) -> Option<(String, String)> {
         }
         _ => None,
     }
-}
-
-fn process_stem_key(name: &str) -> String {
-    let lower = name.trim().to_ascii_lowercase();
-    lower.strip_suffix(".exe").unwrap_or(&lower).to_owned()
 }
 
 fn clean_app_channel_name(display_name: &str, process_name: &str) -> String {
@@ -2974,6 +2903,7 @@ mod tests {
         virtual_sinks: RwLock<Vec<(String, String)>>,
         reset_pids: RwLock<Vec<u32>>,
         telemetry_power: RwLock<(bool, bool)>,
+        exclusive_active: AtomicBool,
     }
 
     impl StubAudioBackend {
@@ -2997,6 +2927,7 @@ mod tests {
                 virtual_sinks: RwLock::new(Vec::new()),
                 reset_pids: RwLock::new(Vec::new()),
                 telemetry_power: RwLock::new((false, false)),
+                exclusive_active: AtomicBool::new(false),
             }
         }
     }
@@ -3087,14 +3018,19 @@ mod tests {
         }
 
         fn status(&self) -> AudioEngineStatus {
+            let exclusive = self.exclusive_active.load(Ordering::Relaxed);
             AudioEngineStatus {
                 running: true,
                 backend_name: "stub".into(),
                 sample_rate: 48_000,
                 buffer_frames: 256,
                 xrun_count: 0,
-                exclusive_active: false,
-                output_format: "32-bit Float Shared".into(),
+                exclusive_active: exclusive,
+                output_format: if exclusive {
+                    "32-bit Float Exclusive".into()
+                } else {
+                    "32-bit Float Shared".into()
+                },
                 virtual_mic_isolated: false,
             }
         }
@@ -3742,7 +3678,7 @@ mod tests {
             .unwrap();
         assert!(!sys.route_to_monitor && sys.route_to_stream);
         assert!(!mic.route_to_monitor && mic.route_to_stream);
-        assert_eq!(mic.input_mode, InputChannelMode::MonoLeft);
+        assert_eq!(mic.input_mode, InputChannelMode::Stereo);
         assert_eq!(sys.input_mode, InputChannelMode::Stereo);
 
         let changed = svc
@@ -3800,7 +3736,8 @@ mod tests {
             }
         );
 
-        // Second app finds no free sink -> falls back cleanly to PROCESS_LOOPBACK (A1 off, B1 on).
+        // Second app finds no free sink -> falls back cleanly to PROCESS_LOOPBACK;
+        // Discord/voice channels stay off A1 and off B1 so peer voices never echo into stream.
         let discord = svc
             .create_app_channel(AudioAppInfo {
                 pid: 4100,
@@ -3811,7 +3748,7 @@ mod tests {
             .unwrap();
         assert_eq!(discord.kind, ChannelKind::VoiceChat);
         assert!(!discord.source.is_isolated());
-        assert!(!discord.route_to_monitor && discord.route_to_stream);
+        assert!(!discord.route_to_monitor && !discord.route_to_stream);
 
         // Switching Spotify's source releases pid 4200 back to Windows default.
         svc.set_channel_source(spotify.id, AudioSource::None)
@@ -4534,7 +4471,7 @@ mod tests {
             .unwrap();
         assert!(!created.route_to_monitor && created.route_to_stream);
 
-        // With a virtual sink available, binding an app isolates it and routes BOTH A1 + B1.
+        // With a virtual sink available, binding Discord isolates it to A1 while keeping B1 OFF.
         audio
             .virtual_sinks
             .write()
@@ -4557,7 +4494,7 @@ mod tests {
             )
             .unwrap();
         assert!(isolated.source.is_isolated());
-        assert!(isolated.route_to_monitor && isolated.route_to_stream);
+        assert!(isolated.route_to_monitor && !isolated.route_to_stream);
     }
 
     #[test]
@@ -4606,7 +4543,14 @@ mod tests {
             .filter(|c| matches!(c.source, AudioSource::Application { .. }))
         {
             assert!(!app_ch.route_to_monitor);
-            assert!(app_ch.route_to_stream);
+            if is_voice_chat_channel(app_ch) {
+                assert!(
+                    !app_ch.route_to_stream,
+                    "voice-chat strips must never auto-route to B1"
+                );
+            } else {
+                assert!(app_ch.route_to_stream);
+            }
         }
 
         let diag = svc.routing_diagnostics().unwrap();
@@ -4876,6 +4820,7 @@ mod tests {
             sample_rate: 96_000,
             buffer_frames: 128,
             exclusive_mode: true,
+            safe_buffer_mode: false,
         };
         init.engine = custom_engine;
         init.master.audition_mode = AuditionMode::Both;
@@ -4901,6 +4846,7 @@ mod tests {
             sample_rate: 44_100,
             buffer_frames: 512,
             exclusive_mode: false,
+            safe_buffer_mode: false,
         };
         let potato_snap = potato_state.to_snapshot();
 
@@ -5237,5 +5183,128 @@ mod tests {
                 Some("process_name")
             );
         }
+    }
+
+    #[test]
+    fn discord_stream_safe_guards_feedback_screenshare_leak_and_cable_hijack() {
+        let (svc, audio) = make_service(MixerState::default_studio());
+        *audio.devices.write() = vec![
+            AudioDeviceInfo {
+                id: "hp-1".into(),
+                name: "Headphones".into(),
+                direction: AudioDirection::Output,
+                is_default: true,
+                is_elgato_virtual: false,
+                sample_rate: 48_000,
+                channels: 2,
+            },
+            AudioDeviceInfo {
+                id: "wl-game".into(),
+                name: "Wave Link Game".into(),
+                direction: AudioDirection::Output,
+                is_default: false,
+                is_elgato_virtual: true,
+                sample_rate: 48_000,
+                channels: 2,
+            },
+            AudioDeviceInfo {
+                id: "vb-cable".into(),
+                name: "CABLE Input (VB-Audio Virtual Cable)".into(),
+                direction: AudioDirection::Output,
+                is_default: false,
+                is_elgato_virtual: false,
+                sample_rate: 48_000,
+                channels: 2,
+            },
+        ];
+
+        // 1. Recommended Discord cable (vb-cable) is protected when wl-game is also present.
+        let (blocked, _) = svc.isolation_device_ids_snapshot(None);
+        assert!(blocked.iter().any(|id| id == "vb-cable"));
+
+        // 2. Creating Valorant app channel automatically guards System loopback overlap.
+        let valorant = svc
+            .create_app_channel(AudioAppInfo {
+                pid: 4400,
+                process_name: "VALORANT-Win64-Shipping.exe".into(),
+                display_name: "Valorant".into(),
+                has_active_audio_session: true,
+            })
+            .unwrap();
+        assert_eq!(valorant.kind, ChannelKind::Game);
+        let sys_after = svc
+            .list_channels()
+            .into_iter()
+            .find(|c| c.source == AudioSource::DefaultSystemLoopback)
+            .unwrap();
+        assert!(!sys_after.route_to_monitor && !sys_after.route_to_stream);
+
+        // 3. Put isolated Discord onto Voice Chat with unsafe A1+B1 routing on a Shared endpoint.
+        let voice_id = svc
+            .list_channels()
+            .into_iter()
+            .find(|c| c.kind == ChannelKind::VoiceChat)
+            .unwrap()
+            .id;
+        svc.update_channel(
+            voice_id,
+            ChannelPatch {
+                source: Some(AudioSource::Application {
+                    process_name: "Discord.exe".into(),
+                    pid: Some(4100),
+                    isolated_device_id: Some("wl-game".into()),
+                    isolated_device_name: Some("Wave Link Game".into()),
+                }),
+                route_to_monitor: Some(true),
+                route_to_stream: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let before = svc.routing_diagnostics().unwrap();
+        assert!(before.discord_feedback_risk);
+        assert!(before.discord_screenshare_voice_leak_risk);
+
+        // 4. Shared-only Discord Stream Safe enables Direct Passthrough and clears both risks.
+        let summary_shared = svc.set_discord_stream_safe(true).unwrap();
+        assert!(summary_shared.enabled);
+        assert!(summary_shared.direct_discord_passthrough);
+        assert!(!summary_shared.exclusive_monitor_active);
+        assert_eq!(*audio.reset_pids.read(), vec![4100]);
+        let voice_shared = svc.get_channel(voice_id).unwrap();
+        assert!(!voice_shared.source.is_isolated());
+        assert!(!voice_shared.route_to_monitor && !voice_shared.route_to_stream);
+        let after_shared = svc.routing_diagnostics().unwrap();
+        assert!(!after_shared.discord_feedback_risk);
+        assert!(!after_shared.discord_screenshare_voice_leak_risk);
+        assert!(after_shared.discord_stream_safe_active);
+
+        // 5. Exclusive Monitor hardware keeps isolated Discord on A1 while keeping B1 off.
+        audio.exclusive_active.store(true, Ordering::Relaxed);
+        svc.update_channel(
+            voice_id,
+            ChannelPatch {
+                source: Some(AudioSource::Application {
+                    process_name: "Discord.exe".into(),
+                    pid: Some(4100),
+                    isolated_device_id: Some("wl-game".into()),
+                    isolated_device_name: Some("Wave Link Game".into()),
+                }),
+                route_to_monitor: Some(true),
+                route_to_stream: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let summary_excl = svc.set_discord_stream_safe(true).unwrap();
+        assert!(summary_excl.exclusive_monitor_active);
+        assert!(!summary_excl.direct_discord_passthrough);
+        let voice_excl = svc.get_channel(voice_id).unwrap();
+        assert!(voice_excl.route_to_monitor);
+        assert!(!voice_excl.route_to_stream);
+        let after_excl = svc.routing_diagnostics().unwrap();
+        assert!(!after_excl.discord_feedback_risk);
+        assert!(!after_excl.discord_screenshare_voice_leak_risk);
+        assert!(after_excl.primary_exclusive_active);
     }
 }
