@@ -5,7 +5,7 @@
   <p>A 100% standalone native replacement for Elgato Wave Link &amp; Voicemeeter — single 18.0 MB executable, ~65 MB RAM, zero idle CPU spin, no account or hardware lock-in.</p>
 
   <p>
-    <a href="https://github.com/Ry0x7/AudTato/releases/latest"><img src="https://img.shields.io/badge/release-v0.2.4-0A84FF?style=flat-square" alt="Release v0.2.4" /></a>
+    <a href="https://github.com/Ry0x7/AudTato/releases/latest"><img src="https://img.shields.io/badge/release-v0.2.5-0A84FF?style=flat-square" alt="Release v0.2.5" /></a>
     <img src="https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-1E2430?style=flat-square&logo=windows&logoColor=white" alt="Windows 10/11 x64" />
     <img src="https://img.shields.io/badge/stack-Rust%20%2B%20GPUI%200.3-DEA584?style=flat-square&logo=rust&logoColor=black" alt="Rust + GPUI 0.3" />
     <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-30D158?style=flat-square" alt="MIT License" /></a>
@@ -51,11 +51,11 @@
 
 ### Option 1: Setup Installer (Recommended, No Admin Needed)
 
-[**Download AudTato v0.2.4 Installer (.exe)**](https://github.com/Ry0x7/AudTato/releases/download/v0.2.4/AudTato-Setup-0.2.4-x64.exe) and run it. It installs per-user to `%LOCALAPPDATA%\Programs\AudTato` (no UAC prompt), adds Start Menu / optional Desktop shortcuts and an **Apps & Features** entry, and closes a running AudTato cleanly when upgrading.
+[**Download AudTato v0.2.5 Installer (.exe)**](https://github.com/Ry0x7/AudTato/releases/download/v0.2.5/AudTato-Setup-0.2.5-x64.exe) and run it. It installs per-user to `%LOCALAPPDATA%\Programs\AudTato` (no UAC prompt), adds Start Menu / optional Desktop shortcuts and an **Apps & Features** entry, and closes a running AudTato cleanly when upgrading.
 
 ### Option 2: Portable Release
 
-Download [`AudTato-0.2.4-win64-portable.zip`](https://github.com/Ry0x7/AudTato/releases/download/v0.2.4/AudTato-0.2.4-win64-portable.zip) (or standalone [`audtato.exe`](https://github.com/Ry0x7/AudTato/releases/download/v0.2.4/audtato.exe)) from [**GitHub Releases**](https://github.com/Ry0x7/AudTato/releases/latest), extract it, and run:
+Download [`AudTato-0.2.5-win64-portable.zip`](https://github.com/Ry0x7/AudTato/releases/download/v0.2.5/AudTato-0.2.5-win64-portable.zip) (or standalone [`audtato.exe`](https://github.com/Ry0x7/AudTato/releases/download/v0.2.5/audtato.exe)) from [**GitHub Releases**](https://github.com/Ry0x7/AudTato/releases/latest), extract it, and run:
 
 ```powershell
 # 1-line per-user install (%LOCALAPPDATA%\Programs\AudTato, Start Menu, optional Desktop + Startup):
@@ -65,7 +65,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\install-audtato.ps1 -Deskt
 Or download and install directly in PowerShell:
 
 ```powershell
-$zip = "$env:TEMP\AudTato-portable.zip"; Invoke-WebRequest "https://github.com/Ry0x7/AudTato/releases/download/v0.2.4/AudTato-0.2.4-win64-portable.zip" -OutFile $zip; Expand-Archive $zip "$env:TEMP\AudTato" -Force; & "$env:TEMP\AudTato\install-audtato.ps1" -DesktopShortcut -Startup
+$zip = "$env:TEMP\AudTato-portable.zip"; Invoke-WebRequest "https://github.com/Ry0x7/AudTato/releases/download/v0.2.5/AudTato-0.2.5-win64-portable.zip" -OutFile $zip; Expand-Archive $zip "$env:TEMP\AudTato" -Force; & "$env:TEMP\AudTato\install-audtato.ps1" -DesktopShortcut -Startup
 ```
 
 Uninstall anytime via **Settings → Apps → AudTato** or `.\uninstall-audtato.ps1` (preserves `%LOCALAPPDATA%\AudTato` unless `-RemoveUserData` is passed).
