@@ -12,7 +12,7 @@ first page lets you pick an all-users install instead), creates Start Menu and
 optional Desktop shortcuts with the AudTato logo, registers an
 **Apps & Features** entry, and closes a running AudTato cleanly when upgrading.
 
-Once installed, you can optionally turn on **Settings → App Updates** (off by default) to check GitHub Releases once at launch, verify downloads against `SHA256SUMS.txt`, and upgrade silently in place. See the [AudTato website](https://audlink.chryypt.cv/) for quick downloads and feature highlights.
+Once installed, you can optionally turn on **Settings → App Updates** (off by default) to check GitHub Releases once at launch, verify downloads against `SHA256SUMS.txt`, and upgrade silently in place. See the [AudTato website](https://audtato.ry0x7.dev/) for quick downloads and feature highlights.
 
 ## Instant install from a checkout or the portable zip (no Inno Setup needed)
 

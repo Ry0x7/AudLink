@@ -9,7 +9,7 @@
     <img src="https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-1E2430?style=flat-square&logo=windows&logoColor=white" alt="Windows 10/11 x64" />
     <img src="https://img.shields.io/badge/stack-Rust%20%2B%20GPUI%200.3-DEA584?style=flat-square&logo=rust&logoColor=black" alt="Rust + GPUI 0.3" />
     <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-30D158?style=flat-square" alt="MIT License" /></a>
-    <a href="https://audlink.chryypt.cv/"><img src="https://img.shields.io/badge/website-Live%20Site-5E5CE6?style=flat-square" alt="Live Website" /></a>
+    <a href="https://audtato.ry0x7.dev/"><img src="https://img.shields.io/badge/website-Live%20Site-5E5CE6?style=flat-square" alt="Live Website" /></a>
     <a href="https://github.com/sponsors/Ry0x7"><img src="https://img.shields.io/badge/Sponsor-GitHub-EA4AAA?style=flat-square&logo=githubsponsors&logoColor=white" alt="GitHub Sponsors" /></a>
     <a href="https://ko-fi.com/ry0x7"><img src="https://img.shields.io/badge/Support-Ko--fi-FF5E5B?style=flat-square&logo=kofi&logoColor=white" alt="Ko-fi" /></a>
   </p>
@@ -177,7 +177,7 @@ See [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) for full invariants, module d
 
 ## Documentation & Community
 
-- [Live Website](https://audlink.chryypt.cv/) · [Architecture](./docs/ARCHITECTURE.md) · [Roadmap](./ROADMAP.md) · [Installer Guide](./installer/README.md) · [Optional Virtual Audio Driver](./drivers/audtato-vad/README.md)
+- [Live Website](https://audtato.ry0x7.dev/) · [Architecture](./docs/ARCHITECTURE.md) · [Roadmap](./ROADMAP.md) · [Installer Guide](./installer/README.md) · [Optional Virtual Audio Driver](./drivers/audtato-vad/README.md)
 - [Contributing](./CONTRIBUTING.md) · [Security Policy](./SECURITY.md) · [License (MIT)](./LICENSE)
 
 ## Support AudTato
