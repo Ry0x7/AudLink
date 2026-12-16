@@ -248,6 +248,16 @@ impl OnboardingState {
                 .or_else(|| inputs.first())
                 .map(|d| d.id.clone())
         });
+        let selected_mic_dev = mic_device_id
+            .as_deref()
+            .and_then(|id| inputs.iter().find(|d| d.id == id));
+        let recommended_mode = crate::domain::models::recommended_mic_input_mode(
+            selected_mic_dev.map(|d| d.name.as_str()),
+            selected_mic_dev.map_or(2, |d| d.channels),
+        );
+        let mic_input_mode = mic_ch
+            .filter(|c| c.input_mode != InputChannelMode::Stereo)
+            .map_or(recommended_mode, |c| c.input_mode);
 
         Self {
             step: 0,
@@ -260,7 +270,7 @@ impl OnboardingState {
             dual_output_mode: settings.dual_output_mode,
             audiophile_mode: settings.audiophile_mode,
             mic_device_id,
-            mic_input_mode: mic_ch.map_or(InputChannelMode::MonoLeft, |c| c.input_mode),
+            mic_input_mode,
             ui_mode,
             voice_preset: mic_ch.map_or(VoicePreset::Natural, |c| c.simple_fx.preset),
             setup_micfx: true,
@@ -1873,7 +1883,7 @@ mod tests {
         let settings = UserSettings::default();
         let mut state = MixerState::default_studio();
         let wiz = OnboardingState::new(&[], &state, UiMode::Simple, &settings);
-        assert_eq!(wiz.mic_input_mode, InputChannelMode::MonoLeft);
+        assert_eq!(wiz.mic_input_mode, InputChannelMode::Stereo);
 
         let mic = state
             .channels

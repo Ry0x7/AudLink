@@ -77,6 +77,7 @@ fn resolve_engine_config(
             settings.buffer_frames
         },
         exclusive_mode: settings.exclusive_mode,
+        safe_buffer_mode: settings.safe_buffer_mode,
     };
     if validate_engine_config(&candidate).is_ok() {
         candidate
@@ -627,6 +628,7 @@ mod tests {
             sample_rate: 96_000,
             buffer_frames: 128,
             exclusive_mode: true,
+            safe_buffer_mode: false,
         };
         let mut leaked_potato = MixerState::voicemeeter_potato_preset(&[]);
         leaked_potato.engine = custom_engine;

@@ -497,8 +497,9 @@ impl<'de> Deserialize<'de> for IntellipanConfig {
 
 /// Per-channel input extraction applied before Intellipan and DSP.
 ///
-/// `MonoLeft` mirrors Ch 0 (XLR mic on 2-ch USB interfaces like Focusrite Scarlett Solo)
-/// to L+R so an unplugged Ch 1 Hi-Z instrument jack never injects hum or static.
+/// `Stereo` is the universal default for laptop mics, IEM inline mics, USB mics, and headsets.
+/// `MonoLeft` / `MonoRight` isolates a single preamp channel on 2-channel XLR audio interfaces
+/// so an unplugged second input never injects hum or noise.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InputChannelMode {
@@ -507,6 +508,44 @@ pub enum InputChannelMode {
     MonoLeft,
     MonoRight,
     MonoSum,
+}
+
+/// Recommends an input extraction mode for a microphone device without assuming every user
+/// owns a 2-channel XLR interface: returns `MonoLeft` only for multi-channel XLR interfaces,
+/// and `Stereo` for USB mics, headsets, IEM inline mics, and laptop microphones.
+pub fn recommended_mic_input_mode(device_name: Option<&str>, channels: u16) -> InputChannelMode {
+    if channels < 2 {
+        return InputChannelMode::Stereo;
+    }
+    let Some(lower) = device_name.map(|n| n.trim().to_ascii_lowercase()) else {
+        return InputChannelMode::Stereo;
+    };
+    const TWO_CH_XLR_HINTS: &[&str] = &[
+        "focusrite",
+        "scarlett",
+        "presonus",
+        "audiobox",
+        "steinberg",
+        "behringer",
+        "umc",
+        "audient",
+        "motu",
+        "ssl 2",
+        "volt",
+        "minifuse",
+        "mackie",
+        "m-audio",
+        "komplete audio",
+        "goxlr",
+        "wave xlr",
+        "analogue 1 + 2",
+        "analog 1 + 2",
+    ];
+    if TWO_CH_XLR_HINTS.iter().any(|k| lower.contains(k)) {
+        InputChannelMode::MonoLeft
+    } else {
+        InputChannelMode::Stereo
+    }
 }
 
 /// One-click voice chain presets.
@@ -1323,11 +1362,7 @@ impl ChannelState {
             .color_accent
             .unwrap_or_else(|| config.kind.default_accent_hex().to_owned());
         let input_device_id = config.input_device_id.filter(|id| !id.trim().is_empty());
-        let input_mode = if config.kind == ChannelKind::Mic {
-            InputChannelMode::MonoLeft
-        } else {
-            InputChannelMode::Stereo
-        };
+        let input_mode = InputChannelMode::Stereo;
         let mut state = Self {
             id: ChannelId::new(),
             name: config.name.trim().to_owned(),
@@ -1920,10 +1955,15 @@ pub struct AudioDeviceInfo {
 
 /// Real-time audio engine stream parameters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AudioEngineConfig {
     pub sample_rate: u32,
     pub buffer_frames: u32,
     pub exclusive_mode: bool,
+    /// Uses triple-period shared buffering & wider adaptive jitter cushions for laptop codecs
+    /// (Realtek/AMD ACP) and TRRS inline-mic IEMs.
+    #[serde(default)]
+    pub safe_buffer_mode: bool,
 }
 
 impl Default for AudioEngineConfig {
@@ -1932,6 +1972,7 @@ impl Default for AudioEngineConfig {
             sample_rate: DEFAULT_SAMPLE_RATE,
             buffer_frames: DEFAULT_BUFFER_FRAMES,
             exclusive_mode: false,
+            safe_buffer_mode: false,
         }
     }
 }
@@ -2468,4 +2509,38 @@ pub enum MixerEvent {
         revision: u64,
         name: String,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recommended_mic_input_mode_defaults_to_stereo_for_general_users() {
+        assert_eq!(
+            recommended_mic_input_mode(Some("Microphone Array (AMD Audio Device)"), 2),
+            InputChannelMode::Stereo
+        );
+        assert_eq!(
+            recommended_mic_input_mode(Some("Headset Microphone (HyperX Cloud II)"), 1),
+            InputChannelMode::Stereo
+        );
+        assert_eq!(
+            recommended_mic_input_mode(Some("Microphone (Elgato Wave:3)"), 2),
+            InputChannelMode::Stereo
+        );
+        assert_eq!(
+            recommended_mic_input_mode(Some("Analogue 1 + 2 (Focusrite USB Audio)"), 2),
+            InputChannelMode::MonoLeft
+        );
+        assert_eq!(
+            recommended_mic_input_mode(Some("PreSonus AudioBox USB 96"), 2),
+            InputChannelMode::MonoLeft
+        );
+        // Even an XLR interface with 1 reported channel stays Stereo (nothing to split).
+        assert_eq!(
+            recommended_mic_input_mode(Some("Focusrite USB Audio"), 1),
+            InputChannelMode::Stereo
+        );
+    }
 }

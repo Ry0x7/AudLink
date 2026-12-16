@@ -3742,7 +3742,7 @@ mod tests {
             .unwrap();
         assert!(!sys.route_to_monitor && sys.route_to_stream);
         assert!(!mic.route_to_monitor && mic.route_to_stream);
-        assert_eq!(mic.input_mode, InputChannelMode::MonoLeft);
+        assert_eq!(mic.input_mode, InputChannelMode::Stereo);
         assert_eq!(sys.input_mode, InputChannelMode::Stereo);
 
         let changed = svc
@@ -4876,6 +4876,7 @@ mod tests {
             sample_rate: 96_000,
             buffer_frames: 128,
             exclusive_mode: true,
+            safe_buffer_mode: false,
         };
         init.engine = custom_engine;
         init.master.audition_mode = AuditionMode::Both;
@@ -4901,6 +4902,7 @@ mod tests {
             sample_rate: 44_100,
             buffer_frames: 512,
             exclusive_mode: false,
+            safe_buffer_mode: false,
         };
         let potato_snap = potato_state.to_snapshot();
 

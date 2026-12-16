@@ -400,6 +400,9 @@ pub struct UserSettings {
     pub sample_rate: u32,
     pub buffer_frames: u32,
     pub exclusive_mode: bool,
+    /// Uses wider shared buffer + adaptive jitter cushion for laptop codecs & IEM mics.
+    #[serde(default)]
+    pub safe_buffer_mode: bool,
     /// Opt-in: check GitHub Releases once at launch (never polls).
     pub auto_update: bool,
     #[serde(default)]
@@ -510,6 +513,7 @@ impl Default for UserSettings {
             sample_rate: 48_000,
             buffer_frames: 256,
             exclusive_mode: false,
+            safe_buffer_mode: false,
             auto_update: false,
             voicemeeter_mode: false,
             auto_separate_apps_on_launch: false,

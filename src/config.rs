@@ -160,6 +160,7 @@ impl AppConfig {
             sample_rate: self.sample_rate,
             buffer_frames: self.buffer_frames,
             exclusive_mode: false,
+            safe_buffer_mode: false,
         }
     }
 

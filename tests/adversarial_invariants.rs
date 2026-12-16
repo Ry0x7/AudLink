@@ -189,6 +189,7 @@ fn edge_block_sizes_and_rapid_sample_rate_transitions() {
             sample_rate: sr,
             buffer_frames: 1024,
             exclusive_mode: false,
+            safe_buffer_mode: false,
         });
         assert_eq!(engine.sample_rate(), sr);
 

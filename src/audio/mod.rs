@@ -5,11 +5,13 @@ pub mod app_discovery;
 pub mod app_routing;
 pub mod elgato;
 pub mod extras;
+pub(crate) mod jitter;
 pub mod mixer_engine;
 pub mod mock;
 #[cfg(windows)]
 pub mod process_loopback;
 pub mod recorder;
+pub(crate) mod routing_plan;
 pub mod soundboard;
 pub mod wasapi_backend;
 

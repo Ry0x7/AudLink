@@ -1506,8 +1506,9 @@ mod tests {
     #[test]
     fn mic_mono_left_completely_ignores_noisy_ch2_hiz_input() {
         let mut state = MixerState::empty();
-        let mic = chan("Shure MV7+", ChannelKind::Mic, 0);
-        assert_eq!(mic.input_mode, InputChannelMode::MonoLeft);
+        let mut mic = chan("Shure MV7+", ChannelKind::Mic, 0);
+        assert_eq!(mic.input_mode, InputChannelMode::Stereo);
+        mic.input_mode = InputChannelMode::MonoLeft;
         state.channels = vec![mic];
 
         let mut engine = AudioMixerEngine::new(48_000, 256);

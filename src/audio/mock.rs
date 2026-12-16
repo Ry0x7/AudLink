@@ -841,6 +841,7 @@ mod tests {
             sample_rate: 44_100,
             buffer_frames: 512,
             exclusive_mode: false,
+            safe_buffer_mode: false,
         };
         backend.reconfigure(&big, &state).unwrap();
         assert_eq!(backend.status().sample_rate, 44_100);

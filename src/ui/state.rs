@@ -352,6 +352,7 @@ pub struct MixerView {
     pub(crate) draft_sample_rate: u32,
     pub(crate) draft_buffer_frames: u32,
     pub(crate) draft_exclusive_mode: bool,
+    pub(crate) draft_safe_buffer_mode: bool,
     pub(crate) vst_path_draft: String,
     pub(crate) detected_voicemeeter_xmls: Vec<PathBuf>,
 
@@ -568,6 +569,7 @@ impl MixerView {
         let draft_sample_rate = engine_status.sample_rate;
         let draft_buffer_frames = engine_status.buffer_frames;
         let draft_exclusive_mode = settings.exclusive_mode;
+        let draft_safe_buffer_mode = settings.safe_buffer_mode;
         let mini_mode = settings.mini_mode;
         let detected_voicemeeter_xmls = detect_voicemeeter_xml_paths();
 
@@ -656,6 +658,7 @@ impl MixerView {
             draft_sample_rate,
             draft_buffer_frames,
             draft_exclusive_mode,
+            draft_safe_buffer_mode,
             vst_path_draft: String::new(),
             detected_voicemeeter_xmls,
             focused_field: None,
@@ -4005,6 +4008,7 @@ impl MixerView {
             sample_rate: self.draft_sample_rate,
             buffer_frames: self.draft_buffer_frames,
             exclusive_mode: self.draft_exclusive_mode,
+            safe_buffer_mode: self.draft_safe_buffer_mode,
         };
         let res = self.service.reconfigure_engine(next);
         if self.commit(res, cx).is_some() {
@@ -4012,6 +4016,7 @@ impl MixerView {
             self.settings.sample_rate = next.sample_rate;
             self.settings.buffer_frames = next.buffer_frames;
             self.settings.exclusive_mode = next.exclusive_mode;
+            self.settings.safe_buffer_mode = next.safe_buffer_mode;
             self.save_user_settings();
             self.push_toast(
                 format!(
