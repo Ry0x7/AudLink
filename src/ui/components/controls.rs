@@ -119,6 +119,17 @@ pub enum SliderInput {
 pub type SliderHandler = Rc<dyn Fn(&mut MixerView, SliderInput, &mut Context<MixerView>)>;
 pub type ViewAction = Rc<dyn Fn(&mut MixerView, &mut Context<MixerView>)>;
 
+pub(crate) type SliderRatioFn = Rc<dyn Fn(Bounds<Pixels>, gpui::Point<Pixels>) -> Option<f32>>;
+
+/// Captured active slider drag so fast cursor drags remain clamped cleanly at `0%`/`100%`
+/// even after the pointer leaves the slider's local painted bounds.
+#[derive(Clone)]
+pub(crate) struct ActiveSliderDrag {
+    pub handler: SliderHandler,
+    pub bounds: Rc<Cell<Bounds<Pixels>>>,
+    pub to_ratio: SliderRatioFn,
+}
+
 const THUMB: f32 = 16.0;
 const TRACK: f32 = 8.0;
 
@@ -416,21 +427,30 @@ pub(crate) fn slider_gestures(
     to_ratio: impl Fn(Bounds<Pixels>, gpui::Point<Pixels>) -> Option<f32> + Clone + 'static,
     cx: &mut Context<MixerView>,
 ) -> Stateful<Div> {
-    let (h_down, b_down, r_down) = (handler.clone(), bounds.clone(), to_ratio.clone());
+    let to_ratio_rc: SliderRatioFn = Rc::new(to_ratio.clone());
+    let (h_down, b_down, r_down) = (handler.clone(), bounds.clone(), to_ratio_rc.clone());
     let h_move = handler.clone();
     el.on_mouse_down(
         MouseButton::Left,
         cx.listener(move |view, ev: &MouseDownEvent, _, cx| {
             cx.stop_propagation();
             if ev.click_count >= 2 {
+                view.active_slider = None;
                 h_down(view, SliderInput::Reset, cx);
-            } else if let Some(r) = r_down(b_down.get(), ev.position) {
-                h_down(view, SliderInput::Set(r), cx);
+            } else {
+                view.active_slider = Some(ActiveSliderDrag {
+                    handler: h_down.clone(),
+                    bounds: b_down.clone(),
+                    to_ratio: r_down.clone(),
+                });
+                if let Some(r) = r_down(b_down.get(), ev.position) {
+                    h_down(view, SliderInput::Set(r), cx);
+                }
             }
         }),
     )
     .on_mouse_move(cx.listener(move |view, ev: &MouseMoveEvent, _, cx| {
-        if ev.dragging() {
+        if ev.dragging() && view.active_slider.is_none() {
             if let Some(r) = to_ratio(bounds.get(), ev.position) {
                 h_move(view, SliderInput::Set(r), cx);
             }

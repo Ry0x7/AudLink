@@ -58,18 +58,35 @@ impl MixerView {
             "SHRD"
         };
         let xruns = self.engine_status.xrun_count;
-        let status_color = if xruns > 0 {
-            p.warn
-        } else if self.engine_status.exclusive_active {
-            p.success
+        let pro = self.is_pro();
+        let (pill_label, status_color) = if pro {
+            let color = if xruns > 0 {
+                p.warn
+            } else if self.engine_status.exclusive_active {
+                p.success
+            } else {
+                p.text_secondary
+            };
+            (
+                format!("{sr_khz:.1}k · {lat_ms:.1}ms · {fmt_tag} · {xruns} XR"),
+                color,
+            )
+        } else if xruns > 0 {
+            ("Audio Dropouts".to_owned(), p.warn)
+        } else if !running {
+            ("Paused".to_owned(), p.text_muted)
+        } else if self.state.master.discord_stream_safe {
+            ("Discord Safe".to_owned(), p.success)
+        } else if self.state.engine.safe_buffer_mode {
+            ("Safe Mode".to_owned(), p.accent)
         } else {
-            p.text_secondary
+            ("Live".to_owned(), p.success)
         };
-        let telemetry = div()
+        let mut telemetry = div()
             .id("tb-pro-telemetry")
             .flex_none()
             .h(px(26.0))
-            .px(px(9.0))
+            .px(px(if pro { 9.0 } else { 11.0 }))
             .flex()
             .items_center()
             .gap(px(6.0))
@@ -81,9 +98,7 @@ impl MixerView {
             } else {
                 p.border_subtle
             })
-            .text_size(px(10.5))
-            .font_family(MONO_FONT_FAMILY)
-            .font_features(tabular_nums())
+            .text_size(px(if pro { 10.5 } else { 11.0 }))
             .text_color(status_color)
             .cursor_pointer()
             .hover(|s| s.bg(p.bg_hover).border_color(p.border_default))
@@ -91,10 +106,20 @@ impl MixerView {
             .on_click(cx.listener(|view, _, _, cx| {
                 view.settings_tab = SettingsTab::Audio;
                 view.navigate(NavPage::Settings, cx);
-            }))
-            .child(format!(
-                "{sr_khz:.1}k · {lat_ms:.1}ms · {fmt_tag} · {xruns} XR"
-            ));
+            }));
+        if pro {
+            telemetry = telemetry
+                .font_family(MONO_FONT_FAMILY)
+                .font_features(tabular_nums());
+        } else {
+            telemetry = telemetry.font_weight(FontWeight::MEDIUM).child(
+                div()
+                    .size(px(6.0))
+                    .rounded(px(RADIUS_PILL))
+                    .bg(status_color),
+            );
+        }
+        let telemetry = telemetry.child(pill_label);
 
         let center_cluster = div().flex_none().flex().items_center().child(telemetry);
         let theme_icon = if self.is_dark() { SUN } else { MOON };

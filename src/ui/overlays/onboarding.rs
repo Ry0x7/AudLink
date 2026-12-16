@@ -1,6 +1,6 @@
 //! Seamless-transition 4-step Setup Wizard: Wave Link / Voicemeeter / Fresh path presets
 //! (with 1-click Voicemeeter `.xml` import), physical-first Dual Output + Audiophile Mode,
-//! XLR input channel + voice preset, Easy Discord / OBS MicFX on one VB-Cable, and a review step.
+//! general mic input mode + voice preset, Easy Discord / OBS MicFX on one VB-Cable, and review.
 
 use std::path::Path;
 use std::rc::Rc;
@@ -42,18 +42,20 @@ const LAST_STEP: usize = 3;
 /// Name of the auto-created Discord / OBS mic mix.
 pub(crate) const MICFX_MIX_NAME: &str = "MicFX";
 
-/// XLR input extraction choices shown in Step 2.
-pub(crate) const XLR_MODES: [(&str, InputChannelMode); 3] = [
-    ("Mono Left (Ch 1)", InputChannelMode::MonoLeft),
-    ("Mono Right (Ch 2)", InputChannelMode::MonoRight),
-    ("Stereo", InputChannelMode::Stereo),
+/// Mic channel extraction choices shown in Step 2 (universal `Stereo` default first).
+pub(crate) const MIC_INPUT_MODES: [(&str, InputChannelMode); 3] = [
+    ("Stereo (Default)", InputChannelMode::Stereo),
+    ("Left Only (Ch 1)", InputChannelMode::MonoLeft),
+    ("Right Only (Ch 2)", InputChannelMode::MonoRight),
 ];
 
 /// 1-click voice presets shown in Step 2.
-pub(crate) const VOICE_PRESETS: [(&str, VoicePreset); 4] = [
+pub(crate) const VOICE_PRESETS: [(&str, VoicePreset); 6] = [
     ("Natural", VoicePreset::Natural),
+    ("Auto-Level", VoicePreset::StudioAutoLevel),
     ("Podcast", VoicePreset::PodcastWarm),
     ("Broadcast", VoicePreset::Broadcast),
+    ("Gaming Comms", VoicePreset::GamingComms),
     ("Quiet Room", VoicePreset::QuietRoom),
 ];
 
@@ -474,7 +476,7 @@ impl MixerView {
             2 => (
                 MICROPHONE,
                 "Microphone & Discord MicFX",
-                "Choose your mic, XLR input and voice preset, then send it to Discord or OBS.",
+                "Choose your mic, input mode, and voice preset, then send it to Discord or OBS.",
             ),
             _ => (
                 CHECK,
@@ -1184,6 +1186,7 @@ impl MixerView {
                 .on_click(cx.listener(|v, _, _, cx| {
                     if let Some(w) = &mut v.onboarding {
                         w.mic_device_id = None;
+                        w.mic_input_mode = InputChannelMode::Stereo;
                         cx.notify();
                     }
                 })),
@@ -1193,6 +1196,8 @@ impl MixerView {
             mic_list = mic_list.child(section_label("Physical Microphones & Audio Interfaces", p));
             for (idx, dev) in physical.iter().enumerate() {
                 let dev_id = dev.id.clone();
+                let dev_name = dev.name.clone();
+                let dev_ch = dev.channels;
                 let selected = wiz.mic_device_id.as_deref() == Some(dev_id.as_str());
                 let meta = if dev.is_default {
                     Some("Windows default · Physical")
@@ -1211,6 +1216,10 @@ impl MixerView {
                     .on_click(cx.listener(move |v, _, _, cx| {
                         if let Some(w) = &mut v.onboarding {
                             w.mic_device_id = Some(dev_id.clone());
+                            w.mic_input_mode = crate::domain::models::recommended_mic_input_mode(
+                                Some(&dev_name),
+                                dev_ch,
+                            );
                             cx.notify();
                         }
                     })),
@@ -1222,6 +1231,8 @@ impl MixerView {
             mic_list = mic_list.child(section_label("Virtual Endpoints", p));
             for (idx, dev) in virtuals.iter().enumerate() {
                 let dev_id = dev.id.clone();
+                let dev_name = dev.name.clone();
+                let dev_ch = dev.channels;
                 let selected = wiz.mic_device_id.as_deref() == Some(dev_id.as_str());
                 mic_list = mic_list.child(
                     device_option_row(
@@ -1235,6 +1246,10 @@ impl MixerView {
                     .on_click(cx.listener(move |v, _, _, cx| {
                         if let Some(w) = &mut v.onboarding {
                             w.mic_device_id = Some(dev_id.clone());
+                            w.mic_input_mode = crate::domain::models::recommended_mic_input_mode(
+                                Some(&dev_name),
+                                dev_ch,
+                            );
                             cx.notify();
                         }
                     })),
@@ -1246,11 +1261,11 @@ impl MixerView {
             Rc::new(move |v, cx| v.update_wizard(cx, |w| w.mic_input_mode = mode))
         };
         let xlr_row = labeled_row(
-            "XLR Input",
-            Some("Mono Left / Right keeps a 2-ch interface's unused input silent."),
+            "Mic Input Mode",
+            Some("Stereo fits headset/USB/laptop mics; Left/Right isolates a 2-ch interface jack."),
             segmented(
                 "wiz-xlr-mode",
-                XLR_MODES
+                MIC_INPUT_MODES
                     .into_iter()
                     .map(|(label, mode)| (label.into(), wiz.mic_input_mode == mode, xlr_act(mode)))
                     .collect(),
@@ -1465,7 +1480,7 @@ impl MixerView {
         let mic = format!(
             "{} · {} · {}",
             device_display_name(wiz.mic_device_id.as_deref(), &inputs, "System Default"),
-            XLR_MODES
+            MIC_INPUT_MODES
                 .iter()
                 .find(|(_, m)| *m == wiz.mic_input_mode)
                 .map_or("Mono Sum", |(l, _)| *l),
@@ -1894,15 +1909,45 @@ mod tests {
         let wiz = OnboardingState::new(&[], &state, UiMode::Simple, &settings);
         assert_eq!(wiz.mic_input_mode, InputChannelMode::MonoRight);
 
-        let modes: Vec<_> = XLR_MODES.iter().map(|(_, m)| *m).collect();
+        let modes: Vec<_> = MIC_INPUT_MODES.iter().map(|(_, m)| *m).collect();
         assert_eq!(
             modes,
             vec![
+                InputChannelMode::Stereo,
                 InputChannelMode::MonoLeft,
-                InputChannelMode::MonoRight,
-                InputChannelMode::Stereo
+                InputChannelMode::MonoRight
             ]
         );
+    }
+
+    #[test]
+    fn onboarding_defaults_use_stereo_for_laptop_and_headset_mics() {
+        let devices = vec![
+            AudioDeviceInfo {
+                id: "realtek-mic".into(),
+                name: "Microphone Array (AMD Audio Device)".into(),
+                direction: AudioDirection::Input,
+                is_default: true,
+                is_elgato_virtual: false,
+                sample_rate: 48_000,
+                channels: 2,
+            },
+            AudioDeviceInfo {
+                id: "out-realtek".into(),
+                name: "Headphones (Realtek(R) Audio)".into(),
+                direction: AudioDirection::Output,
+                is_default: true,
+                is_elgato_virtual: false,
+                sample_rate: 48_000,
+                channels: 2,
+            },
+        ];
+        let settings = UserSettings::default();
+        let state = MixerState::default_studio();
+        let wiz = OnboardingState::new(&devices, &state, UiMode::Simple, &settings);
+        assert_eq!(wiz.mic_device_id.as_deref(), Some("realtek-mic"));
+        assert_eq!(wiz.mic_input_mode, InputChannelMode::Stereo);
+        assert_eq!(wiz.output_device_id.as_deref(), Some("out-realtek"));
     }
 
     #[test]

@@ -19,7 +19,9 @@ use crate::ui::design::tokens::{RADIUS_CONTROL, RADIUS_MODAL, RADIUS_PILL};
 use crate::ui::design::typography::{
     tabular_nums, MONO_FONT_FAMILY, TEXT_BODY, TEXT_CAPTION, TEXT_CONTROL, TEXT_SECTION,
 };
-use crate::ui::model::source_display_name;
+use crate::ui::model::{
+    app_volume_scalar_to_slider, app_volume_slider_to_scalar, source_display_name,
+};
 use crate::ui::pages::channel_card::sessions_for_channel;
 use crate::ui::state::{clamp_scroll_y, MixerView};
 
@@ -205,8 +207,9 @@ impl MixerView {
                 let is_last = idx + 1 == count;
                 let clean_name = session_clean_display_name(sess);
                 let cur_vol = sess.volume.clamp(0.0, 1.0);
+                let ui_pos = app_volume_scalar_to_slider(cur_vol);
                 let muted = sess.muted;
-                let pct = format!("{}%", (cur_vol * 100.0).round() as u32);
+                let pct = format!("{}%", (ui_pos * 100.0).round() as u32);
                 let ep_vol = sess.endpoint_id.clone();
                 let proc_vol = sess.process_name.clone();
                 let pid_vol = sess.pid;
@@ -278,21 +281,21 @@ impl MixerView {
                             format!("apps-modal-sldr-{}-{}-{}", ch_id.0, sess.pid, idx).into(),
                         ),
                         false,
-                        cur_vol,
+                        ui_pos,
                         fill,
                         &p,
                         cx,
                         move |view, input, cx| {
-                            let next = match input {
+                            let next_pos = match input {
                                 SliderInput::Set(v) => v.clamp(0.0, 1.0),
-                                SliderInput::Step(d) => (cur_vol + d * 0.05).clamp(0.0, 1.0),
+                                SliderInput::Step(d) => (ui_pos + d * 0.05).clamp(0.0, 1.0),
                                 SliderInput::Reset => 1.0,
                             };
                             view.set_app_session_volume(
                                 ep_vol.clone(),
                                 proc_vol.clone(),
                                 Some(pid_vol),
-                                next,
+                                app_volume_slider_to_scalar(next_pos),
                                 cx,
                             );
                         },

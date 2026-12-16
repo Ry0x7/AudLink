@@ -13,14 +13,19 @@ use gpui::{
 };
 
 use crate::domain::models::{
-    AudioSource, ChannelId, ChannelKind, ChannelState, EqBandKind, EqConfig, EqPreset,
-    InputChannelMode, OrbitPattern, PluginDescriptor, PluginFormat, PluginSlotState, SpatialConfig,
-    SpatialMode, SpatialPreset, VoicePreset, DEFAULT_ANTI_FEEDBACK_SHIFT_HZ, EQ_BAND_COUNT,
-    MAX_ANTI_FEEDBACK_SHIFT_HZ, MAX_COMP_MAKEUP_DB, MAX_COMP_RATIO, MAX_COMP_THRESHOLD_DB,
-    MAX_EQ_FREQ_HZ, MAX_EQ_GAIN_DB, MAX_EQ_Q, MAX_GATE_RELEASE_MS, MAX_GATE_THRESHOLD_DB,
-    MAX_LIMITER_CEILING_DB, MAX_SPATIAL_AZIMUTH_DEG, MAX_SPATIAL_CROSSFEED, MAX_SPATIAL_DEPTH,
-    MAX_SPATIAL_ORBIT_RATE_HZ, MAX_SPATIAL_WIDTH, MIN_ANTI_FEEDBACK_SHIFT_HZ, MIN_COMP_MAKEUP_DB,
-    MIN_COMP_RATIO, MIN_COMP_THRESHOLD_DB, MIN_EQ_FREQ_HZ, MIN_EQ_GAIN_DB, MIN_EQ_Q,
+    AudioEnhancerPreset, AudioSource, ChannelId, ChannelKind, ChannelState, EqBandKind, EqConfig,
+    EqPreset, InputChannelMode, OrbitPattern, PluginDescriptor, PluginFormat, PluginSlotState,
+    SpatialConfig, SpatialMode, SpatialPreset, VoicePreset, DEFAULT_ANTI_FEEDBACK_SHIFT_HZ,
+    EQ_BAND_COUNT, MAX_AGC_BOOST_DB, MAX_AGC_CUT_DB, MAX_AGC_FLOOR_DB, MAX_AGC_TARGET_LUFS,
+    MAX_ANTI_FEEDBACK_SHIFT_HZ, MAX_COMP_KNEE_DB, MAX_COMP_MAKEUP_DB, MAX_COMP_RATIO,
+    MAX_COMP_THRESHOLD_DB, MAX_DUCK_ATTACK_MS, MAX_DUCK_DEPTH_DB, MAX_DUCK_RELEASE_MS,
+    MAX_DUCK_THRESHOLD_DB, MAX_EQ_FREQ_HZ, MAX_EQ_GAIN_DB, MAX_EQ_Q, MAX_GATE_HYSTERESIS_DB,
+    MAX_GATE_RANGE_DB, MAX_GATE_RELEASE_MS, MAX_GATE_THRESHOLD_DB, MAX_LIMITER_CEILING_DB,
+    MAX_SPATIAL_AZIMUTH_DEG, MAX_SPATIAL_CROSSFEED, MAX_SPATIAL_DEPTH, MAX_SPATIAL_ORBIT_RATE_HZ,
+    MAX_SPATIAL_WIDTH, MIN_AGC_FLOOR_DB, MIN_AGC_TARGET_LUFS, MIN_ANTI_FEEDBACK_SHIFT_HZ,
+    MIN_COMP_KNEE_DB, MIN_COMP_MAKEUP_DB, MIN_COMP_RATIO, MIN_COMP_THRESHOLD_DB,
+    MIN_DUCK_ATTACK_MS, MIN_DUCK_DEPTH_DB, MIN_DUCK_RELEASE_MS, MIN_DUCK_THRESHOLD_DB,
+    MIN_EQ_FREQ_HZ, MIN_EQ_GAIN_DB, MIN_EQ_Q, MIN_GATE_HYSTERESIS_DB, MIN_GATE_RANGE_DB,
     MIN_GATE_RELEASE_MS, MIN_GATE_THRESHOLD_DB, MIN_LIMITER_CEILING_DB, MIN_SPATIAL_AZIMUTH_DEG,
     MIN_SPATIAL_CROSSFEED, MIN_SPATIAL_DEPTH, MIN_SPATIAL_ORBIT_RATE_HZ, MIN_SPATIAL_WIDTH,
 };
@@ -197,15 +202,17 @@ pub(crate) enum QuickEqPreset {
     PodcastWarm,
     BroadcastCrisp,
     DeMud,
+    FpsFootsteps,
 }
 
 impl QuickEqPreset {
-    const ALL: [(Self, &'static str); 5] = [
+    const ALL: [(Self, &'static str); 6] = [
         (Self::Flat, "Flat"),
         (Self::VoicePresence, "Voice Presence"),
         (Self::PodcastWarm, "Podcast Warm"),
         (Self::BroadcastCrisp, "Broadcast Crisp"),
         (Self::DeMud, "De-Mud"),
+        (Self::FpsFootsteps, "FPS Footsteps"),
     ];
 
     pub(crate) fn to_eq_config(self) -> EqConfig {
@@ -214,6 +221,7 @@ impl QuickEqPreset {
             Self::VoicePresence => EqPreset::VoiceClarity.to_eq_config(),
             Self::PodcastWarm => EqPreset::Podcast.to_eq_config(),
             Self::BroadcastCrisp => EqPreset::BroadcastWarmth.to_eq_config(),
+            Self::FpsFootsteps => EqPreset::FpsFootsteps.to_eq_config(),
             Self::DeMud => {
                 let mut eq = EqConfig {
                     enabled: true,
@@ -231,11 +239,13 @@ impl QuickEqPreset {
     }
 }
 
-/// Five 1-click Voice Chain presets mapped onto domain `VoicePreset`.
-const EFFECTS_VOICE_PRESETS: [(VoicePreset, &str); 5] = [
+/// Seven 1-click Voice Chain presets mapped onto domain `VoicePreset`.
+const EFFECTS_VOICE_PRESETS: [(VoicePreset, &str); 7] = [
     (VoicePreset::Natural, "Clean"),
+    (VoicePreset::StudioAutoLevel, "Auto-Level"),
     (VoicePreset::PodcastWarm, "Podcast"),
     (VoicePreset::Broadcast, "Broadcast"),
+    (VoicePreset::GamingComms, "Gaming Comms"),
     (VoicePreset::QuietRoom, "Streaming"),
     (VoicePreset::CrispClear, "Voice Clarity"),
 ];
@@ -327,10 +337,14 @@ fn active_fx_stage_count(ch: &ChannelState) -> usize {
     }
     let built_in = [
         d.eq.enabled || d.eq.high_pass.enabled,
+        d.auto_gain.enabled,
+        d.voice_enhancer.enabled,
         d.noise_suppression.enabled,
         d.de_esser.enabled,
         d.noise_gate.enabled,
         d.compressor.enabled,
+        d.audio_enhancer.enabled,
+        d.sidechain_duck.enabled,
         d.limiter.enabled,
         d.spatial.mode != SpatialMode::Off,
         ch.intellipan.enabled,
@@ -361,7 +375,7 @@ pub(crate) fn format_pill(fmt: PluginFormat, p: &Palette) -> Div {
         .child(label)
 }
 
-/// True for microphones or hardware input channels where Focusrite XLR mono extraction applies.
+/// True for microphones or hardware input channels where channel mode selection applies.
 pub(crate) fn is_hardware_input_channel(ch: &ChannelState) -> bool {
     ch.kind == ChannelKind::Mic
         || matches!(
@@ -370,7 +384,7 @@ pub(crate) fn is_hardware_input_channel(ch: &ChannelState) -> bool {
         )
 }
 
-/// Shared Focusrite / 2-ch interface `Input Channel` segmented selector (`Ch 1 (XLR) | Ch 2 | Stereo | Mono`).
+/// Shared `Input Channel` segmented selector (`Stereo | Left (Ch 1) | Right (Ch 2) | Mono Sum`).
 pub(crate) fn render_input_mode_selector(
     ch: &ChannelState,
     seg_id: &'static str,
@@ -409,22 +423,22 @@ pub(crate) fn render_input_mode_selector(
                     seg_id,
                     vec![
                         (
-                            "Ch 1 (XLR)".into(),
-                            cur == InputChannelMode::MonoLeft,
-                            make_action(InputChannelMode::MonoLeft),
-                        ),
-                        (
-                            "Ch 2".into(),
-                            cur == InputChannelMode::MonoRight,
-                            make_action(InputChannelMode::MonoRight),
-                        ),
-                        (
                             "Stereo".into(),
                             cur == InputChannelMode::Stereo,
                             make_action(InputChannelMode::Stereo),
                         ),
                         (
-                            "Mono".into(),
+                            "Left (Ch 1)".into(),
+                            cur == InputChannelMode::MonoLeft,
+                            make_action(InputChannelMode::MonoLeft),
+                        ),
+                        (
+                            "Right (Ch 2)".into(),
+                            cur == InputChannelMode::MonoRight,
+                            make_action(InputChannelMode::MonoRight),
+                        ),
+                        (
+                            "Mono Sum".into(),
                             cur == InputChannelMode::MonoSum,
                             make_action(InputChannelMode::MonoSum),
                         ),
@@ -437,7 +451,7 @@ pub(crate) fn render_input_mode_selector(
             div()
                 .text_size(px(TEXT_CAPTION))
                 .text_color(p.text_muted)
-                .child("Focusrite / 2-ch USB interfaces: pick Ch 1 (XLR) to mirror your mic cleanly and mute unplugged Ch 2 Hi-Z static."),
+                .child("Most headset, laptop, and USB mics use Stereo. For 2-channel XLR audio interfaces, pick Left (Ch 1) or Right (Ch 2) to mute the unused input."),
         )
 }
 
@@ -1306,6 +1320,11 @@ impl MixerView {
         let gate = dsp.noise_gate;
         let comp = dsp.compressor;
         let lim = dsp.limiter;
+        let agc = dsp.auto_gain;
+        let ve = dsp.voice_enhancer;
+        let ae = dsp.audio_enhancer;
+        let sd = dsp.sidechain_duck;
+        let is_mic = is_hardware_input_channel(ch);
 
         // 1-click Voice Presets bar
         let mut preset_pills = div().flex().flex_wrap().gap(px(8.0));
@@ -1819,7 +1838,88 @@ impl MixerView {
                         cx,
                     );
                 },
-            ));
+            ))
+            .child(param_slider_row(
+                "eff-gate-hys",
+                "Hysteresis",
+                format!("{:.1} dB", gate.hysteresis_db),
+                range_to_ratio(
+                    gate.hysteresis_db,
+                    MIN_GATE_HYSTERESIS_DB,
+                    MAX_GATE_HYSTERESIS_DB,
+                ),
+                p.success,
+                p,
+                cx,
+                move |view, input, cx| {
+                    view.mutate_channel_dsp(
+                        id,
+                        |d| {
+                            d.noise_gate.hysteresis_db = next_linear(
+                                input,
+                                d.noise_gate.hysteresis_db,
+                                MIN_GATE_HYSTERESIS_DB,
+                                MAX_GATE_HYSTERESIS_DB,
+                                0.5,
+                                4.0,
+                            );
+                        },
+                        cx,
+                    );
+                },
+            ))
+            .child(param_slider_row(
+                "eff-gate-rng",
+                "Range",
+                format_db(gate.range_db),
+                range_to_ratio(gate.range_db, MIN_GATE_RANGE_DB, MAX_GATE_RANGE_DB),
+                p.success,
+                p,
+                cx,
+                move |view, input, cx| {
+                    view.mutate_channel_dsp(
+                        id,
+                        |d| {
+                            d.noise_gate.range_db = next_linear(
+                                input,
+                                d.noise_gate.range_db,
+                                MIN_GATE_RANGE_DB,
+                                MAX_GATE_RANGE_DB,
+                                2.0,
+                                -60.0,
+                            );
+                        },
+                        cx,
+                    );
+                },
+            ))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .pt(px(2.0))
+                    .child(
+                        div()
+                            .text_size(px(TEXT_CAPTION))
+                            .text_color(p.text_muted)
+                            .child("120 Hz Sidechain HPF"),
+                    )
+                    .child(switch(
+                        "eff-gate-hpf",
+                        gate.sidechain_hpf,
+                        p.success,
+                        p,
+                        cx,
+                        move |view, cx| {
+                            view.mutate_channel_dsp(
+                                id,
+                                |d| d.noise_gate.sidechain_hpf = !d.noise_gate.sidechain_hpf,
+                                cx,
+                            );
+                        },
+                    )),
+            );
 
         // Compressor + live GR bar
         let comp_card = fx_card(p)
@@ -1930,6 +2030,31 @@ impl MixerView {
                     );
                 },
             ))
+            .child(param_slider_row(
+                "eff-comp-knee",
+                "Soft Knee",
+                format!("{:.1} dB", comp.knee_db),
+                range_to_ratio(comp.knee_db, MIN_COMP_KNEE_DB, MAX_COMP_KNEE_DB),
+                p.accent,
+                p,
+                cx,
+                move |view, input, cx| {
+                    view.mutate_channel_dsp(
+                        id,
+                        |d| {
+                            d.compressor.knee_db = next_linear(
+                                input,
+                                d.compressor.knee_db,
+                                MIN_COMP_KNEE_DB,
+                                MAX_COMP_KNEE_DB,
+                                1.0,
+                                6.0,
+                            );
+                        },
+                        cx,
+                    );
+                },
+            ))
             .child(
                 div()
                     .flex()
@@ -2003,12 +2128,693 @@ impl MixerView {
                 },
             ));
 
+        // Auto-Gain (Speech Leveller)
+        let agc_card = fx_card(p)
+            .flex_1()
+            .min_w(px(0.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_size(px(TEXT_CONTROL))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("Auto-Gain (AGC)"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(TEXT_CAPTION))
+                                    .text_color(p.text_muted)
+                                    .child(
+                                    "Keeps quiet/loud speech steady without boosting room noise",
+                                ),
+                            ),
+                    )
+                    .child(switch(
+                        "eff-agc-sw",
+                        agc.enabled,
+                        p.accent,
+                        p,
+                        cx,
+                        move |view, cx| {
+                            view.mutate_channel_dsp(
+                                id,
+                                |d| d.auto_gain.enabled = !d.auto_gain.enabled,
+                                cx,
+                            );
+                        },
+                    )),
+            )
+            .child(param_slider_row(
+                "eff-agc-target",
+                "Target",
+                format!("{:.1} LUFS", agc.target_lufs),
+                range_to_ratio(agc.target_lufs, MIN_AGC_TARGET_LUFS, MAX_AGC_TARGET_LUFS),
+                p.accent,
+                p,
+                cx,
+                move |view, input, cx| {
+                    view.mutate_channel_dsp(
+                        id,
+                        |d| {
+                            d.auto_gain.target_lufs = next_linear(
+                                input,
+                                d.auto_gain.target_lufs,
+                                MIN_AGC_TARGET_LUFS,
+                                MAX_AGC_TARGET_LUFS,
+                                0.5,
+                                -18.0,
+                            );
+                        },
+                        cx,
+                    );
+                },
+            ))
+            .child(param_slider_row(
+                "eff-agc-boost",
+                "Max Boost",
+                format!("+{:.1} dB", agc.max_boost_db),
+                range_to_ratio(agc.max_boost_db, 0.0, MAX_AGC_BOOST_DB),
+                p.accent,
+                p,
+                cx,
+                move |view, input, cx| {
+                    view.mutate_channel_dsp(
+                        id,
+                        |d| {
+                            d.auto_gain.max_boost_db = next_linear(
+                                input,
+                                d.auto_gain.max_boost_db,
+                                0.0,
+                                MAX_AGC_BOOST_DB,
+                                1.0,
+                                15.0,
+                            );
+                        },
+                        cx,
+                    );
+                },
+            ))
+            .child(param_slider_row(
+                "eff-agc-cut",
+                "Max Cut",
+                format!("-{:.1} dB", agc.max_cut_db),
+                range_to_ratio(agc.max_cut_db, 0.0, MAX_AGC_CUT_DB),
+                p.accent,
+                p,
+                cx,
+                move |view, input, cx| {
+                    view.mutate_channel_dsp(
+                        id,
+                        |d| {
+                            d.auto_gain.max_cut_db = next_linear(
+                                input,
+                                d.auto_gain.max_cut_db,
+                                0.0,
+                                MAX_AGC_CUT_DB,
+                                1.0,
+                                12.0,
+                            );
+                        },
+                        cx,
+                    );
+                },
+            ))
+            .child(param_slider_row(
+                "eff-agc-floor",
+                "Floor",
+                format_db(agc.noise_floor_db),
+                range_to_ratio(agc.noise_floor_db, MIN_AGC_FLOOR_DB, MAX_AGC_FLOOR_DB),
+                p.accent,
+                p,
+                cx,
+                move |view, input, cx| {
+                    view.mutate_channel_dsp(
+                        id,
+                        |d| {
+                            d.auto_gain.noise_floor_db = next_linear(
+                                input,
+                                d.auto_gain.noise_floor_db,
+                                MIN_AGC_FLOOR_DB,
+                                MAX_AGC_FLOOR_DB,
+                                1.0,
+                                -52.0,
+                            );
+                        },
+                        cx,
+                    );
+                },
+            ))
+            .child(param_slider_row(
+                "eff-agc-spd",
+                "Speed",
+                format!("{}%", (agc.speed * 100.0).round() as u8),
+                agc.speed,
+                p.accent,
+                p,
+                cx,
+                move |view, input, cx| {
+                    view.mutate_channel_dsp(
+                        id,
+                        |d| {
+                            d.auto_gain.speed =
+                                next_linear(input, d.auto_gain.speed, 0.0, 1.0, 0.05, 0.45);
+                        },
+                        cx,
+                    );
+                },
+            ));
+
+        // Voice Enhancer (Plosive Guard, Breath Control, Warmth, Presence)
+        let voice_enhancer_card = fx_card(p)
+            .flex_1()
+            .min_w(px(0.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_size(px(TEXT_CONTROL))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("Voice Enhancer"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(TEXT_CAPTION))
+                                    .text_color(p.text_muted)
+                                    .child(
+                                        "Plosive pop shield, breath softening, chest warmth & air",
+                                    ),
+                            ),
+                    )
+                    .child(switch(
+                        "eff-ve-sw",
+                        ve.enabled,
+                        p.success,
+                        p,
+                        cx,
+                        move |view, cx| {
+                            view.mutate_channel_dsp(
+                                id,
+                                |d| d.voice_enhancer.enabled = !d.voice_enhancer.enabled,
+                                cx,
+                            );
+                        },
+                    )),
+            )
+            .child(param_slider_row(
+                "eff-ve-plosive",
+                "Pop Guard",
+                format!("{}%", (ve.plosive_reduction * 100.0).round() as u8),
+                ve.plosive_reduction,
+                p.success,
+                p,
+                cx,
+                move |view, input, cx| {
+                    view.mutate_channel_dsp(
+                        id,
+                        |d| {
+                            d.voice_enhancer.plosive_reduction = next_linear(
+                                input,
+                                d.voice_enhancer.plosive_reduction,
+                                0.0,
+                                1.0,
+                                0.05,
+                                0.45,
+                            );
+                        },
+                        cx,
+                    );
+                },
+            ))
+            .child(param_slider_row(
+                "eff-ve-breath",
+                "Breath Cut",
+                format!("{}%", (ve.breath_control * 100.0).round() as u8),
+                ve.breath_control,
+                p.success,
+                p,
+                cx,
+                move |view, input, cx| {
+                    view.mutate_channel_dsp(
+                        id,
+                        |d| {
+                            d.voice_enhancer.breath_control = next_linear(
+                                input,
+                                d.voice_enhancer.breath_control,
+                                0.0,
+                                1.0,
+                                0.05,
+                                0.35,
+                            );
+                        },
+                        cx,
+                    );
+                },
+            ))
+            .child(param_slider_row(
+                "eff-ve-warm",
+                "Warmth",
+                format!("{}%", (ve.warmth * 100.0).round() as u8),
+                ve.warmth,
+                p.success,
+                p,
+                cx,
+                move |view, input, cx| {
+                    view.mutate_channel_dsp(
+                        id,
+                        |d| {
+                            d.voice_enhancer.warmth =
+                                next_linear(input, d.voice_enhancer.warmth, 0.0, 1.0, 0.05, 0.30);
+                        },
+                        cx,
+                    );
+                },
+            ))
+            .child(param_slider_row(
+                "eff-ve-pres",
+                "Presence",
+                format!("{}%", (ve.presence * 100.0).round() as u8),
+                ve.presence,
+                p.success,
+                p,
+                cx,
+                move |view, input, cx| {
+                    view.mutate_channel_dsp(
+                        id,
+                        |d| {
+                            d.voice_enhancer.presence =
+                                next_linear(input, d.voice_enhancer.presence, 0.0, 1.0, 0.05, 0.35);
+                        },
+                        cx,
+                    );
+                },
+            ));
+
+        // Audio Enhancer (Music Clarity, Warm Bass, Cinema Wide, Night Mode, FPS Footsteps)
+        let mut ae_presets = div().flex().flex_wrap().gap(px(6.0));
+        for preset in AudioEnhancerPreset::ALL {
+            let active = ae.enabled && ae.preset == preset && preset != AudioEnhancerPreset::Off;
+            ae_presets = ae_presets.child(
+                toggle_pill(
+                    ElementId::Name(format!("eff-ae-pre-{preset:?}").into()),
+                    preset.label(),
+                    active,
+                    p.accent,
+                    p,
+                )
+                .h(px(24.0))
+                .px(px(9.0))
+                .text_size(px(TEXT_CAPTION))
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    view.mutate_channel_dsp(id, |d| d.audio_enhancer = preset.to_config(), cx);
+                })),
+            );
+        }
+        let audio_enhancer_card = fx_card(p)
+            .flex_1()
+            .min_w(px(0.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_size(px(TEXT_CONTROL))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("Audio Enhancer"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(TEXT_CAPTION))
+                                    .text_color(p.text_muted)
+                                    .child("Bass-mono stereo widener, clarity exciter, night mode & footsteps"),
+                            ),
+                    )
+                    .child(switch(
+                        "eff-ae-sw",
+                        ae.enabled,
+                        p.accent,
+                        p,
+                        cx,
+                        move |view, cx| {
+                            view.mutate_channel_dsp(
+                                id,
+                                |d| d.audio_enhancer.enabled = !d.audio_enhancer.enabled,
+                                cx,
+                            );
+                        },
+                    )),
+            )
+            .child(ae_presets)
+            .child(param_slider_row(
+                "eff-ae-bass",
+                "Bass Punch",
+                format!("{}%", (ae.bass_boost * 100.0).round() as u8),
+                ae.bass_boost,
+                p.accent,
+                p,
+                cx,
+                move |view, input, cx| {
+                    view.mutate_channel_dsp(
+                        id,
+                        |d| {
+                            d.audio_enhancer.bass_boost = next_linear(
+                                input,
+                                d.audio_enhancer.bass_boost,
+                                0.0,
+                                1.0,
+                                0.05,
+                                0.35,
+                            );
+                            d.audio_enhancer.preset = AudioEnhancerPreset::Custom;
+                            d.audio_enhancer.enabled = true;
+                        },
+                        cx,
+                    );
+                },
+            ))
+            .child(param_slider_row(
+                "eff-ae-clr",
+                "Clarity",
+                format!("{}%", (ae.clarity * 100.0).round() as u8),
+                ae.clarity,
+                p.accent,
+                p,
+                cx,
+                move |view, input, cx| {
+                    view.mutate_channel_dsp(
+                        id,
+                        |d| {
+                            d.audio_enhancer.clarity = next_linear(
+                                input,
+                                d.audio_enhancer.clarity,
+                                0.0,
+                                1.0,
+                                0.05,
+                                0.30,
+                            );
+                            d.audio_enhancer.preset = AudioEnhancerPreset::Custom;
+                            d.audio_enhancer.enabled = true;
+                        },
+                        cx,
+                    );
+                },
+            ))
+            .child(param_slider_row(
+                "eff-ae-wide",
+                "Width",
+                format!("{}%", (ae.stereo_width * 100.0).round() as u16),
+                range_to_ratio(ae.stereo_width, 0.0, 2.0),
+                p.accent,
+                p,
+                cx,
+                move |view, input, cx| {
+                    view.mutate_channel_dsp(
+                        id,
+                        |d| {
+                            d.audio_enhancer.stereo_width = next_linear(
+                                input,
+                                d.audio_enhancer.stereo_width,
+                                0.0,
+                                2.0,
+                                0.05,
+                                1.0,
+                            );
+                            d.audio_enhancer.preset = AudioEnhancerPreset::Custom;
+                            d.audio_enhancer.enabled = true;
+                        },
+                        cx,
+                    );
+                },
+            ))
+            .child(param_slider_row(
+                "eff-ae-loud",
+                "Night Mode",
+                format!("{}%", (ae.loudness_mode * 100.0).round() as u8),
+                ae.loudness_mode,
+                p.accent,
+                p,
+                cx,
+                move |view, input, cx| {
+                    view.mutate_channel_dsp(
+                        id,
+                        |d| {
+                            d.audio_enhancer.loudness_mode = next_linear(
+                                input,
+                                d.audio_enhancer.loudness_mode,
+                                0.0,
+                                1.0,
+                                0.05,
+                                0.0,
+                            );
+                            d.audio_enhancer.preset = AudioEnhancerPreset::Custom;
+                            d.audio_enhancer.enabled = true;
+                        },
+                        cx,
+                    );
+                },
+            ))
+            .child(param_slider_row(
+                "eff-ae-foot",
+                "Footsteps",
+                format!("{}%", (ae.footsteps_boost * 100.0).round() as u8),
+                ae.footsteps_boost,
+                p.accent,
+                p,
+                cx,
+                move |view, input, cx| {
+                    view.mutate_channel_dsp(
+                        id,
+                        |d| {
+                            d.audio_enhancer.footsteps_boost = next_linear(
+                                input,
+                                d.audio_enhancer.footsteps_boost,
+                                0.0,
+                                1.0,
+                                0.05,
+                                0.0,
+                            );
+                            d.audio_enhancer.preset = AudioEnhancerPreset::Custom;
+                            d.audio_enhancer.enabled = true;
+                        },
+                        cx,
+                    );
+                },
+            ));
+
+        // 0.0 ms Mic Sidechain Auto-Ducking (non-mic playback channels)
+        let duck_card = (!is_mic).then(|| {
+            fx_card(p)
+                .flex_1()
+                .min_w(px(0.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_size(px(TEXT_CONTROL))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child("Mic Auto-Ducking"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(TEXT_CAPTION))
+                                        .text_color(p.text_muted)
+                                        .child("Smoothly lowers this channel while you speak into your mic"),
+                                ),
+                        )
+                        .child(switch(
+                            "eff-duck-sw",
+                            sd.enabled,
+                            p.warn,
+                            p,
+                            cx,
+                            move |view, cx| {
+                                view.mutate_channel_dsp(
+                                    id,
+                                    |d| d.sidechain_duck.enabled = !d.sidechain_duck.enabled,
+                                    cx,
+                                );
+                            },
+                        )),
+                )
+                .child(param_slider_row(
+                    "eff-duck-dep",
+                    "Duck Depth",
+                    format!("-{:.1} dB", sd.depth_db),
+                    range_to_ratio(sd.depth_db, MIN_DUCK_DEPTH_DB, MAX_DUCK_DEPTH_DB),
+                    p.warn,
+                    p,
+                    cx,
+                    move |view, input, cx| {
+                        view.mutate_channel_dsp(
+                            id,
+                            |d| {
+                                d.sidechain_duck.depth_db = next_linear(
+                                    input,
+                                    d.sidechain_duck.depth_db,
+                                    MIN_DUCK_DEPTH_DB,
+                                    MAX_DUCK_DEPTH_DB,
+                                    1.0,
+                                    8.0,
+                                );
+                            },
+                            cx,
+                        );
+                    },
+                ))
+                .child(param_slider_row(
+                    "eff-duck-th",
+                    "Mic Trigger",
+                    format_db(sd.threshold_db),
+                    range_to_ratio(
+                        sd.threshold_db,
+                        MIN_DUCK_THRESHOLD_DB,
+                        MAX_DUCK_THRESHOLD_DB,
+                    ),
+                    p.warn,
+                    p,
+                    cx,
+                    move |view, input, cx| {
+                        view.mutate_channel_dsp(
+                            id,
+                            |d| {
+                                d.sidechain_duck.threshold_db = next_linear(
+                                    input,
+                                    d.sidechain_duck.threshold_db,
+                                    MIN_DUCK_THRESHOLD_DB,
+                                    MAX_DUCK_THRESHOLD_DB,
+                                    1.0,
+                                    -32.0,
+                                );
+                            },
+                            cx,
+                        );
+                    },
+                ))
+                .child(param_slider_row(
+                    "eff-duck-atk",
+                    "Attack",
+                    format!("{:.0} ms", sd.attack_ms),
+                    range_to_ratio(sd.attack_ms, MIN_DUCK_ATTACK_MS, MAX_DUCK_ATTACK_MS),
+                    p.warn,
+                    p,
+                    cx,
+                    move |view, input, cx| {
+                        view.mutate_channel_dsp(
+                            id,
+                            |d| {
+                                d.sidechain_duck.attack_ms = next_linear(
+                                    input,
+                                    d.sidechain_duck.attack_ms,
+                                    MIN_DUCK_ATTACK_MS,
+                                    MAX_DUCK_ATTACK_MS,
+                                    2.0,
+                                    15.0,
+                                );
+                            },
+                            cx,
+                        );
+                    },
+                ))
+                .child(param_slider_row(
+                    "eff-duck-rel",
+                    "Release",
+                    format!("{:.0} ms", sd.release_ms),
+                    range_to_ratio(sd.release_ms, MIN_DUCK_RELEASE_MS, MAX_DUCK_RELEASE_MS),
+                    p.warn,
+                    p,
+                    cx,
+                    move |view, input, cx| {
+                        view.mutate_channel_dsp(
+                            id,
+                            |d| {
+                                d.sidechain_duck.release_ms = next_linear(
+                                    input,
+                                    d.sidechain_duck.release_ms,
+                                    MIN_DUCK_RELEASE_MS,
+                                    MAX_DUCK_RELEASE_MS,
+                                    25.0,
+                                    320.0,
+                                );
+                            },
+                            cx,
+                        );
+                    },
+                ))
+        });
+
+        let enhancers_row = div()
+            .flex()
+            .flex_row()
+            .gap(px(12.0))
+            .child(agc_card)
+            .child(voice_enhancer_card);
+
+        let playback_row = if let Some(duck) = duck_card {
+            div()
+                .flex()
+                .flex_row()
+                .gap(px(12.0))
+                .child(audio_enhancer_card)
+                .child(duck)
+        } else {
+            div().flex().flex_col().child(audio_enhancer_card)
+        };
+
+        let top_cards = if is_mic {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(12.0))
+                .child(voice_presets_card)
+                .child(enhancers_row)
+                .child(anti_feedback_card)
+                .child(playback_row)
+        } else {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(12.0))
+                .child(playback_row)
+                .child(voice_presets_card)
+                .child(enhancers_row)
+                .child(anti_feedback_card)
+        };
+
         div()
             .flex()
             .flex_col()
             .gap(px(12.0))
-            .child(voice_presets_card)
-            .child(anti_feedback_card)
+            .child(top_cards)
             .child(
                 div()
                     .flex()
@@ -3150,6 +3956,13 @@ mod tests {
 
         let eq = QuickEqPreset::PodcastWarm.to_eq_config();
         assert!(eq.enabled && eq.high_pass.enabled);
+        assert!(QuickEqPreset::FpsFootsteps.to_eq_config().enabled);
+        assert!(EFFECTS_VOICE_PRESETS
+            .iter()
+            .any(|(p, _)| *p == VoicePreset::StudioAutoLevel));
+        assert!(EFFECTS_VOICE_PRESETS
+            .iter()
+            .any(|(p, _)| *p == VoicePreset::GamingComms));
         let idx = nearest_eq_band(&eq, eq_freq_to_norm_x(14_000.0), eq_db_to_norm_y(0.0));
         assert_eq!(idx, 7);
     }

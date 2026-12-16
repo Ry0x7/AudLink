@@ -295,7 +295,8 @@ impl MixerView {
 
         let engine_dirty = self.draft_sample_rate != self.state.engine.sample_rate
             || self.draft_buffer_frames != self.state.engine.buffer_frames
-            || self.draft_exclusive_mode != self.state.engine.exclusive_mode;
+            || self.draft_exclusive_mode != self.state.engine.exclusive_mode
+            || self.draft_safe_buffer_mode != self.state.engine.safe_buffer_mode;
 
         let vm = self.state.master.voicemeeter_mode;
         let outputs = self.devices_in(AudioDirection::Output);
@@ -428,6 +429,22 @@ impl MixerView {
                     cx,
                     |view, cx| {
                         view.draft_exclusive_mode = !view.draft_exclusive_mode;
+                        cx.notify();
+                    },
+                ),
+                &p,
+            ))
+            .child(setting_row(
+                "Laptop / Headset Anti-Stutter Mode",
+                "Enables adaptive jitter cushion and extra shared output headroom for inline-mic IEMs, laptop codecs, and Bluetooth",
+                switch(
+                    "set-safe-buffer",
+                    self.draft_safe_buffer_mode,
+                    p.accent,
+                    &p,
+                    cx,
+                    |view, cx| {
+                        view.draft_safe_buffer_mode = !view.draft_safe_buffer_mode;
                         cx.notify();
                     },
                 ),
@@ -1242,7 +1259,7 @@ impl MixerView {
             .child(div().h(px(1.0)).w_full().bg(p.bg_subtle))
             .child(setting_row(
                 "Setup Wizard",
-                "Re-configure headphones/speakers, Audiophile Mode, and microphone XLR channel",
+                "Re-configure headphones/speakers, microphone setup, and Discord stream protection",
                 button("set-rerun-wiz", Some(SPARKLES), "Re-run Setup Wizard", &p)
                     .on_click(cx.listener(|view, _, _, cx| view.open_onboarding(cx))),
                 &p,

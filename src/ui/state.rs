@@ -55,7 +55,7 @@ use crate::system::voicemeeter::detect_voicemeeter_xml_paths;
 use crate::ui::components::app_avatar::{
     clear_negative_process_cache, render_image_for_process, snapshot_window_titles,
 };
-use crate::ui::components::controls::{SliderInput, TextFieldId};
+use crate::ui::components::controls::{ActiveSliderDrag, SliderInput, TextFieldId};
 use crate::ui::components::live_meters::{MeterStore, MeterViewCache};
 use crate::ui::design::theme::{parse_hex_color, Appearance, Palette};
 use crate::ui::design::tokens::{
@@ -368,6 +368,7 @@ pub struct MixerView {
     _event_task: Task<()>,
     _rec_task: Option<Task<()>>,
     _sessions_task: Option<Task<()>>,
+    pub(crate) active_slider: Option<ActiveSliderDrag>,
 }
 
 impl MixerView {
@@ -671,6 +672,7 @@ impl MixerView {
             _event_task: event_task,
             _rec_task: None,
             _sessions_task: None,
+            active_slider: None,
         };
         if let Some(err) = startup_error.or(device_err) {
             view.push_toast(err, ToastKind::Error, cx);
@@ -3516,6 +3518,34 @@ impl MixerView {
             Err(err) => {
                 self.push_toast(
                     format!("Couldn't fix routing conflicts: {err}"),
+                    ToastKind::Error,
+                    cx,
+                );
+            }
+        }
+    }
+
+    pub(crate) fn toggle_discord_stream_safe(&mut self, cx: &mut Context<Self>) {
+        let next = !self.state.master.discord_stream_safe;
+        match self.service.set_discord_stream_safe(next) {
+            Ok(summary) => {
+                flush_mixer_state(&self.service, &default_state_path());
+                self.engine_status = self.service.engine_status();
+                self.sync_from_service(cx);
+                let msg = if !summary.enabled {
+                    "Discord Stream Safe turned off".to_owned()
+                } else if summary.exclusive_monitor_active {
+                    "Discord Safe ON · Exclusive Monitor prevents screen-share voice & game feedback"
+                        .to_owned()
+                } else {
+                    "Discord Safe ON · Shared Direct Passthrough keeps voice & games feedback-free"
+                        .to_owned()
+                };
+                self.push_toast(msg, ToastKind::Success, cx);
+            }
+            Err(err) => {
+                self.push_toast(
+                    format!("Couldn't toggle Discord Stream Safe: {err}"),
                     ToastKind::Error,
                     cx,
                 );
