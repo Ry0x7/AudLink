@@ -1,4 +1,4 @@
-# Audiorist - Roadmap
+# AudTato - Roadmap
 
 > Format: chryypt-docs-v1 · Blueprint: Rust Service / App
 
@@ -29,8 +29,8 @@
 
 - [x] **Wave 5A — Standalone Per-App Process-Loopback & Dynamic Multi-Output Engine**: Per-app Windows loopback (`PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE` / `EXCLUDE_TARGET_PROCESS_TREE` in `src/audio/process_loopback.rs`), live app discovery (`src/audio/app_discovery.rs`), multi-device WASAPI capture + multi-output rendering (`WasapiAudioBackend`), and up to `8` dynamic Custom Mixes (`src/audio/mixer_engine.rs`, `/api/v1/apps`, `/api/v1/mixes`)
 - [x] **Wave 5B — Native VST3 / VST2 / CLAP Plugin Hosting & Expanded Built-In DSP**: Real plugin scanning and hosting (`src/plugins/{vst3,vst2,clap,scanner,editor_window}.rs`) with Win32 `HWND` editors (verified live with `Elgato VST3`, `MuseFX`, `MONOCORE`, `Cockos ReaPlugs`), 8-band visual EQ (`evaluate_eq_response_db`), RNNoise (`nnnoiseless`), split-band De-Esser (`src/dsp/de_esser.rs`), and built-in Soundboard (`src/audio/soundboard.rs`, `/api/v1/soundboard/*`, `/api/v1/plugins/*`)
-- [x] **Wave 5C — Apple-Pro 6-Page Studio Console, Mini Mode & Windows Integration**: Collapsible Sequoia sidebar (`Mixer`, `Soundboard`, `Recorder`, `Effects & Plugins`, `Routing`, `Settings`), 1-click `Mini Mode` (`400×560`), real extracted `.exe` app logos (`src/system/app_icons.rs`, `src/ui/app_logo.rs`), event-driven System Tray (`src/system/tray.rs`), `--minimized`, Windows Startup (`HKCU\...\Run`, `src/system/startup.rs`), and atomic `%LOCALAPPDATA%\Audiorist\settings.json` (`src/system/settings.rs`)
-- [x] **Wave 5D — Optional Virtual Audio Driver & Windows Installer**: Custom `AudioristVAD` WDK WaveRT 9-endpoint driver skeleton (`drivers/audiorist-vad/`, `ROOT\AUDIORIST_VAD`), per-user PowerShell installer/uninstaller (`installer/install-audiorist.ps1`, `installer/uninstall-audiorist.ps1`), Inno Setup script (`installer/AudioristSetup.iss`), and portable zip bundler (`installer/build-installer.ps1`)
+- [x] **Wave 5C — Apple-Pro 6-Page Studio Console, Mini Mode & Windows Integration**: Collapsible Sequoia sidebar (`Mixer`, `Soundboard`, `Recorder`, `Effects & Plugins`, `Routing`, `Settings`), 1-click `Mini Mode` (`400×560`), real extracted `.exe` app logos (`src/system/app_icons.rs`, `src/ui/app_logo.rs`), event-driven System Tray (`src/system/tray.rs`), `--minimized`, Windows Startup (`HKCU\...\Run`, `src/system/startup.rs`), and atomic `%LOCALAPPDATA%\AudTato\settings.json` (`src/system/settings.rs`)
+- [x] **Wave 5D — Optional Virtual Audio Driver & Windows Installer**: Custom `AudTatoVAD` WDK WaveRT 9-endpoint driver skeleton (`drivers/audtato-vad/`, `ROOT\AUDTATO_VAD`), per-user PowerShell installer/uninstaller (`installer/install-audtato.ps1`, `installer/uninstall-audtato.ps1`), Inno Setup script (`installer/AudTatoSetup.iss`), and portable zip bundler (`installer/build-installer.ps1`)
 - [x] **Wave 5E — Final Release Verification & Hardening**: Hardened installer folder env fallbacks, fixed WASAPI idle meter repaint spin (`watch::Sender::send_if_modified` + `MixerView::shows_meters`), verified `118` passing tests, `14.45 MB` release binary, `5.93 MB` portable zip, and live desktop + WASAPI + 26-plugin VST smoke launch (`62.07 MB` settled RAM, `0.0469 s` / 2 s settled idle CPU delta)
 
 ## Wave 6 - Audiophile Dual-Output, Wave Link Auto-Isolation, FFT Spectrum & Studio Polish
@@ -51,6 +51,6 @@
 
 ## Follow-Ups (Optional)
 
-- [ ] **WHQL-Signed `AudioristVAD` Driver Completion**: Finish full 9-endpoint KS topology/filter publication & user-mode mixer bridge in `drivers/audiorist-vad/` against the WDK SysVAD reference and submit for Microsoft Hardware Dev Center attestation signing
-- [x] **Inno Setup `.exe` Release Packaging**: Compiled `installer/AudioristSetup.iss` with Inno Setup 6 and automated `Audiorist-Setup-<ver>-x64.exe`, portable zip, standalone exe, and `SHA256SUMS.txt` publishing on every `v*` tag release (shipped from `v0.1.1` through `v0.2.4`)
+- [ ] **WHQL-Signed `AudTatoVAD` Driver Completion**: Finish full 9-endpoint KS topology/filter publication & user-mode mixer bridge in `drivers/audtato-vad/` against the WDK SysVAD reference and submit for Microsoft Hardware Dev Center attestation signing
+- [x] **Inno Setup `.exe` Release Packaging**: Compiled `installer/AudTatoSetup.iss` with Inno Setup 6 and automated `AudTato-Setup-<ver>-x64.exe`, portable zip, standalone exe, and `SHA256SUMS.txt` publishing on every `v*` tag release (shipped from `v0.1.1` through `v0.2.4`)
 - [ ] **Elgato Stream Deck WebSocket Plugin**: First-party Stream Deck plugin targeting `/api/v1/ws` for hardware dial gain control, mute/solo LEDs, soundboard triggers, audition toggle, and profile switching

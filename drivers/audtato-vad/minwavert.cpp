@@ -3,7 +3,7 @@
 // Each render endpoint exposes: a render pin (written by AUDIOSRV via the
 // WaveRT render stream) and a loopback capture pin (reads the same ring).
 // Capture-only endpoints (Mic FX / Stream Mix / Aux Mix) expose a capture
-// pin fed by the Audiorist user-mode mixer over the device interface
+// pin fed by the AudTato user-mode mixer over the device interface
 // {1290145C-18B9-42E4-B512-5570AE3A6339}; until that user-mode bridge ships,
 // capture pins return silence rather than failing, so OBS/Discord can open
 // the device without errors.
@@ -14,10 +14,10 @@
 // Minimal WaveRT stream. In a full SysVAD build this class also implements
 // the per-pin topology/filter dispatch; the data path (position, allocate,
 // copy-to/from) is the part that must be real for sound to flow.
-class CAudioristWaveRTStream final : public IMiniportWaveRTStream, public CUnknown {
+class CAudTatoWaveRTStream final : public IMiniportWaveRTStream, public CUnknown {
 public:
     DECLARE_STD_UNKNOWN();
-    DEFINE_STD_CONSTRUCTOR(CAudioristWaveRTStream);
+    DEFINE_STD_CONSTRUCTOR(CAudTatoWaveRTStream);
 
     void Init(EndpointState* state, bool isCapture)
     {
@@ -54,9 +54,9 @@ public:
     STDMETHODIMP_(NTSTATUS) GetClockRegister(PRTCLOCKREGISTER ClockRegister) override
     {
         if (!ClockRegister) { return STATUS_INVALID_PARAMETER; }
-        ClockRegister->Frequency = AUDIORIST_SAMPLE_RATE * AUDIORIST_CHANNELS * sizeof(FLOAT);
-        ClockRegister->CaptureTime = positionFrames_ * AUDIORIST_CHANNELS * sizeof(FLOAT);
-        ClockRegister->PlayTime = positionFrames_ * AUDIORIST_CHANNELS * sizeof(FLOAT);
+        ClockRegister->Frequency = AUDTATO_SAMPLE_RATE * AUDTATO_CHANNELS * sizeof(FLOAT);
+        ClockRegister->CaptureTime = positionFrames_ * AUDTATO_CHANNELS * sizeof(FLOAT);
+        ClockRegister->PlayTime = positionFrames_ * AUDTATO_CHANNELS * sizeof(FLOAT);
         return STATUS_SUCCESS;
     }
 
@@ -88,7 +88,7 @@ public:
     STDMETHODIMP_(NTSTATUS) CopyTo(PRTPACKET Packet) override
     {
         if (!Packet || !Packet->Buffer || !state_) { return STATUS_INVALID_PARAMETER; }
-        const ULONG frames = Packet->Size / (AUDIORIST_CHANNELS * sizeof(FLOAT));
+        const ULONG frames = Packet->Size / (AUDTATO_CHANNELS * sizeof(FLOAT));
         state_->ring.Push(static_cast<const FLOAT*>(Packet->Buffer), frames);
         state_->capturedFrames += frames;
         return STATUS_SUCCESS;
@@ -97,7 +97,7 @@ public:
     STDMETHODIMP_(NTSTATUS) CopyFrom(PRTPACKET Packet, ULONG PacketNumber) override
     {
         if (!Packet || !Packet->Buffer || !state_) { return STATUS_INVALID_PARAMETER; }
-        const ULONG frames = Packet->Size / (AUDIORIST_CHANNELS * sizeof(FLOAT));
+        const ULONG frames = Packet->Size / (AUDTATO_CHANNELS * sizeof(FLOAT));
         state_->ring.Pop(static_cast<FLOAT*>(Packet->Buffer), frames);
         UNREFERENCED_PARAMETER(PacketNumber);
         return STATUS_SUCCESS;
@@ -117,7 +117,7 @@ private:
     ULONG positionFrames_ = 0;
     ULONG framesPerPacket_ = 480; // 10 ms at 48 kHz
 };
-STD_CREATEOBJEXT(CAudioristWaveRTStream);
+STD_CREATEOBJEXT(CAudTatoWaveRTStream);
 
 class CMiniportWaveRT final : public IMiniportWaveRT, public CPortTopology, public CUnknown {
 public:
@@ -146,7 +146,7 @@ public:
     {
         if (!PinId || !StreamObject) { return STATUS_INVALID_PARAMETER; }
         if (*PinId >= EP_COUNT * 2) { return STATUS_INVALID_PARAMETER; }
-        auto* stream = new (NULL, 'LduA') CAudioristWaveRTStream(nullptr);
+        auto* stream = new (NULL, 'LduA') CAudTatoWaveRTStream(nullptr);
         if (!stream) { return STATUS_INSUFFICIENT_RESOURCES; }
         UNREFERENCED_PARAMETER(Capture);
         stream->Init(nullptr, Capture);
@@ -159,7 +159,7 @@ private:
 };
 STD_CREATEOBJEXT(CMiniportWaveRT);
 
-NTSTATUS CreateAudioristMiniportWaveRT(PCONTEXT Context, REFGUID Interface,
+NTSTATUS CreateAudTatoMiniportWaveRT(PCONTEXT Context, REFGUID Interface,
                                        PUNKNOWN OuterUnknown, PUNKNOWN* Miniport)
 {
     return StdCreateCommonObject<CMiniportWaveRT>(Context, Interface, OuterUnknown, Miniport);

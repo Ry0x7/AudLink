@@ -486,7 +486,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "audiorist"
+name = "audtato"
 version = "0.2.4"
 dependencies = [
  "axum",

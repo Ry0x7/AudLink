@@ -157,7 +157,7 @@ impl MixerView {
                         div()
                             .text_size(px(TEXT_CONTROL))
                             .text_color(p.text_secondary)
-                            .child("Saved automatically to Audiorist settings.json"),
+                            .child("Saved automatically to AudTato settings.json"),
                     ),
             );
 
@@ -188,8 +188,8 @@ impl MixerView {
         // 1. Windows Startup & System Tray
         let startup_card = settings_group("Windows Startup & System Tray", &p)
             .child(setting_row(
-                "Launch Audiorist at Windows startup",
-                "Registers Audiorist under current-user login items",
+                "Launch AudTato at Windows startup",
+                "Registers AudTato under current-user login items",
                 switch(
                     "set-launch-startup",
                     s.launch_at_startup,
@@ -216,7 +216,7 @@ impl MixerView {
             .child(div().h(px(1.0)).w_full().bg(p.bg_subtle))
             .child(setting_row(
                 "Minimize to system tray",
-                "Hide Audiorist to the tray when clicking the minimize button",
+                "Hide AudTato to the tray when clicking the minimize button",
                 switch(
                     "set-min-tray",
                     s.minimize_to_tray,
@@ -516,7 +516,7 @@ impl MixerView {
             .when(!vm, |d| {
                 d.child(setting_row(
                     "Auto-separate running apps on launch",
-                    "Automatically assigns active audio apps (Discord, Spotify, Browser, Games) to separate Wave Link channels when Audiorist starts",
+                    "Automatically assigns active audio apps (Discord, Spotify, Browser, Games) to separate Wave Link channels when AudTato starts",
                     switch(
                         "set-auto-sep-launch",
                         s.auto_separate_apps_on_launch,
@@ -767,8 +767,8 @@ impl MixerView {
             ),
             (
                 HotkeyAction::ShowHideWindow,
-                "Show / Hide Audiorist",
-                "Shows or hides Audiorist from any fullscreen app",
+                "Show / Hide AudTato",
+                "Shows or hides AudTato from any fullscreen app",
             ),
         ];
 
@@ -1398,7 +1398,7 @@ impl MixerView {
             )),
             UpdateStatus::Installing => Some((
                 "Downloading update…".into(),
-                "Verifying SHA-256, then Audiorist restarts".into(),
+                "Verifying SHA-256, then AudTato restarts".into(),
             )),
             UpdateStatus::Failed(err) => Some(("Update failed".into(), err.clone())),
         };
@@ -1410,11 +1410,11 @@ impl MixerView {
         settings_group("App Updates", p)
             .child(setting_row(
                 format!(
-                    "Audiorist v{} · {}",
+                    "AudTato v{} · {}",
                     env!("CARGO_PKG_VERSION"),
                     current_install_mode().label()
                 ),
-                "Releases from github.com/Ry0x7/Audiorist, verified by SHA-256 before install",
+                "Releases from github.com/Ry0x7/AudTato, verified by SHA-256 before install",
                 button(
                     "set-check-update",
                     Some(REFRESH),
@@ -1430,7 +1430,7 @@ impl MixerView {
             ))
             .child(setting_row(
                 "Check for updates automatically on launch",
-                "One check at startup; Audiorist never polls in the background",
+                "One check at startup; AudTato never polls in the background",
                 switch(
                     "set-auto-update",
                     self.settings.auto_update,
@@ -1487,7 +1487,7 @@ impl MixerView {
         let reminders_on = !self.settings.support_prompt.dismissed_forever;
         settings_group("Support & About", p)
             .child(setting_row(
-                format!("Audiorist v{} · MIT Open Source", env!("CARGO_PKG_VERSION")),
+                format!("AudTato v{} · MIT Open Source", env!("CARGO_PKG_VERSION")),
                 "Free, standalone Rust + GPUI audio mixer with zero telemetry or hardware lock-in",
                 div()
                     .flex()

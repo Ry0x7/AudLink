@@ -8,8 +8,8 @@
 use std::collections::VecDeque;
 use std::time::Duration;
 
-use audiorist::audio::{list_audio_apps, ProcessLoopbackCapture, WasapiAudioBackend};
-use audiorist::domain::{
+use audtato::audio::{list_audio_apps, ProcessLoopbackCapture, WasapiAudioBackend};
+use audtato::domain::{
     AudioBackend, AudioDirection, AudioSource, CustomMixState, MixKind, MixerState,
 };
 

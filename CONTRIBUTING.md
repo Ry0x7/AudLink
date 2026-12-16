@@ -1,12 +1,12 @@
-# Contributing to Audiorist
+# Contributing to AudTato
 
-Thank you for your interest in contributing to **Audiorist**!
+Thank you for your interest in contributing to **AudTato**!
 
 ## Prerequisites (Windows 10/11 x64)
 
 - **Rust** stable toolchain (`rustup`, `cargo`, `rustfmt`, `clippy`)
 - **Visual Studio 2022 Build Tools** with the **Desktop development with C++** workload and **Windows 10/11 SDK** (`rc.exe` is used by `build.rs` to embed the icon and `VS_VERSION_INFO`)
-- Optional: **Windows Driver Kit (WDK)** only if modifying `drivers/audiorist-vad/`
+- Optional: **Windows Driver Kit (WDK)** only if modifying `drivers/audtato-vad/`
 
 ## Local Development Commands
 
@@ -23,7 +23,7 @@ cargo build --release -j 2
 cargo run
 
 # Run headless API only (no GPUI window; ideal for API/scripting tests)
-$env:AUDIORIST_AUDIO_BACKEND = "mock"
+$env:AUDTATO_AUDIO_BACKEND = "mock"
 cargo run -- --headless
 
 # Formatting, linting, and full test suite
@@ -34,7 +34,7 @@ cargo test -j 2 -- --test-threads=1
 
 ## Architecture & Engineering Guardrails
 
-Audiorist is organized with strict inward dependencies (see [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md)):
+AudTato is organized with strict inward dependencies (see [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md)):
 
 | Layer | Directory | Responsibility |
 | :--- | :--- | :--- |

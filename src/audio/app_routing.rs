@@ -6,7 +6,7 @@
 //! the GPUI STA UI thread's COM apartment is never modified.
 
 use crate::domain::models::{AudioDeviceInfo, AudioDirection, ChannelKind};
-use crate::error::{AudioristError, Result};
+use crate::error::{AudTatoError, Result};
 
 use super::app_discovery::{infer_kind_for_process, process_stem};
 use super::elgato;
@@ -34,7 +34,7 @@ pub fn format_policy_device_id(device_id: &str) -> String {
 /// Recognized WHQL-signed virtual audio sink providers auto-detected on the host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum VirtualSinkProvider {
-    AudioristVad,
+    AudTatoVad,
     ElgatoWaveLink,
     VbCable,
     Voicemeeter,
@@ -44,7 +44,7 @@ pub enum VirtualSinkProvider {
 
 impl VirtualSinkProvider {
     pub const ALL: [Self; 6] = [
-        Self::AudioristVad,
+        Self::AudTatoVad,
         Self::ElgatoWaveLink,
         Self::VbCable,
         Self::Voicemeeter,
@@ -54,7 +54,7 @@ impl VirtualSinkProvider {
 
     pub const fn label(self) -> &'static str {
         match self {
-            Self::AudioristVad => "Audiorist VAD",
+            Self::AudTatoVad => "AudTato VAD",
             Self::ElgatoWaveLink => "Elgato Virtual Audio",
             Self::VbCable => "VB-Cable",
             Self::Voicemeeter => "Voicemeeter",
@@ -88,7 +88,7 @@ impl VirtualSinkSummary {
             VirtualSinkProvider::Voicemeeter => {
                 replace_input_with_output(&dev.name).unwrap_or_else(|| dev.name.clone())
             }
-            VirtualSinkProvider::AudioristVad
+            VirtualSinkProvider::AudTatoVad
             | VirtualSinkProvider::ElgatoWaveLink
             | VirtualSinkProvider::VirtualAudioCable
             | VirtualSinkProvider::SteelSeriesSonar => dev.name.clone(),
@@ -166,8 +166,8 @@ fn is_voicemeeter_output_side(lower: &str) -> bool {
 /// or `None` for physical DACs, headphones, speakers, and microphones.
 pub fn classify_virtual_sink_name(name: &str) -> Option<VirtualSinkProvider> {
     let lower = name.to_ascii_lowercase();
-    if lower.contains("audiorist") {
-        return Some(VirtualSinkProvider::AudioristVad);
+    if lower.contains("audtato") {
+        return Some(VirtualSinkProvider::AudTatoVad);
     }
     if elgato::is_elgato_virtual(name) {
         return Some(VirtualSinkProvider::ElgatoWaveLink);
@@ -346,8 +346,8 @@ fn is_virtual_output_sink(device: &AudioDeviceInfo) -> bool {
     let excluded = [
         "wave link stream",
         "wave link monitor",
-        "audiorist stream",
-        "audiorist mic",
+        "audtato stream",
+        "audtato mic",
         "sonar - stream",
         "stream mix",
         "monitor mix",
@@ -371,7 +371,7 @@ fn is_virtual_output_sink(device: &AudioDeviceInfo) -> bool {
 fn inferred_sink_kind(lower: &str, provider: VirtualSinkProvider) -> Option<ChannelKind> {
     match provider {
         VirtualSinkProvider::ElgatoWaveLink => elgato::suggested_channel_kind(lower),
-        VirtualSinkProvider::AudioristVad => {
+        VirtualSinkProvider::AudTatoVad => {
             if lower.contains("music") {
                 Some(ChannelKind::Music)
             } else if lower.contains("voice") || lower.contains("chat") {
@@ -414,17 +414,17 @@ fn score_virtual_sink(device: &AudioDeviceInfo, app_stem: &str, desired_kind: Ch
         return 0;
     };
     let lower = device.name.to_ascii_lowercase();
-    let is_audiorist = provider == VirtualSinkProvider::AudioristVad;
+    let is_audtato = provider == VirtualSinkProvider::AudTatoVad;
     let device_kind = inferred_sink_kind(&lower, provider);
 
     // Highest priority: virtual endpoint named specifically for this app (e.g. "Spotify", "Discord").
     if app_stem.len() >= 3 && lower.contains(app_stem) {
-        return if is_audiorist { 110 } else { 100 };
+        return if is_audtato { 110 } else { 100 };
     }
-    // Next: kind-matched virtual sink, preferring Audiorist VAD > Elgato Wave Link > SteelSeries Sonar.
+    // Next: kind-matched virtual sink, preferring AudTato VAD > Elgato Wave Link > SteelSeries Sonar.
     if device_kind == Some(desired_kind) && desired_kind != ChannelKind::Custom {
         return match provider {
-            VirtualSinkProvider::AudioristVad => 90,
+            VirtualSinkProvider::AudTatoVad => 90,
             VirtualSinkProvider::ElgatoWaveLink => 80,
             _ => 75,
         };
@@ -433,8 +433,8 @@ fn score_virtual_sink(device: &AudioDeviceInfo, app_stem: &str, desired_kind: Ch
     if device_kind == Some(ChannelKind::System) {
         return 10;
     }
-    // Next: any free Audiorist VAD endpoint.
-    if is_audiorist {
+    // Next: any free AudTato VAD endpoint.
+    if is_audtato {
         return 60;
     }
     // Next: generic Aux virtual sinks before generic cables or repurposing another role's named sink.
@@ -478,7 +478,7 @@ fn score_system_output(
     }
     let kind = inferred_sink_kind(&lower, provider);
     Some(match provider {
-        VirtualSinkProvider::AudioristVad if kind == Some(ChannelKind::System) => 110,
+        VirtualSinkProvider::AudTatoVad if kind == Some(ChannelKind::System) => 110,
         VirtualSinkProvider::ElgatoWaveLink if kind == Some(ChannelKind::System) => 100,
         VirtualSinkProvider::Voicemeeter => match voicemeeter_vaio_slot(&device.name) {
             Some(1) => 85,
@@ -495,7 +495,7 @@ fn score_system_output(
                 60
             }
         }
-        VirtualSinkProvider::AudioristVad
+        VirtualSinkProvider::AudTatoVad
         | VirtualSinkProvider::ElgatoWaveLink
         | VirtualSinkProvider::VirtualAudioCable
         | VirtualSinkProvider::SteelSeriesSonar => {
@@ -524,8 +524,8 @@ fn score_discord_output(device: &AudioDeviceInfo, provider: VirtualSinkProvider)
         return None;
     }
     let lower = device.name.to_ascii_lowercase();
-    let is_audiorist_mic =
-        provider == VirtualSinkProvider::AudioristVad && lower.contains("audiorist mic");
+    let is_audtato_mic =
+        provider == VirtualSinkProvider::AudTatoVad && lower.contains("audtato mic");
     let excluded = [
         "wave link monitor",
         "monitor mix",
@@ -535,16 +535,13 @@ fn score_discord_output(device: &AudioDeviceInfo, provider: VirtualSinkProvider)
         "xlr mic",
     ];
     if excluded.iter().any(|bad| lower.contains(bad))
-        || (!is_audiorist_mic && lower.contains("microphone"))
+        || (!is_audtato_mic && lower.contains("microphone"))
     {
         return None;
     }
     let base: u32 = match provider {
-        VirtualSinkProvider::AudioristVad => {
-            if is_audiorist_mic
-                || lower.contains("audiorist stream")
-                || lower.contains("stream mix")
-            {
+        VirtualSinkProvider::AudTatoVad => {
+            if is_audtato_mic || lower.contains("audtato stream") || lower.contains("stream mix") {
                 100
             } else {
                 65
@@ -619,7 +616,7 @@ pub fn detect_virtual_sink_summary(devices: &[AudioDeviceInfo]) -> VirtualSinkSu
 
 /// Selects the best unused virtual playback endpoint for isolating `app_name` (`channel_kind`).
 ///
-/// Prefers Audiorist VAD endpoints and Elgato Wave Link virtual inputs matching the app
+/// Prefers AudTato VAD endpoints and Elgato Wave Link virtual inputs matching the app
 /// name or kind (e.g. Spotify -> Music, Discord -> Voice Chat, Chrome/Brave -> Browser,
 /// games -> Game), falling back to the first unused virtual sink.
 pub fn pick_virtual_sink_for_app(
@@ -656,7 +653,7 @@ pub fn pick_virtual_sink_for_app(
 /// 2. If every virtual app sink is already occupied by another isolated app, falls back to sharing
 ///    one of those app quarantine sinks (still strictly excluding `blocked_device_ids`: Windows
 ///    default, all output mixes `A1`–`B2` / `MicFX`, and any `LoopbackDevice` channel). Because
-///    Audiorist captures app channels via strict per-process `PROCESS_LOOPBACK`, sharing a silent
+///    AudTato captures app channels via strict per-process `PROCESS_LOOPBACK`, sharing a silent
 ///    quarantine sink keeps unlimited apps off `System` with zero cross-bleed.
 pub fn pick_virtual_sink_for_app_with_fallback(
     devices: &[AudioDeviceInfo],
@@ -678,14 +675,14 @@ pub fn pick_virtual_sink_for_app_with_fallback(
 /// for process `pid`. Runs on an isolated COM MTA worker thread.
 pub fn set_app_output_endpoint(pid: u32, device_id: &str) -> Result<()> {
     if pid == 0 {
-        return Err(AudioristError::validation(
+        return Err(AudTatoError::validation(
             "pid",
             "must not be the idle process",
         ));
     }
     let formatted = format_policy_device_id(device_id);
     if formatted.is_empty() {
-        return Err(AudioristError::validation("device_id", "must not be empty"));
+        return Err(AudTatoError::validation("device_id", "must not be empty"));
     }
     apply_app_output_endpoint(pid, formatted)
 }
@@ -700,14 +697,14 @@ pub fn set_app_tree_output_endpoint(pids: &[u32], device_id: &str) -> Result<usi
         }
     }
     if clean.is_empty() {
-        return Err(AudioristError::validation(
+        return Err(AudTatoError::validation(
             "pid",
             "must include at least one non-zero process id",
         ));
     }
     let formatted = format_policy_device_id(device_id);
     if formatted.is_empty() {
-        return Err(AudioristError::validation("device_id", "must not be empty"));
+        return Err(AudTatoError::validation("device_id", "must not be empty"));
     }
     apply_app_tree_output_endpoint(clean, formatted)
 }
@@ -716,7 +713,7 @@ pub fn set_app_tree_output_endpoint(pids: &[u32], device_id: &str) -> Result<usi
 /// Windows' default playback device. Runs on an isolated COM MTA worker thread.
 pub fn reset_app_output_endpoint(pid: u32) -> Result<()> {
     if pid == 0 {
-        return Err(AudioristError::validation(
+        return Err(AudTatoError::validation(
             "pid",
             "must not be the idle process",
         ));
@@ -741,14 +738,14 @@ pub fn reset_app_tree_output_endpoint(pids: &[u32]) -> Result<()> {
 
 #[cfg(not(windows))]
 fn apply_app_output_endpoint(_pid: u32, _policy_device_id: String) -> Result<()> {
-    Err(AudioristError::AudioBackend(
+    Err(AudTatoError::AudioBackend(
         "per-app audio endpoint routing is only supported on Windows".to_owned(),
     ))
 }
 
 #[cfg(not(windows))]
 fn apply_app_tree_output_endpoint(_pids: Vec<u32>, _policy_device_id: String) -> Result<usize> {
-    Err(AudioristError::AudioBackend(
+    Err(AudTatoError::AudioBackend(
         "per-app audio endpoint routing is only supported on Windows".to_owned(),
     ))
 }
@@ -760,7 +757,7 @@ fn apply_app_output_endpoint(pid: u32, policy_device_id: String) -> Result<()> {
     });
     match outcome {
         Some(res) => res,
-        None => Err(AudioristError::AudioBackend(
+        None => Err(AudTatoError::AudioBackend(
             "failed to run AudioPolicyConfig on MTA helper thread".to_owned(),
         )),
     }
@@ -773,7 +770,7 @@ fn apply_app_tree_output_endpoint(pids: Vec<u32>, policy_device_id: String) -> R
     });
     match outcome {
         Some(res) => res,
-        None => Err(AudioristError::AudioBackend(
+        None => Err(AudTatoError::AudioBackend(
             "failed to run AudioPolicyConfig on MTA helper thread".to_owned(),
         )),
     }
@@ -784,14 +781,14 @@ fn apply_app_tree_output_endpoint(pids: Vec<u32>, policy_device_id: String) -> R
 pub fn set_default_playback_endpoint(device_id: &str) -> Result<()> {
     let id = device_id.trim();
     if id.is_empty() {
-        return Err(AudioristError::validation("device_id", "must not be empty"));
+        return Err(AudTatoError::validation("device_id", "must not be empty"));
     }
     apply_default_playback_endpoint(id.to_owned())
 }
 
 #[cfg(not(windows))]
 fn apply_default_playback_endpoint(_device_id: String) -> Result<()> {
-    Err(AudioristError::AudioBackend(
+    Err(AudTatoError::AudioBackend(
         "switching the default playback device is only supported on Windows".to_owned(),
     ))
 }
@@ -802,7 +799,7 @@ fn apply_default_playback_endpoint(device_id: String) -> Result<()> {
         win_policy::set_default_render_endpoint(&device_id)
     })
     .unwrap_or_else(|| {
-        Err(AudioristError::AudioBackend(
+        Err(AudTatoError::AudioBackend(
             "failed to run IPolicyConfig on MTA helper thread".to_owned(),
         ))
     })
@@ -819,7 +816,7 @@ pub fn get_app_output_endpoint(pid: u32) -> Result<Option<String>> {
     });
     match outcome {
         Some(res) => res,
-        None => Err(AudioristError::AudioBackend(
+        None => Err(AudTatoError::AudioBackend(
             "failed to query AudioPolicyConfig on MTA helper thread".to_owned(),
         )),
     }
@@ -832,7 +829,7 @@ mod win_policy {
     use windows::core::{IUnknown, Interface, GUID, HRESULT, HSTRING};
     use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED};
 
-    use crate::error::{AudioristError, Result};
+    use crate::error::{AudTatoError, Result};
 
     const CLASS_NAME: &str = "Windows.Media.Internal.AudioPolicyConfig";
 
@@ -898,7 +895,7 @@ mod win_policy {
                 }
                 last_hr = hr;
             }
-            Err(AudioristError::AudioBackend(format!(
+            Err(AudTatoError::AudioBackend(format!(
                 "Windows.Media.Internal.AudioPolicyConfig unavailable (HRESULT 0x{:08X})",
                 last_hr.0 as u32
             )))
@@ -921,7 +918,7 @@ mod win_policy {
             HSTRING::from(policy_device_id)
         };
         let mut applied = 0usize;
-        let mut first_err: Option<AudioristError> = None;
+        let mut first_err: Option<AudTatoError> = None;
         // SAFETY: `factory` is a valid COM object implementing the matched
         // `IAudioPolicyConfigFactory` variant whose vtable `set_slot` is
         // `SetPersistedDefaultAudioEndpoint(u32, EDataFlow, ERole, HSTRING)`.
@@ -938,7 +935,7 @@ mod win_policy {
                     if hr.is_err() {
                         pid_ok = false;
                         if first_err.is_none() {
-                            first_err = Some(AudioristError::AudioBackend(format!(
+                            first_err = Some(AudTatoError::AudioBackend(format!(
                                 "SetPersistedDefaultAudioEndpoint failed for pid {pid} role {role} (HRESULT 0x{:08X})",
                                 hr.0 as u32
                             )));
@@ -955,7 +952,7 @@ mod win_policy {
             Ok(applied)
         } else {
             Err(first_err.unwrap_or_else(|| {
-                AudioristError::AudioBackend("no target process ids provided".to_owned())
+                AudTatoError::AudioBackend("no target process ids provided".to_owned())
             }))
         }
     }
@@ -983,7 +980,7 @@ mod win_policy {
         // SAFETY: called on a dedicated MTA worker thread that already initialized COM.
         let client: IUnknown =
             unsafe { CoCreateInstance(&CLSID_POLICY_CONFIG_CLIENT, None, CLSCTX_ALL) }.map_err(
-                |e| AudioristError::AudioBackend(format!("PolicyConfigClient unavailable: {e}")),
+                |e| AudTatoError::AudioBackend(format!("PolicyConfigClient unavailable: {e}")),
             )?;
         let wide: Vec<u16> = device_id.encode_utf16().chain(Some(0)).collect();
         let mut last_hr = HRESULT(0);
@@ -1006,7 +1003,7 @@ mod win_policy {
                 for role in [E_CONSOLE, E_MULTIMEDIA, E_COMMUNICATIONS] {
                     let hr = set_fn(this, wide.as_ptr(), role);
                     if hr.is_err() {
-                        return Err(AudioristError::AudioBackend(format!(
+                        return Err(AudTatoError::AudioBackend(format!(
                             "SetDefaultEndpoint failed for role {role} (HRESULT 0x{:08X})",
                             hr.0 as u32
                         )));
@@ -1015,7 +1012,7 @@ mod win_policy {
             }
             return Ok(());
         }
-        Err(AudioristError::AudioBackend(format!(
+        Err(AudTatoError::AudioBackend(format!(
             "IPolicyConfig unavailable (HRESULT 0x{:08X})",
             last_hr.0 as u32
         )))
@@ -1033,7 +1030,7 @@ mod win_policy {
             let mut raw_out: *mut c_void = std::ptr::null_mut();
             let hr = get_fn(this, pid, E_RENDER, E_CONSOLE, &mut raw_out);
             if hr.is_err() {
-                return Err(AudioristError::AudioBackend(format!(
+                return Err(AudTatoError::AudioBackend(format!(
                     "GetPersistedDefaultAudioEndpoint failed for pid {pid} (HRESULT 0x{:08X})",
                     hr.0 as u32
                 )));
@@ -1198,7 +1195,7 @@ mod tests {
     }
 
     #[test]
-    fn pick_virtual_sink_prefers_audiorist_vad_and_exact_app_names() {
+    fn pick_virtual_sink_prefers_audtato_vad_and_exact_app_names() {
         let devices = vec![
             dev(
                 "wl-music",
@@ -1208,8 +1205,8 @@ mod tests {
                 true,
             ),
             dev(
-                "audiorist-music",
-                "Audiorist Music",
+                "audtato-music",
+                "AudTato Music",
                 AudioDirection::Output,
                 false,
                 false,
@@ -1222,12 +1219,12 @@ mod tests {
                 true,
             ),
         ];
-        // Prefers Audiorist VAD for Music.
+        // Prefers AudTato VAD for Music.
         assert_eq!(
             pick_virtual_sink_for_app(&devices, &[], "Spotify.exe", ChannelKind::Music)
                 .unwrap()
                 .id,
-            "audiorist-music"
+            "audtato-music"
         );
         // Matches exact app-named Elgato endpoint when present on host.
         assert_eq!(
@@ -1242,10 +1239,10 @@ mod tests {
     fn classifies_all_supported_virtual_sink_providers() {
         let cases = [
             (
-                "Audiorist Music",
+                "AudTato Music",
                 AudioDirection::Output,
                 false,
-                Some(VirtualSinkProvider::AudioristVad),
+                Some(VirtualSinkProvider::AudTatoVad),
             ),
             (
                 "Wave Link Stream (Elgato Virtual Audio)",
@@ -1568,8 +1565,8 @@ mod tests {
             Some("VoiceMeeter Output (VB-Audio VoiceMeeter VAIO)")
         );
 
-        // 4. Audiorist VAD beats others when present.
-        let audiorist = vec![
+        // 4. AudTato VAD beats others when present.
+        let audtato = vec![
             dev(
                 "vb-in",
                 "CABLE Input (VB-Audio Virtual Cable)",
@@ -1579,23 +1576,23 @@ mod tests {
             ),
             dev(
                 "al-stream",
-                "Audiorist Stream Mix",
+                "AudTato Stream Mix",
                 AudioDirection::Output,
                 false,
                 false,
             ),
         ];
-        let al_sum = detect_virtual_sink_summary(&audiorist);
+        let al_sum = detect_virtual_sink_summary(&audtato);
         assert_eq!(
             al_sum
                 .recommended_discord_output
                 .as_ref()
                 .map(|(d, p)| (d.id.as_str(), *p)),
-            Some(("al-stream", VirtualSinkProvider::AudioristVad))
+            Some(("al-stream", VirtualSinkProvider::AudTatoVad))
         );
         assert_eq!(
             al_sum.discord_capture_hint().as_deref(),
-            Some("Audiorist Stream Mix")
+            Some("AudTato Stream Mix")
         );
 
         // 5. Physical-only machine: Zero-Driver mode.
@@ -1673,9 +1670,9 @@ mod tests {
             Some("el-system".into())
         );
 
-        // Audiorist VAD System beats Elgato System.
+        // AudTato VAD System beats Elgato System.
         let mut with_vad = elgato.clone();
-        with_vad.push(out("al-system", "Audiorist System", false, false));
+        with_vad.push(out("al-system", "AudTato System", false, false));
         assert_eq!(
             id_of(&detect_virtual_sink_summary(&with_vad)).map(|(id, _)| id),
             Some("al-system".into())
@@ -1720,8 +1717,8 @@ mod tests {
                 "sonar-gaming",
                 "SteelSeries Sonar - Gaming (SteelSeries Sonar Virtual Audio Device)",
             ),
-            out("al-mic", "Audiorist Mic"),
-            out("al-stream", "Audiorist Stream Mix"),
+            out("al-mic", "AudTato Mic"),
+            out("al-stream", "AudTato Stream Mix"),
             out("vb-out", "CABLE Output (VB-Audio Virtual Cable)"),
             out("hp", "Headphones (USB Audio)"),
             dev(
@@ -1740,7 +1737,7 @@ mod tests {
         let devices = vec![
             dev(
                 "al-system",
-                "Audiorist System",
+                "AudTato System",
                 AudioDirection::Output,
                 false,
                 false,
@@ -1779,7 +1776,7 @@ mod tests {
         for id in ["", "   "] {
             assert!(matches!(
                 set_default_playback_endpoint(id),
-                Err(AudioristError::Validation { .. })
+                Err(AudTatoError::Validation { .. })
             ));
         }
     }
@@ -1835,7 +1832,7 @@ mod tests {
         use crate::domain::ports::AudioBackend;
 
         let handle = std::thread::Builder::new()
-            .name("audiorist-policy-sta-check".to_owned())
+            .name("audtato-policy-sta-check".to_owned())
             .spawn(|| {
                 let pid = std::process::id();
                 let devices = WasapiAudioBackend::new().list_devices().unwrap_or_default();

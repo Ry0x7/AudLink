@@ -43,10 +43,7 @@ impl MixerView {
                             .font_family(MONO_FONT_FAMILY)
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.text_muted)
-                            .child(format!(
-                                "SUPPORT AUDIORIST · v{}",
-                                env!("CARGO_PKG_VERSION")
-                            )),
+                            .child(format!("SUPPORT AUDTATO · v{}", env!("CARGO_PKG_VERSION"))),
                     ),
             )
             .child(
@@ -133,13 +130,13 @@ impl MixerView {
                                 .text_size(px(TEXT_SECTION))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(p.text_primary)
-                                .child("Enjoying Audiorist?"),
+                                .child("Enjoying AudTato?"),
                         )
                         .child(
                             div()
                                 .text_size(px(TEXT_CONTROL))
                                 .text_color(p.text_secondary)
-                                .child("Audiorist is free, MIT open source, and built solo. Support ongoing updates on GitHub Sponsors or Ko-fi."),
+                                .child("AudTato is free, MIT open source, and built solo. Support ongoing updates on GitHub Sponsors or Ko-fi."),
                         )
                         .child(ctas)
                         .child(footer),

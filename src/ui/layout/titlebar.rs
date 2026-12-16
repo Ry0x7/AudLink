@@ -41,7 +41,7 @@ impl MixerView {
                 div()
                     .text_size(px(TEXT_SECTION))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child("Audiorist"),
+                    .child("AudTato"),
             )
             .child(div().size(px(8.0)).rounded(px(RADIUS_PILL)).bg(if running {
                 p.success

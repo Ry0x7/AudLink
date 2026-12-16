@@ -143,7 +143,7 @@ mod win32_window {
 
     /// Applies embedded `.ico` resource ID `1` at the system big/small icon metrics to both the
     /// window (`WM_SETICON`) and its class (`GCLP_HICON`/`GCLP_HICONSM`), so the titlebar,
-    /// taskbar, Alt-Tab and pinned shortcuts all show the Audiorist logo (no-op if absent).
+    /// taskbar, Alt-Tab and pinned shortcuts all show the AudTato logo (no-op if absent).
     pub fn apply_window_icon(hwnd: isize) {
         if hwnd == 0 {
             return;
@@ -390,7 +390,7 @@ pub(crate) fn handle_hotkey_service_action(service: &MixerService, action: Hotke
     }
 }
 
-/// Launches the Audiorist GPUI desktop console using an already-constructed `gpui::Application`.
+/// Launches the AudTato GPUI desktop console using an already-constructed `gpui::Application`.
 ///
 /// Opens a centered `1280×780` window (or `400×560` in Mini Mode) with unified transparent
 /// titlebar, installs the event-driven Windows System Tray (zero polling), honors
@@ -502,7 +502,7 @@ pub fn run_with_application(
             show: !effective_minimized,
             focus: !effective_minimized,
             titlebar: Some(TitlebarOptions {
-                title: Some("Audiorist".into()),
+                title: Some("AudTato".into()),
                 appears_transparent: true,
                 traffic_light_position: None,
             }),
@@ -813,11 +813,11 @@ mod tests {
 
     #[test]
     fn rect_covers_detects_same_monitor_fullscreen_vs_second_monitor() {
-        // Fullscreen game on Monitor 1 covers Audiorist on Monitor 1.
+        // Fullscreen game on Monitor 1 covers AudTato on Monitor 1.
         assert!(rect_covers((0, 0, 1920, 1080), (320, 150, 1600, 930)));
-        // Fullscreen game on Monitor 1 does NOT cover Audiorist sitting on Monitor 2.
+        // Fullscreen game on Monitor 1 does NOT cover AudTato sitting on Monitor 2.
         assert!(!rect_covers((0, 0, 1920, 1080), (1985, 207, 3281, 995)));
-        // Partial overlap does NOT hide Audiorist.
+        // Partial overlap does NOT hide AudTato.
         assert!(!rect_covers((0, 0, 1200, 1080), (320, 150, 1600, 930)));
         // Degenerate zero-area inner rect is never treated as covered.
         assert!(!rect_covers((0, 0, 1920, 1080), (100, 100, 100, 100)));

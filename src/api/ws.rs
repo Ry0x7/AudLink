@@ -18,7 +18,7 @@ use tokio::sync::broadcast::error::RecvError;
 
 use crate::api::dto::{WsCommand, WsEnvelope};
 use crate::domain::MixerService;
-use crate::error::AudioristError;
+use crate::error::AudTatoError;
 
 pub async fn ws_upgrade(
     State(service): State<Arc<MixerService>>,
@@ -112,7 +112,7 @@ async fn handle_command(socket: &mut WebSocket, service: &Arc<MixerService>, tex
     let command: WsCommand = match serde_json::from_str(text) {
         Ok(command) => command,
         Err(err) => {
-            let envelope = WsEnvelope::error(&AudioristError::validation(
+            let envelope = WsEnvelope::error(&AudTatoError::validation(
                 "type",
                 format!("invalid WebSocket command: {err}"),
             ));
@@ -124,7 +124,7 @@ async fn handle_command(socket: &mut WebSocket, service: &Arc<MixerService>, tex
         return send_envelope(socket, &WsEnvelope::pong()).await;
     }
 
-    let result: Result<serde_json::Value, AudioristError> = match command {
+    let result: Result<serde_json::Value, AudTatoError> = match command {
         WsCommand::Ping => unreachable!("ping handled above"),
         WsCommand::SetGain {
             channel_id,

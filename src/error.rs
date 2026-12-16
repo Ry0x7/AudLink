@@ -1,11 +1,11 @@
 use thiserror::Error;
 
-/// Canonical result alias for Audiorist domain and adapter operations.
-pub type Result<T> = std::result::Result<T, AudioristError>;
+/// Canonical result alias for AudTato domain and adapter operations.
+pub type Result<T> = std::result::Result<T, AudTatoError>;
 
 /// Structured application error shared across domain, adapters, API, and UI.
 #[derive(Debug, Error)]
-pub enum AudioristError {
+pub enum AudTatoError {
     #[error("validation error on `{field}`: {message}")]
     Validation { field: String, message: String },
 
@@ -28,7 +28,7 @@ pub enum AudioristError {
     Internal(String),
 }
 
-impl AudioristError {
+impl AudTatoError {
     pub fn validation(field: impl Into<String>, message: impl Into<String>) -> Self {
         Self::Validation {
             field: field.into(),

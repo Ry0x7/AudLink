@@ -134,7 +134,7 @@ unsafe extern "C" fn host_callback(
             1
         }
         AM_GET_PRODUCT_STRING => {
-            copy_c_str(ptr, "Audiorist", 64);
+            copy_c_str(ptr, "AudTato", 64);
             1
         }
         AM_GET_VENDOR_VERSION => 1,

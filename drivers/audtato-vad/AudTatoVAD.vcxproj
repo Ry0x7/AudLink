@@ -11,7 +11,7 @@
   <PropertyGroup Label="Globals">
     <ProjectGuid>{B7C9E1A4-3D2F-4A8B-9E6C-1F5A2D8B7403}</ProjectGuid>
     <Keyword>Win32Proj</Keyword>
-    <RootNamespace>AudioristVAD</RootNamespace>
+    <RootNamespace>AudTatoVAD</RootNamespace>
     <WindowsTargetPlatformVersion>10.0</WindowsTargetPlatformVersion>
   </PropertyGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
@@ -32,7 +32,7 @@
   <PropertyGroup>
     <OutDir>$(SolutionDir)x64\$(Configuration)\</OutDir>
     <IntDir>$(Platform)\$(Configuration)\</IntDir>
-    <TargetName>AudioristVAD</TargetName>
+    <TargetName>AudTatoVAD</TargetName>
   </PropertyGroup>
   <ItemDefinitionGroup>
     <ClCompile>
@@ -55,7 +55,7 @@
     <ClInclude Include="endpoints.h" />
   </ItemGroup>
   <ItemGroup>
-    <Inf Include="AudioristVAD.inf" />
+    <Inf Include="AudTatoVAD.inf" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
 </Project>

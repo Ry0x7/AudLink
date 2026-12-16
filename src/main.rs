@@ -1,4 +1,4 @@
-//! Unified Audiorist binary entrypoint: GPUI desktop studio mixer + System Tray +
+//! Unified AudTato binary entrypoint: GPUI desktop studio mixer + System Tray +
 //! embedded Tokio/Axum HTTP/WebSocket control API + `--headless` / `--minimized`.
 // GUI subsystem: no console window on launch. `--headless` reattaches to the parent console.
 #![cfg_attr(windows, windows_subsystem = "windows")]
@@ -12,21 +12,19 @@ use tokio::sync::oneshot;
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
-use audiorist::api::serve_http;
-use audiorist::audio::create_audio_backend;
-use audiorist::config::AppConfig;
-use audiorist::domain::models::{AudioEngineConfig, AudioSource, MixerSnapshot, MixerState};
-use audiorist::domain::ports::ProfileRepository;
-use audiorist::domain::service::MixerService;
-use audiorist::domain::validation::{validate_engine_config, validate_mixer_snapshot};
-use audiorist::storage::{
+use audtato::api::serve_http;
+use audtato::audio::create_audio_backend;
+use audtato::config::AppConfig;
+use audtato::domain::models::{AudioEngineConfig, AudioSource, MixerSnapshot, MixerState};
+use audtato::domain::ports::ProfileRepository;
+use audtato::domain::service::MixerService;
+use audtato::domain::validation::{validate_engine_config, validate_mixer_snapshot};
+use audtato::storage::{
     create_profile_repository, seed_default_profiles, InMemoryProfileRepository,
 };
-use audiorist::system::settings::{
-    default_settings_path, load_settings, MixerLayout, UserSettings,
-};
-use audiorist::system::single_instance::{SingleInstanceGuard, SingleInstanceStatus};
-use audiorist::system::state_store::{
+use audtato::system::settings::{default_settings_path, load_settings, MixerLayout, UserSettings};
+use audtato::system::single_instance::{SingleInstanceGuard, SingleInstanceStatus};
+use audtato::system::state_store::{
     default_profiles_dir, default_state_path, flush_mixer_state, load_mixer_state,
     load_workspace_snapshot, mark_plugin_restore_done, plugin_sentinel_path,
     prepare_plugin_startup, restore_deferred_plugins, restore_service, save_workspace_snapshot,
@@ -235,13 +233,13 @@ fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            eprintln!("audiorist fatal error: {err}");
+            eprintln!("audtato fatal error: {err}");
             ExitCode::FAILURE
         }
     }
 }
 
-fn run() -> audiorist::Result<()> {
+fn run() -> audtato::Result<()> {
     let mut config = AppConfig::from_env()?;
     let cli = parse_cli_flags(std::env::args().skip(1));
     if cli.headless {
@@ -258,18 +256,18 @@ fn run() -> audiorist::Result<()> {
     }
 
     init_tracing(&config.log_filter);
-    audiorist::system::realtime::configure_process_realtime();
+    audtato::system::realtime::configure_process_realtime();
 
     // On normal Windows GUI launches (no custom QA bind address), enforce single-instance
-    // so double-clicking audiorist.exe wakes a tray-hidden instance instead of spawning a duplicate.
+    // so double-clicking audtato.exe wakes a tray-hidden instance instead of spawning a duplicate.
     let (_single_instance_guard, activate_rx) =
-        if !config.headless && !env_is_set("AUDIORIST_BIND_ADDR") {
+        if !config.headless && !env_is_set("AUDTATO_BIND_ADDR") {
             match SingleInstanceGuard::acquire() {
                 Ok(SingleInstanceStatus::Primary { guard, activate_rx }) => {
                     (Some(guard), Some(activate_rx))
                 }
                 Ok(SingleInstanceStatus::SecondarySignaled) => {
-                    info!("signaled already-running Audiorist instance to activate; exiting");
+                    info!("signaled already-running AudTato instance to activate; exiting");
                     return Ok(());
                 }
                 Err(err) => {
@@ -313,8 +311,8 @@ fn run() -> audiorist::Result<()> {
     let engine_cfg = resolve_engine_config(
         &config,
         &settings,
-        env_is_set("AUDIORIST_SAMPLE_RATE"),
-        env_is_set("AUDIORIST_BUFFER_FRAMES"),
+        env_is_set("AUDTATO_SAMPLE_RATE"),
+        env_is_set("AUDTATO_BUFFER_FRAMES"),
     );
 
     // Engine options and Dual Physical Output settings are owned by `settings.json`
@@ -410,7 +408,7 @@ fn run() -> audiorist::Result<()> {
         let restore_service = service.clone();
         let restore_sentinel = sentinel_path.clone();
         if let Err(err) = thread::Builder::new()
-            .name("audiorist-plugin-restore".to_owned())
+            .name("audtato-plugin-restore".to_owned())
             .spawn(move || {
                 let _ = restore_deferred_plugins(
                     &restore_service,
@@ -428,7 +426,7 @@ fn run() -> audiorist::Result<()> {
     let api_service = service.clone();
 
     let api_thread = thread::Builder::new()
-        .name("audiorist-api".to_owned())
+        .name("audtato-api".to_owned())
         .spawn(move || {
             let rt = match tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
@@ -451,21 +449,21 @@ fn run() -> audiorist::Result<()> {
             });
         })
         .map_err(|err| {
-            audiorist::AudioristError::Internal(format!("failed to spawn API thread: {err}"))
+            audtato::AudTatoError::Internal(format!("failed to spawn API thread: {err}"))
         })?;
 
     let outcome = if config.headless {
         info!(
             bind_addr = %config.bind_addr,
             backend = audio.backend_name(),
-            "audiorist running in headless mode (press Ctrl+C to stop)"
+            "audtato running in headless mode (press Ctrl+C to stop)"
         );
         wait_for_ctrl_c();
         flush_mixer_state(&service, &state_path);
         let _ = shutdown_tx.send(());
         Ok(())
     } else {
-        audiorist::ui::run_app(
+        audtato::ui::run_app(
             service,
             audio.clone(),
             config,
@@ -481,15 +479,14 @@ fn run() -> audiorist::Result<()> {
         warn!("audio engine stop returned error: {err}");
     }
     if api_thread.join().is_err() {
-        warn!("audiorist-api thread panicked during shutdown");
+        warn!("audtato-api thread panicked during shutdown");
     }
 
     outcome
 }
 
 fn init_tracing(filter: &str) {
-    let env_filter =
-        EnvFilter::try_new(filter).unwrap_or_else(|_| EnvFilter::new("audiorist=info"));
+    let env_filter = EnvFilter::try_new(filter).unwrap_or_else(|_| EnvFilter::new("audtato=info"));
     let _ = tracing_subscriber::fmt()
         .with_env_filter(env_filter)
         .with_target(false)
@@ -576,7 +573,7 @@ mod tests {
         let cfg = AudioEngineConfig::default();
         let settings = UserSettings {
             secondary_speakers_device_id: Some("spk-dual".into()),
-            dual_output_mode: audiorist::domain::models::DualOutputMode::Both,
+            dual_output_mode: audtato::domain::models::DualOutputMode::Both,
             ..UserSettings::default()
         };
 
@@ -598,7 +595,7 @@ mod tests {
         assert!(normal.master.dual_output_mirror_audition);
         assert_eq!(
             normal.master.dual_output_mode,
-            audiorist::domain::models::DualOutputMode::Both
+            audtato::domain::models::DualOutputMode::Both
         );
         assert_eq!(
             normal.master.a2.output_device_id.as_deref(),
@@ -608,7 +605,7 @@ mod tests {
 
     #[test]
     fn startup_heals_potato_state_leaked_into_matrix_layout() {
-        use audiorist::domain::models::Profile;
+        use audtato::domain::models::Profile;
 
         let dir = tempfile::tempdir().unwrap();
         let state_path = dir.path().join("state.json");

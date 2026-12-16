@@ -12,7 +12,7 @@ use crate::domain::models::{
     AuditionMode, ChannelId, DualOutputMode, MeterSnapshot, MixId, MixKind, MixerEvent, MixerState,
     OutputBus, RecordingSource, VoicePreset, WavBitDepth,
 };
-use crate::error::AudioristError;
+use crate::error::AudTatoError;
 
 /// Structured error envelope returned for every API failure:
 ///
@@ -20,13 +20,13 @@ use crate::error::AudioristError;
 /// { "error": { "code": "...", "message": "...", "field": "..." } }
 /// ```
 ///
-/// The HTTP status comes from `AudioristError::http_status_code()`, the
-/// stable machine code from `error_code()`, and `field` from `AudioristError::field()`.
+/// The HTTP status comes from `AudTatoError::http_status_code()`, the
+/// stable machine code from `error_code()`, and `field` from `AudTatoError::field()`.
 #[derive(Debug)]
-pub struct ApiError(pub AudioristError);
+pub struct ApiError(pub AudTatoError);
 
 impl ApiError {
-    pub fn new(error: AudioristError) -> Self {
+    pub fn new(error: AudTatoError) -> Self {
         Self(error)
     }
 
@@ -37,8 +37,8 @@ impl ApiError {
     }
 }
 
-impl From<AudioristError> for ApiError {
-    fn from(error: AudioristError) -> Self {
+impl From<AudTatoError> for ApiError {
+    fn from(error: AudTatoError) -> Self {
         Self(error)
     }
 }
@@ -232,13 +232,13 @@ impl WsEnvelope {
         Self::new("ack", data)
     }
 
-    pub fn error(error: &AudioristError) -> Self {
+    pub fn error(error: &AudTatoError) -> Self {
         Self::new("error", error_body(error))
     }
 }
 
 /// Builds the `{code, message, field}` object shared by HTTP and WS errors.
-pub fn error_body(error: &AudioristError) -> Value {
+pub fn error_body(error: &AudTatoError) -> Value {
     json!({
         "code": error.error_code(),
         "message": error.to_string(),

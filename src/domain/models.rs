@@ -5,7 +5,7 @@ use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::error::{AudioristError, Result};
+use crate::error::{AudTatoError, Result};
 
 pub const MAX_CHANNELS: usize = 16;
 pub const MAX_CUSTOM_MIXES: usize = 8;
@@ -123,12 +123,12 @@ impl fmt::Display for ChannelId {
 }
 
 impl FromStr for ChannelId {
-    type Err = AudioristError;
+    type Err = AudTatoError;
 
     fn from_str(s: &str) -> Result<Self> {
         Uuid::parse_str(s)
             .map(Self)
-            .map_err(|_| AudioristError::validation("channel_id", "must be a valid UUID"))
+            .map_err(|_| AudTatoError::validation("channel_id", "must be a valid UUID"))
     }
 }
 
@@ -249,13 +249,13 @@ impl fmt::Display for OutputBus {
 }
 
 impl FromStr for OutputBus {
-    type Err = AudioristError;
+    type Err = AudTatoError;
 
     fn from_str(s: &str) -> Result<Self> {
         match s.to_ascii_lowercase().as_str() {
             "monitor" => Ok(Self::Monitor),
             "stream" => Ok(Self::Stream),
-            _ => Err(AudioristError::validation(
+            _ => Err(AudTatoError::validation(
                 "bus",
                 "must be `monitor` or `stream`",
             )),
@@ -307,7 +307,7 @@ impl fmt::Display for BananaBus {
 }
 
 impl FromStr for BananaBus {
-    type Err = AudioristError;
+    type Err = AudTatoError;
 
     /// Accepts `a1`/`monitor`, `a2`, `a3`, `b1`/`stream`, `b2` (case-insensitive).
     fn from_str(s: &str) -> Result<Self> {
@@ -317,7 +317,7 @@ impl FromStr for BananaBus {
             "a3" => Ok(Self::A3),
             "b1" | "stream" => Ok(Self::B1),
             "b2" => Ok(Self::B2),
-            _ => Err(AudioristError::validation(
+            _ => Err(AudTatoError::validation(
                 "bus",
                 "must be one of `monitor`/`a1`, `a2`, `a3`, `stream`/`b1`, `b2`",
             )),
@@ -1007,7 +1007,7 @@ pub enum AudioSource {
     None,
     /// The OS default capture endpoint (follows default-device changes).
     DefaultInput,
-    /// Everything the OS plays, minus Audiorist itself (process-loopback exclude-self).
+    /// Everything the OS plays, minus AudTato itself (process-loopback exclude-self).
     DefaultSystemLoopback,
     InputDevice {
         device_id: String,
@@ -1022,7 +1022,7 @@ pub enum AudioSource {
         #[serde(default)]
         pid: Option<u32>,
         /// When set, Windows per-app audio policy routes this app to this isolated
-        /// virtual playback device, and Audiorist captures its loopback cleanly
+        /// virtual playback device, and AudTato captures its loopback cleanly
         /// with zero doubling or bleed into System/Discord screenshare.
         #[serde(default)]
         isolated_device_id: Option<String>,
@@ -2099,7 +2099,7 @@ pub struct AutoSeparateSummary {
     pub single_interface_mode: bool,
 }
 
-/// Complete live state of the Audiorist mixer.
+/// Complete live state of the AudTato mixer.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct MixerState {
     pub channels: Vec<ChannelState>,

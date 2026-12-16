@@ -1,11 +1,11 @@
 <div align="center">
-  <img src="assets/audiorist.svg" alt="Audiorist Horizon Cut Logo" width="112" height="112" />
-  <h1>Audiorist</h1>
+  <img src="assets/audtato.svg" alt="AudTato Horizon Cut Logo" width="112" height="112" />
+  <h1>AudTato</h1>
   <p><strong>Ultra-fast, lightweight Rust + GPUI studio audio mixer, per-app router, and spatial DSP engine for Windows.</strong></p>
   <p>A 100% standalone native replacement for Elgato Wave Link &amp; Voicemeeter — single 18.0 MB executable, ~65 MB RAM, zero idle CPU spin, no account or hardware lock-in.</p>
 
   <p>
-    <a href="https://github.com/Ry0x7/Audiorist/releases/latest"><img src="https://img.shields.io/badge/release-v0.2.4-0A84FF?style=flat-square" alt="Release v0.2.4" /></a>
+    <a href="https://github.com/Ry0x7/AudTato/releases/latest"><img src="https://img.shields.io/badge/release-v0.2.4-0A84FF?style=flat-square" alt="Release v0.2.4" /></a>
     <img src="https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-1E2430?style=flat-square&logo=windows&logoColor=white" alt="Windows 10/11 x64" />
     <img src="https://img.shields.io/badge/stack-Rust%20%2B%20GPUI%200.3-DEA584?style=flat-square&logo=rust&logoColor=black" alt="Rust + GPUI 0.3" />
     <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-30D158?style=flat-square" alt="MIT License" /></a>
@@ -17,9 +17,9 @@
 
 ---
 
-## Why Audiorist?
+## Why AudTato?
 
-| Feature | **Audiorist** | Elgato Wave Link | Voicemeeter Banana |
+| Feature | **AudTato** | Elgato Wave Link | Voicemeeter Banana |
 | :--- | :---: | :---: | :---: |
 | **No Hardware Lock-In** | Any mic, DAC, IEM, or speakers | Requires Elgato Wave / Stream Deck+ | Any device |
 | **Per-App Capture Without Virtual Cables** | Native Windows `PROCESS_LOOPBACK` | Kernel driver required | Kernel driver required |
@@ -39,44 +39,44 @@
 - **Native VST3 / VST2 / CLAP Hosting & Chain Import**: Scan and run stereo plugins in-process with dedicated STA Win32 `HWND` plugin editor windows, output sanitization (`±4.0` NaN/Inf/subnormal clamp), crash Safe-Boot recovery, and plugin-chain import from Cantabile, Wave Link, or Light Host — tested live with `Elgato VST3`, `MuseFX`, `MONOCORE`, and `Cockos ReaPlugs`.
 - **Apple-Pro GPUI 0.3 Studio Console**: 17 curated themes in 3 groups. **Catppuccin** has `Mocha`, `Macchiato`, `Frappé` and `Latte`. **Iconic** has `Tokyo Night`, `Nord`, `Dracula`, `Gruvbox Dark`, `Rosé Pine` and `Everforest Dark`. **Studio Classics** has `Wave Charcoal`, `Obsidian Pro`, `Studio Light`, `Midnight Slate`, `Warm Carbon`, `Emerald Console` and `Rosewood Studio`. Light themes are soft and glare-free, and you can pick a custom accent color (9 choices). A one-click dark/light flip and a built-in `?` / `F1` Guide are also included. Further features: unified frameless titlebar with a live engine status pill, decoupled 60 Hz leaf-entity ballistic stereo meters (`MeterStore`, zero full-DOM rebuilds on meter ticks), collapsible sidebar across 6 pages (`Mixer`, `Soundboard`, `Recorder`, `Effects & Plugins`, `Routing`, `Settings`) with a dedicated borderless `Profiles` menu, a single `Wave Link | Potato` switcher with full workspace & settings isolation, an ultra-calm minimalist Wave Link Matrix with pinned mix headers and source captions, a calm hairline 1-screen Voicemeeter Potato Console (ruler-straight alignment across 3 Hardware + 3 Virtual strips, studio-proportioned capped faders, enlarged `A1–A5 / B1–B3` bus & footer buttons, switchable `Apps: Inline | Compact` display with cleaned app names and a roomy dedicated **Apps Modal** via `IAudioSessionManager2` / `ISimpleAudioVolume`, uniform 3-column `HARDWARE OUT` `A1–A5` slots, a unified 8-bus Master Section tray, and an auto-showing Bottom Studio Dock on tall screens (`>= 880px`) with a collapsible `Dock` toggle combining a full-width 3-mode live FFT Spectrum Analyzer (`Bars` / `Curve` / `Mirror`, `Master` or `Selected` strip), Selected Strip Quick FX toggles, Quick Soundboard Pads, and a live Tape Recorder deck), hairline-separated `Mini Mode` (`400×560`) that hides empty unassigned placeholder strips by default with a 1-click reveal toggle, larger 64×64 HD `.exe` app logos, Dual-Output & Audiophile Setup Wizard, Soundboard, lock-free 16-bit / 24-bit / 32-bit float WAV Tape Recorder with wrapping `Source Mix` selector, single-instance foreground window activation, zero-polling Win32 Global Hotkeys (`RegisterHotKey` + Keybind Recorder), System Tray, `--minimized` launch, Windows Startup (`HKCU\...\Run`), and zero idle CPU spin.
 - **Embedded Local Control API**: Tokio + Axum 0.8 REST & WebSocket server (`127.0.0.1:1824`) for Stream Deck, hotkeys, and desktop automation.
-- **Remembers Everything, Launches Clean**: channels, gains, mutes, EQ/Spatial/RNNoise, VST slots, Custom Mixes, Soundboard pads, and output devices persist to `%LOCALAPPDATA%\Audiorist\state.json` alongside isolated `workspace_wavelink.json` and `workspace_voicemeeter.json` snapshots (with independent Simple/Pro mode memory, automatic startup workspace alignment, event-driven debounced autosave, and shutdown flush — zero polling); profiles live in `%LOCALAPPDATA%\Audiorist\profiles\` (`Studio`, `Gaming`, `Podcast` seeded once). The GUI starts with no console window, and opt-in **Settings → App Updates** checks GitHub once at launch, verifies the download's SHA-256, then updates and restarts. Optional **GitHub Sponsors** and **Ko-fi** support links live in the titlebar/sidebar **Support** popover, **Settings → System → Support & About**, and a dismissible 3-launch reminder banner.
+- **Remembers Everything, Launches Clean**: channels, gains, mutes, EQ/Spatial/RNNoise, VST slots, Custom Mixes, Soundboard pads, and output devices persist to `%LOCALAPPDATA%\AudTato\state.json` alongside isolated `workspace_wavelink.json` and `workspace_voicemeeter.json` snapshots (with independent Simple/Pro mode memory, automatic startup workspace alignment, event-driven debounced autosave, and shutdown flush — zero polling); profiles live in `%LOCALAPPDATA%\AudTato\profiles\` (`Studio`, `Gaming`, `Podcast` seeded once). The GUI starts with no console window, and opt-in **Settings → App Updates** checks GitHub once at launch, verifies the download's SHA-256, then updates and restarts. Optional **GitHub Sponsors** and **Ko-fi** support links live in the titlebar/sidebar **Support** popover, **Settings → System → Support & About**, and a dismissible 3-launch reminder banner.
 
 ### Virtual Audio Sinks (Optional — Free via VB-Cable or Existing Wave Link Driver)
 
 - **Zero-Driver out of the box**: per-app capture via Windows `PROCESS_LOOPBACK` needs no driver (and is anti-cheat safe).
-- **Already have Elgato Wave Link, Voicemeeter, or SteelSeries Sonar installed?** You can close their apps completely — Audiorist automatically detects their installed WHQL virtual endpoints, isolates apps per channel via Windows `AudioPolicyConfig`, and uses them with zero bloat.
-- **Need a free virtual cable for Discord/OBS MicFX?** Install free WHQL **VB-Cable** ([vb-audio.com/Cable](https://vb-audio.com/Cable/)) or Voicemeeter's virtual cables, click **Refresh Devices** in Audiorist's Routing tab, and click **Route Stream Mix → &lt;Sink&gt;**. Audiorist never bundles third-party drivers.
+- **Already have Elgato Wave Link, Voicemeeter, or SteelSeries Sonar installed?** You can close their apps completely — AudTato automatically detects their installed WHQL virtual endpoints, isolates apps per channel via Windows `AudioPolicyConfig`, and uses them with zero bloat.
+- **Need a free virtual cable for Discord/OBS MicFX?** Install free WHQL **VB-Cable** ([vb-audio.com/Cable](https://vb-audio.com/Cable/)) or Voicemeeter's virtual cables, click **Refresh Devices** in AudTato's Routing tab, and click **Route Stream Mix → &lt;Sink&gt;**. AudTato never bundles third-party drivers.
 
 ## Quick Download & Install (Windows 10/11 x64)
 
 ### Option 1: Setup Installer (Recommended, No Admin Needed)
 
-[**Download Audiorist v0.2.4 Installer (.exe)**](https://github.com/Ry0x7/Audiorist/releases/download/v0.2.4/Audiorist-Setup-0.2.4-x64.exe) and run it. It installs per-user to `%LOCALAPPDATA%\Programs\Audiorist` (no UAC prompt), adds Start Menu / optional Desktop shortcuts and an **Apps & Features** entry, and closes a running Audiorist cleanly when upgrading.
+[**Download AudTato v0.2.4 Installer (.exe)**](https://github.com/Ry0x7/AudTato/releases/download/v0.2.4/AudTato-Setup-0.2.4-x64.exe) and run it. It installs per-user to `%LOCALAPPDATA%\Programs\AudTato` (no UAC prompt), adds Start Menu / optional Desktop shortcuts and an **Apps & Features** entry, and closes a running AudTato cleanly when upgrading.
 
 ### Option 2: Portable Release
 
-Download [`Audiorist-0.2.4-win64-portable.zip`](https://github.com/Ry0x7/Audiorist/releases/download/v0.2.4/Audiorist-0.2.4-win64-portable.zip) (or standalone [`audiorist.exe`](https://github.com/Ry0x7/Audiorist/releases/download/v0.2.4/audiorist.exe)) from [**GitHub Releases**](https://github.com/Ry0x7/Audiorist/releases/latest), extract it, and run:
+Download [`AudTato-0.2.4-win64-portable.zip`](https://github.com/Ry0x7/AudTato/releases/download/v0.2.4/AudTato-0.2.4-win64-portable.zip) (or standalone [`audtato.exe`](https://github.com/Ry0x7/AudTato/releases/download/v0.2.4/audtato.exe)) from [**GitHub Releases**](https://github.com/Ry0x7/AudTato/releases/latest), extract it, and run:
 
 ```powershell
-# 1-line per-user install (%LOCALAPPDATA%\Programs\Audiorist, Start Menu, optional Desktop + Startup):
-powershell -NoProfile -ExecutionPolicy Bypass -File .\install-audiorist.ps1 -DesktopShortcut -Startup
+# 1-line per-user install (%LOCALAPPDATA%\Programs\AudTato, Start Menu, optional Desktop + Startup):
+powershell -NoProfile -ExecutionPolicy Bypass -File .\install-audtato.ps1 -DesktopShortcut -Startup
 ```
 
 Or download and install directly in PowerShell:
 
 ```powershell
-$zip = "$env:TEMP\Audiorist-portable.zip"; Invoke-WebRequest "https://github.com/Ry0x7/Audiorist/releases/download/v0.2.4/Audiorist-0.2.4-win64-portable.zip" -OutFile $zip; Expand-Archive $zip "$env:TEMP\Audiorist" -Force; & "$env:TEMP\Audiorist\install-audiorist.ps1" -DesktopShortcut -Startup
+$zip = "$env:TEMP\AudTato-portable.zip"; Invoke-WebRequest "https://github.com/Ry0x7/AudTato/releases/download/v0.2.4/AudTato-0.2.4-win64-portable.zip" -OutFile $zip; Expand-Archive $zip "$env:TEMP\AudTato" -Force; & "$env:TEMP\AudTato\install-audtato.ps1" -DesktopShortcut -Startup
 ```
 
-Uninstall anytime via **Settings → Apps → Audiorist** or `.\uninstall-audiorist.ps1` (preserves `%LOCALAPPDATA%\Audiorist` unless `-RemoveUserData` is passed).
+Uninstall anytime via **Settings → Apps → AudTato** or `.\uninstall-audtato.ps1` (preserves `%LOCALAPPDATA%\AudTato` unless `-RemoveUserData` is passed).
 
 ### Option 3: Build From Source
 
 Requires Rust stable + Visual Studio 2022 Build Tools (C++ workload & Windows SDK). Pass `-j 2` to keep workstation CPU usage responsive:
 
 ```powershell
-git clone https://github.com/Ry0x7/Audiorist.git
-cd Audiorist
+git clone https://github.com/Ry0x7/AudTato.git
+cd AudTato
 
 # Build & run desktop console + System Tray + embedded HTTP/WS API
 cargo run --release -j 2
@@ -116,26 +116,26 @@ powershell -NoProfile -ExecutionPolicy Bypass -File installer\build-installer.ps
 | `Ctrl+Shift+O` | Global | Cycle Dual Output (`IEM/Headset` / `Speakers` / `Both`) |
 | `Ctrl+Shift+R` | Global | Start / Stop WAV Recording |
 | `Ctrl+Shift+W` | Global | Toggle Mini Mode (`400×560`) |
-| `Ctrl+Shift+A` | Global | Show / Hide Audiorist from any fullscreen app |
+| `Ctrl+Shift+A` | Global | Show / Hide AudTato from any fullscreen app |
 
-## Environment Variables (`AUDIORIST_*`)
+## Environment Variables (`AUDTATO_*`)
 
 All settings have safe local-first defaults and require zero secrets:
 
 | Variable | Default | Description |
 | :--- | :--- | :--- |
-| `AUDIORIST_BIND_ADDR` | `127.0.0.1:1824` | Local HTTP/WebSocket control API socket address |
-| `AUDIORIST_AUDIO_BACKEND` | `auto` | Audio backend selector: `auto`, `wasapi`, or `mock` |
-| `AUDIORIST_PROFILES_DIR` | `%LOCALAPPDATA%\Audiorist\profiles` | Directory for atomic JSON profile files (`<name>.json`) |
-| `AUDIORIST_STATE_PATH` | `%LOCALAPPDATA%\Audiorist\state.json` | Persisted mixer state restored on launch |
-| `AUDIORIST_HEADLESS` | `false` | Run without GPUI desktop window (`true`/`1`/`yes`/`on`, or `--headless`) |
-| `AUDIORIST_SAMPLE_RATE` | `48000` | Sample rate in Hz (`44100`, `48000`, `88200`, `96000`, `192000`) |
-| `AUDIORIST_BUFFER_FRAMES` | `256` | Audio buffer size in frames (`32..=4096`) |
-| `AUDIORIST_LOG_FILTER` | `audiorist=info,tower_http=info` | `tracing_subscriber` env-filter directive |
+| `AUDTATO_BIND_ADDR` | `127.0.0.1:1824` | Local HTTP/WebSocket control API socket address |
+| `AUDTATO_AUDIO_BACKEND` | `auto` | Audio backend selector: `auto`, `wasapi`, or `mock` |
+| `AUDTATO_PROFILES_DIR` | `%LOCALAPPDATA%\AudTato\profiles` | Directory for atomic JSON profile files (`<name>.json`) |
+| `AUDTATO_STATE_PATH` | `%LOCALAPPDATA%\AudTato\state.json` | Persisted mixer state restored on launch |
+| `AUDTATO_HEADLESS` | `false` | Run without GPUI desktop window (`true`/`1`/`yes`/`on`, or `--headless`) |
+| `AUDTATO_SAMPLE_RATE` | `48000` | Sample rate in Hz (`44100`, `48000`, `88200`, `96000`, `192000`) |
+| `AUDTATO_BUFFER_FRAMES` | `256` | Audio buffer size in frames (`32..=4096`) |
+| `AUDTATO_LOG_FILTER` | `audtato=info,tower_http=info` | `tracing_subscriber` env-filter directive |
 
 ## Local HTTP & WebSocket Control API
 
-Audiorist embeds a local Axum 0.8 server on `http://127.0.0.1:1824` (errors serialize as `{ "error": { "code", "message", "field" } }`):
+AudTato embeds a local Axum 0.8 server on `http://127.0.0.1:1824` (errors serialize as `{ "error": { "code", "message", "field" } }`):
 
 | Method | Endpoint | Purpose |
 | :--- | :--- | :--- |
@@ -177,12 +177,12 @@ See [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) for full invariants, module d
 
 ## Documentation & Community
 
-- [Live Website](https://audlink.chryypt.cv/) · [Architecture](./docs/ARCHITECTURE.md) · [Roadmap](./ROADMAP.md) · [Installer Guide](./installer/README.md) · [Optional Virtual Audio Driver](./drivers/audiorist-vad/README.md)
+- [Live Website](https://audlink.chryypt.cv/) · [Architecture](./docs/ARCHITECTURE.md) · [Roadmap](./ROADMAP.md) · [Installer Guide](./installer/README.md) · [Optional Virtual Audio Driver](./drivers/audtato-vad/README.md)
 - [Contributing](./CONTRIBUTING.md) · [Security Policy](./SECURITY.md) · [License (MIT)](./LICENSE)
 
-## Support Audiorist
+## Support AudTato
 
-Audiorist is free and open-source under the MIT License. If it saves you RAM, unlocks your DAC/IEMs, or powers your stream, consider supporting ongoing development:
+AudTato is free and open-source under the MIT License. If it saves you RAM, unlocks your DAC/IEMs, or powers your stream, consider supporting ongoing development:
 
 - **GitHub Sponsors**: [github.com/sponsors/Ry0x7](https://github.com/sponsors/Ry0x7)
 - **Ko-fi**: [ko-fi.com/ry0x7](https://ko-fi.com/ry0x7)
