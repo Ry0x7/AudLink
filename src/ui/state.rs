@@ -38,6 +38,11 @@ use crate::domain::service::MixerService;
 use crate::domain::voicemeeter_import::MAX_VOICEMEETER_XML_BYTES;
 use crate::domain::vst_chain_import::MAX_VST_CHAIN_BYTES;
 use crate::plugins::scan_plugins;
+use crate::system::backup::{
+    apply_backup_to_service, build_app_backup, detect_legacy_installations, format_import_summary,
+    read_backup_file, read_backup_from_data_dir, write_backup_file, AppBackup, BackupImportSummary,
+    ImportSourceKind, LegacyAppInstallation,
+};
 use crate::system::hotkeys::{format_hotkey_label, gpui_key_to_vk, GlobalHotkeyManager};
 use crate::system::settings::{
     current_unix_secs, default_keybinds, default_settings_path, save_settings, AccentColor,
@@ -45,7 +50,7 @@ use crate::system::settings::{
     SupportPromptAction, ThemeId, UserSettings, GITHUB_SPONSORS_URL, HOTKEY_MOD_ALT,
     HOTKEY_MOD_CTRL, HOTKEY_MOD_SHIFT, HOTKEY_MOD_WIN, KOFI_URL,
 };
-use crate::system::startup::set_startup_enabled;
+use crate::system::startup::{cleanup_legacy_startup_entries, set_startup_enabled};
 use crate::system::state_store::{
     default_state_path, flush_mixer_state, load_workspace_snapshot, save_workspace_snapshot,
     MixerWorkspace,
@@ -355,6 +360,7 @@ pub struct MixerView {
     pub(crate) draft_safe_buffer_mode: bool,
     pub(crate) vst_path_draft: String,
     pub(crate) detected_voicemeeter_xmls: Vec<PathBuf>,
+    pub(crate) detected_legacy_installs: Vec<LegacyAppInstallation>,
 
     // Single-line text input state
     pub(crate) focused_field: Option<TextFieldId>,
@@ -383,6 +389,8 @@ impl MixerView {
         window_hwnd: Rc<Cell<isize>>,
         hotkeys: Option<Arc<GlobalHotkeyManager>>,
         startup_error: Option<String>,
+        startup_notice: Option<String>,
+        mut api_settings_rx: Option<tokio::sync::mpsc::UnboundedReceiver<UserSettings>>,
         cx: &mut Context<Self>,
     ) -> Self {
         let state = service.state_snapshot();
@@ -471,10 +479,11 @@ impl MixerView {
         let event_task = cx.spawn(async move |this, cx| {
             let mut events_open = true;
             let mut meters_open = true;
+            let mut settings_open = api_settings_rx.is_some();
             let mut last_meter_notify = std::time::Instant::now()
                 .checked_sub(Duration::from_secs(1))
                 .unwrap_or_else(std::time::Instant::now);
-            while events_open || meters_open {
+            while events_open || meters_open || settings_open {
                 tokio::select! {
                     ev = event_rx.recv(), if events_open => {
                         let alive = match ev {
@@ -492,6 +501,20 @@ impl MixerView {
                             }).is_ok(),
                             Err(RecvError::Closed) => {
                                 events_open = false;
+                                true
+                            }
+                        };
+                        if !alive {
+                            break;
+                        }
+                    }
+                    incoming = recv_optional_settings(&mut api_settings_rx), if settings_open => {
+                        let alive = match incoming {
+                            Some(next_settings) => this.update(cx, |view, cx| {
+                                view.apply_imported_user_settings_live(next_settings, cx);
+                            }).is_ok(),
+                            None => {
+                                settings_open = false;
                                 true
                             }
                         };
@@ -573,6 +596,7 @@ impl MixerView {
         let draft_safe_buffer_mode = settings.safe_buffer_mode;
         let mini_mode = settings.mini_mode;
         let detected_voicemeeter_xmls = detect_voicemeeter_xml_paths();
+        let detected_legacy_installs = detect_legacy_installations();
 
         let mut view = Self {
             service,
@@ -662,6 +686,7 @@ impl MixerView {
             draft_safe_buffer_mode,
             vst_path_draft: String::new(),
             detected_voicemeeter_xmls,
+            detected_legacy_installs,
             focused_field: None,
             source_search: String::new(),
             plugin_search: String::new(),
@@ -676,6 +701,8 @@ impl MixerView {
         };
         if let Some(err) = startup_error.or(device_err) {
             view.push_toast(err, ToastKind::Error, cx);
+        } else if let Some(notice) = startup_notice {
+            view.push_toast(notice, ToastKind::Success, cx);
         }
         if view.recorder.is_recording {
             view.sync_recorder_timer(cx);
@@ -933,6 +960,10 @@ impl MixerView {
             MixerEvent::StateUpdated { state, .. } => {
                 self.state = *state;
                 self.engine_status = self.service.engine_status();
+                self.sound_pads = self.service.sound_pads();
+                if let Ok(profiles) = self.service.list_profiles() {
+                    self.profiles = profiles;
+                }
             }
             MixerEvent::ChannelCreated { revision, channel } => {
                 self.state.revision = revision;
@@ -972,6 +1003,7 @@ impl MixerView {
         if let Ok(profiles) = self.service.list_profiles() {
             self.profiles = profiles;
         }
+        self.sound_pads = self.service.sound_pads();
         self.engine_status = self.service.engine_status();
         self.ensure_valid_selection();
     }
@@ -1232,6 +1264,301 @@ impl MixerView {
         .detach();
     }
 
+    /// Prompts for a save location and exports full AudTato settings, live mixer state,
+    /// Wave Link / Potato workspaces, soundboard pads, and saved profiles to JSON.
+    pub(crate) fn pick_and_export_backup(&mut self, cx: &mut Context<Self>) {
+        let dir = default_backup_export_dir();
+        let rx = cx.prompt_for_new_path(&dir, Some("audtato-backup.json"));
+        let service = self.service.clone();
+        let settings = self.settings.clone();
+        let state_path = default_state_path();
+        let bg = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            let mut path = match rx.await {
+                Ok(Ok(Some(path))) => path,
+                Ok(Err(err)) => {
+                    let _ = this.update(cx, |view, cx| {
+                        view.push_toast(
+                            format!("Could not open save dialog: {err}"),
+                            ToastKind::Error,
+                            cx,
+                        );
+                    });
+                    return;
+                }
+                _ => return,
+            };
+            if path.extension().is_none() {
+                path.set_extension("json");
+            }
+            let result = bg
+                .spawn(async move {
+                    flush_mixer_state(&service, &state_path);
+                    let backup = build_app_backup(&settings, &service, &state_path)
+                        .map_err(|e| e.to_string())?;
+                    write_backup_file(&path, &backup).map_err(|e| e.to_string())?;
+                    Ok::<PathBuf, String>(path)
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| match result {
+                Ok(saved_path) => view.push_toast(
+                    format!("Backup exported to {}", saved_path.display()),
+                    ToastKind::Success,
+                    cx,
+                ),
+                Err(err) => {
+                    view.push_toast(format!("Backup export failed: {err}"), ToastKind::Error, cx)
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Prompts for an AudTato backup `.json`, standalone `settings.json`, or `state.json` file.
+    pub(crate) fn pick_and_import_backup(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Select AudTato / AudLink Backup, settings.json, or state.json".into()),
+        });
+        cx.spawn(async move |this, cx| match rx.await {
+            Ok(Ok(Some(mut paths))) => {
+                if let Some(path) = paths.pop() {
+                    let _ = this.update(cx, |view, cx| {
+                        view.run_backup_import(BackupImportOrigin::File(path), cx);
+                    });
+                }
+            }
+            Ok(Err(err)) => {
+                let _ = this.update(cx, |view, cx| {
+                    view.push_toast(
+                        format!("Could not open file picker: {err}"),
+                        ToastKind::Error,
+                        cx,
+                    );
+                });
+            }
+            _ => {}
+        })
+        .detach();
+    }
+
+    /// Prompts for an existing `AudLink`, `Audiorist`, or AudTato app data folder and imports it.
+    pub(crate) fn pick_and_import_legacy_folder(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Select AudLink, Audiorist, or AudTato Data Folder".into()),
+        });
+        cx.spawn(async move |this, cx| match rx.await {
+            Ok(Ok(Some(mut paths))) => {
+                if let Some(path) = paths.pop() {
+                    let label = folder_source_label(&path);
+                    let _ = this.update(cx, |view, cx| {
+                        view.run_backup_import(BackupImportOrigin::Folder(path, label), cx);
+                    });
+                }
+            }
+            Ok(Err(err)) => {
+                let _ = this.update(cx, |view, cx| {
+                    view.push_toast(
+                        format!("Could not open folder picker: {err}"),
+                        ToastKind::Error,
+                        cx,
+                    );
+                });
+            }
+            _ => {}
+        })
+        .detach();
+    }
+
+    /// One-click migration from a detected legacy `AudLink` or `Audiorist` installation folder.
+    pub(crate) fn import_legacy_installation(
+        &mut self,
+        install: LegacyAppInstallation,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_backup_import(
+            BackupImportOrigin::Folder(install.data_dir, install.app_name),
+            cx,
+        );
+    }
+
+    fn run_backup_import(&mut self, origin: BackupImportOrigin, cx: &mut Context<Self>) {
+        let service = self.service.clone();
+        let state_path = default_state_path();
+        let bg = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            let result = bg
+                .spawn(async move {
+                    let (backup, kind) = match origin {
+                        BackupImportOrigin::File(path) => {
+                            read_backup_file(&path).map_err(|e| e.to_string())?
+                        }
+                        BackupImportOrigin::Folder(dir, source_app) => (
+                            read_backup_from_data_dir(&dir, &source_app)
+                                .map_err(|e| e.to_string())?,
+                            ImportSourceKind::LegacyDirectory,
+                        ),
+                    };
+                    let summary =
+                        apply_backup_to_service(&backup, kind, &service, &mut |ws, snap| {
+                            save_workspace_snapshot(&state_path, ws, snap)
+                        })
+                        .map_err(|e| e.to_string())?;
+                    Ok::<(AppBackup, BackupImportSummary), String>((backup, summary))
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| match result {
+                Ok((backup, summary)) => view.finish_ui_backup_import(backup, summary, cx),
+                Err(err) => view.push_toast(format!("Import failed: {err}"), ToastKind::Error, cx),
+            });
+        })
+        .detach();
+    }
+
+    fn finish_ui_backup_import(
+        &mut self,
+        backup: AppBackup,
+        summary: BackupImportSummary,
+        cx: &mut Context<Self>,
+    ) {
+        let had_state = summary.imported_mixer_state;
+        if had_state {
+            flush_mixer_state(&self.service, &default_state_path());
+        }
+        if let Some(settings) = backup.settings {
+            self.apply_imported_user_settings_live(settings, cx);
+        } else {
+            if had_state {
+                self.sync_layout_after_state_import();
+            }
+            self.sync_from_service(cx);
+            if had_state {
+                self.refresh_endpoint_sessions(cx);
+                self.sync_sessions_poll_timer(cx);
+            }
+        }
+        let toast_kind = if summary.warnings.is_empty() {
+            ToastKind::Success
+        } else {
+            ToastKind::Info
+        };
+        self.push_toast(format_import_summary(&summary), toast_kind, cx);
+        for warning in &summary.warnings {
+            if summary.bypassed_plugins == 0 || !warning.contains("Bypassed ") {
+                self.push_toast(warning.clone(), ToastKind::Info, cx);
+            }
+        }
+    }
+
+    fn sync_layout_after_state_import(&mut self) {
+        let vm = self.service.state_snapshot().master.voicemeeter_mode;
+        self.settings.voicemeeter_mode = vm;
+        if vm {
+            self.settings
+                .set_mixer_layout(self.settings.last_console_layout());
+        } else {
+            self.settings.set_mixer_layout(MixerLayout::Matrix);
+        }
+        let pro = self.settings.effective_pro_mode(vm);
+        self.settings.pro_mode = pro;
+        self.prefs.ui_mode = if pro { UiMode::Pro } else { UiMode::Simple };
+        self.apps_modal_channel = None;
+        self.popover = None;
+        self.focused_field = None;
+        self.recording_hotkey = None;
+        self.page_nonce = self.page_nonce.wrapping_add(1);
+        self.save_user_settings();
+    }
+
+    /// Applies newly imported [`UserSettings`] live across theme, accent, layout, engine drafts,
+    /// global hotkeys, Windows startup Run key, Eco mode, and persisted UI state.
+    pub(crate) fn apply_imported_user_settings_live(
+        &mut self,
+        mut incoming: UserSettings,
+        cx: &mut Context<Self>,
+    ) {
+        let live_vm = self.service.state_snapshot().master.voicemeeter_mode;
+        incoming.voicemeeter_mode = live_vm;
+        if live_vm {
+            let layout = match incoming.effective_mixer_layout() {
+                MixerLayout::Horizontal => MixerLayout::Horizontal,
+                _ => incoming.last_console_layout(),
+            };
+            incoming.set_mixer_layout(layout);
+        } else {
+            incoming.set_mixer_layout(MixerLayout::Matrix);
+        }
+        incoming.pro_mode = incoming.effective_pro_mode(live_vm);
+        incoming.mini_mode = self.mini_mode;
+
+        let theme = incoming.effective_theme();
+        if theme.is_dark() {
+            self.last_dark_theme = Some(theme);
+        }
+        self.prefs.appearance = if theme.is_dark() {
+            Appearance::Dark
+        } else {
+            Appearance::Light
+        };
+        self.prefs.ui_mode = if incoming.pro_mode {
+            UiMode::Pro
+        } else {
+            UiMode::Simple
+        };
+
+        self.settings = incoming;
+        self.close_to_tray_flag.set(self.settings.close_to_tray);
+        self.eco_mode.set(self.settings.low_resource_mode);
+        self.service
+            .set_telemetry_power_mode(self.settings.low_resource_mode, self.ui_hidden.get());
+        self.meter_store.update(cx, |store, cx| {
+            store.set_eco_mode(self.settings.low_resource_mode);
+            cx.notify();
+        });
+
+        let live_engine = self.service.state_snapshot().engine;
+        let live_status = self.service.engine_status();
+        self.draft_sample_rate = live_status.sample_rate;
+        self.draft_buffer_frames = live_status.buffer_frames;
+        self.draft_exclusive_mode = live_engine.exclusive_mode;
+        self.draft_safe_buffer_mode = live_engine.safe_buffer_mode;
+
+        self.sync_global_hotkeys();
+        if let Err(err) = set_startup_enabled(
+            self.settings.launch_at_startup,
+            self.settings.start_minimized,
+        ) {
+            warn!("could not update Windows startup setting after import: {err}");
+        }
+        let _ = cleanup_legacy_startup_entries();
+
+        if self.settings.onboarding_completed {
+            self.onboarding = None;
+        }
+        self.support_banner_visible = self.onboarding.is_none()
+            && self
+                .settings
+                .support_prompt
+                .should_show(current_unix_secs());
+
+        self.popover = None;
+        self.apps_modal_channel = None;
+        self.focused_field = None;
+        self.recording_hotkey = None;
+        self.page_nonce = self.page_nonce.wrapping_add(1);
+
+        self.save_user_settings();
+        self.sync_from_service(cx);
+        self.refresh_endpoint_sessions(cx);
+        self.sync_sessions_poll_timer(cx);
+        self.sync_meter_store(cx);
+    }
+
     fn refresh_devices_quiet(&mut self) {
         if let Ok(devices) = self.service.list_devices() {
             self.devices = devices;
@@ -1240,6 +1567,7 @@ impl MixerView {
 
     pub(crate) fn refresh_devices(&mut self, cx: &mut Context<Self>) {
         self.detected_voicemeeter_xmls = detect_voicemeeter_xml_paths();
+        self.detected_legacy_installs = detect_legacy_installations();
         match self.service.list_devices() {
             Ok(devices) => {
                 self.devices = devices;
@@ -4677,6 +5005,54 @@ fn open_path_in_shell(dir: &Path, label: &str, view: &mut MixerView, cx: &mut Co
     }
 }
 
+enum BackupImportOrigin {
+    File(PathBuf),
+    Folder(PathBuf, String),
+}
+
+async fn recv_optional_settings(
+    rx: &mut Option<tokio::sync::mpsc::UnboundedReceiver<UserSettings>>,
+) -> Option<UserSettings> {
+    match rx.as_mut() {
+        Some(channel) => channel.recv().await,
+        None => None,
+    }
+}
+
+fn default_backup_export_dir() -> PathBuf {
+    if let Some(profile) = std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
+        let profile_dir = PathBuf::from(profile);
+        let docs = profile_dir.join("Documents");
+        if docs.is_dir() {
+            return docs;
+        }
+        if profile_dir.is_dir() {
+            return profile_dir;
+        }
+    }
+    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
+
+fn folder_source_label(dir: &Path) -> String {
+    let name = dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .unwrap_or("");
+    if name.eq_ignore_ascii_case("AudLink") || name.eq_ignore_ascii_case(".audlink-data") {
+        "AudLink".to_owned()
+    } else if name.eq_ignore_ascii_case("Audiorist") || name.eq_ignore_ascii_case(".audiorist-data")
+    {
+        "Audiorist".to_owned()
+    } else if name.eq_ignore_ascii_case("AudTato") || name.eq_ignore_ascii_case(".audtato-data") {
+        "AudTato Folder".to_owned()
+    } else if name.is_empty() {
+        "Legacy Folder".to_owned()
+    } else {
+        name.to_owned()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5251,5 +5627,23 @@ mod tests {
             toggle_optimistic_session_mute(&mut sessions, "vaio-1", "discord.exe"),
             None
         );
+    }
+
+    #[test]
+    fn folder_source_label_normalizes_legacy_app_folders() {
+        assert_eq!(
+            folder_source_label(Path::new(r"C:\Users\Test\AppData\Local\AudLink")),
+            "AudLink"
+        );
+        assert_eq!(folder_source_label(Path::new(".audlink-data")), "AudLink");
+        assert_eq!(
+            folder_source_label(Path::new(r"C:\Users\Test\AppData\Local\Audiorist")),
+            "Audiorist"
+        );
+        assert_eq!(
+            folder_source_label(Path::new(".audiorist-data")),
+            "Audiorist"
+        );
+        assert_eq!(folder_source_label(Path::new(r"D:\Backups\MyMix")), "MyMix");
     }
 }

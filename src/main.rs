@@ -12,7 +12,7 @@ use tokio::sync::oneshot;
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
-use audtato::api::serve_http;
+use audtato::api::{serve_http_with_backup_store, ApiBackupStore};
 use audtato::audio::create_audio_backend;
 use audtato::config::AppConfig;
 use audtato::domain::models::{AudioEngineConfig, AudioSource, MixerSnapshot, MixerState};
@@ -22,6 +22,7 @@ use audtato::domain::validation::{validate_engine_config, validate_mixer_snapsho
 use audtato::storage::{
     create_profile_repository, seed_default_profiles, InMemoryProfileRepository,
 };
+use audtato::system::backup::{format_import_summary, maybe_auto_migrate_legacy_data, BackupPaths};
 use audtato::system::settings::{default_settings_path, load_settings, MixerLayout, UserSettings};
 use audtato::system::single_instance::{SingleInstanceGuard, SingleInstanceStatus};
 use audtato::system::state_store::{
@@ -280,6 +281,23 @@ fn run() -> audtato::Result<()> {
             (None, None)
         };
 
+    let mut startup_notice: Option<String> = None;
+    if !env_is_set("AUDTATO_STATE_PATH") && !env_is_set("AUDTATO_PROFILES_DIR") {
+        match maybe_auto_migrate_legacy_data(&BackupPaths::default_app_paths()) {
+            Ok(Some(report)) => {
+                let summary = format_import_summary(&report.summary);
+                info!(
+                    source_app = %report.source_app,
+                    source_dir = %report.source_dir.display(),
+                    "{summary}"
+                );
+                startup_notice = Some(summary);
+            }
+            Ok(None) => {}
+            Err(err) => warn!("could not auto-migrate legacy AudLink/Audiorist data: {err}"),
+        }
+    }
+
     let mut settings = match load_settings(&default_settings_path()) {
         Ok(s) => s,
         Err(err) => {
@@ -423,6 +441,16 @@ fn run() -> audtato::Result<()> {
     }
 
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let (api_settings_tx, api_settings_rx) = if config.headless {
+        (None, None)
+    } else {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        (Some(tx), Some(rx))
+    };
+    let backup_store = Arc::new(ApiBackupStore::disk(
+        BackupPaths::default_app_paths(),
+        api_settings_tx,
+    ));
     let bind_addr = config.bind_addr;
     let api_service = service.clone();
 
@@ -444,7 +472,10 @@ fn run() -> audtato::Result<()> {
                 let shutdown = async move {
                     let _ = shutdown_rx.await;
                 };
-                if let Err(err) = serve_http(bind_addr, api_service, shutdown).await {
+                if let Err(err) =
+                    serve_http_with_backup_store(bind_addr, api_service, backup_store, shutdown)
+                        .await
+                {
                     error!("embedded HTTP API exited with error: {err}");
                 }
             });
@@ -471,8 +502,10 @@ fn run() -> audtato::Result<()> {
             settings,
             start_minimized,
             startup_error,
+            startup_notice,
             Some(shutdown_tx),
             activate_rx,
+            api_settings_rx,
         )
     };
 

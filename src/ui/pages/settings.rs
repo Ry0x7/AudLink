@@ -22,8 +22,8 @@ use crate::ui::components::controls::{
     TextFieldId, ViewAction,
 };
 use crate::ui::design::icons::{
-    icon, CHECK, CHEVRON_DOWN, COFFEE, FOLDER, GEAR, LINK, PLUS, REFRESH, SHIELD_CHECK, SLIDERS,
-    SPARKLES, SPEAKERS_DUAL, TRASH,
+    icon, CHECK, CHEVRON_DOWN, COFFEE, DOWNLOAD, FOLDER, GEAR, LINK, PLUS, REFRESH, SHIELD_CHECK,
+    SLIDERS, SPARKLES, SPEAKERS_DUAL, TRASH, UPLOAD,
 };
 use crate::ui::design::theme::{alpha, ink_on, Palette};
 use crate::ui::design::tokens::{RADIUS_CARD, RADIUS_CONTROL, RADIUS_PILL};
@@ -1275,7 +1275,8 @@ impl MixerView {
                 })
                 .when(tab.shows(SettingsTab::Audio), |d| d.child(audio_card))
                 .when(tab.shows(SettingsTab::PluginsAndImport), |d| {
-                    d.child(vst_card)
+                    d.child(self.render_backup_and_migration_card(&p, cx))
+                        .child(vst_card)
                         .child(self.render_voicemeeter_import_card(&p, cx))
                 })
                 .when(tab.shows(SettingsTab::System), |d| d.child(startup_card))
@@ -1286,6 +1287,126 @@ impl MixerView {
                         .child(self.render_support_card(&p, cx))
                 }),
         )
+    }
+
+    fn render_backup_and_migration_card(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
+        let mut card = settings_group("Backup, Export & App Migration", p)
+            .child(setting_row(
+                "Export AudTato Backup (.json)",
+                "Saves settings, mixer channels, workspaces, soundboard pads, and profiles into one portable file",
+                button("set-backup-export", Some(DOWNLOAD), "Export Backup…", p)
+                    .on_click(cx.listener(|view, _, _, cx| view.pick_and_export_backup(cx))),
+                p,
+            ))
+            .child(setting_row(
+                "Import Backup or Legacy Settings",
+                "Accepts AudTato backups, standalone settings.json / state.json, or an AudLink / .audlink-data folder",
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        button("set-backup-import-file", Some(UPLOAD), "Import File…", p)
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.pick_and_import_backup(cx);
+                            })),
+                    )
+                    .child(
+                        button("set-backup-import-folder", Some(FOLDER), "Import Folder…", p)
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.pick_and_import_legacy_folder(cx);
+                            })),
+                    ),
+                p,
+            ));
+
+        if !self.detected_legacy_installs.is_empty() {
+            let mut rows = div().flex().flex_col().gap(px(6.0));
+            for (idx, install) in self.detected_legacy_installs.iter().enumerate() {
+                let mut summary_parts = Vec::new();
+                if install.has_settings {
+                    summary_parts.push("settings".to_owned());
+                }
+                if install.has_state {
+                    summary_parts.push("mixer state".to_owned());
+                }
+                if install.has_workspaces {
+                    summary_parts.push("workspaces".to_owned());
+                }
+                if install.profile_count > 0 {
+                    summary_parts.push(format!("{} profile(s)", install.profile_count));
+                }
+                let details = if summary_parts.is_empty() {
+                    install.data_dir.display().to_string()
+                } else {
+                    format!(
+                        "{} · {}",
+                        summary_parts.join(" · "),
+                        install.data_dir.display()
+                    )
+                };
+                let title = format!("{} Data", install.app_name);
+                let button_label = format!("Import from {}", install.app_name);
+                let install_clone = install.clone();
+                rows = rows.child(
+                    div()
+                        .px(px(10.0))
+                        .py(px(7.0))
+                        .rounded(px(RADIUS_CONTROL))
+                        .bg(p.bg_inset)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex()
+                                .flex_col()
+                                .gap(px(1.0))
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(TEXT_CONTROL))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(p.text_primary)
+                                        .child(title),
+                                )
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(TEXT_CAPTION))
+                                        .text_color(p.text_muted)
+                                        .child(details),
+                                ),
+                        )
+                        .child(
+                            primary_button(
+                                ElementId::Name(format!("set-legacy-import-{idx}").into()),
+                                button_label,
+                                p,
+                            )
+                            .on_click(cx.listener(
+                                move |view, _, _, cx| {
+                                    view.import_legacy_installation(install_clone.clone(), cx);
+                                },
+                            )),
+                        ),
+                );
+            }
+            card = card
+                .child(div().h(px(1.0)).w_full().bg(p.bg_subtle))
+                .child(
+                    div()
+                        .text_size(px(TEXT_CAPTION))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.text_muted)
+                        .child("Detected Previous App Data (AudLink / Audiorist)"),
+                )
+                .child(rows);
+        }
+        card
     }
 
     fn render_voicemeeter_import_card(&self, p: &Palette, cx: &mut Context<Self>) -> Div {

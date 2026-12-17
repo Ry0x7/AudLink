@@ -61,6 +61,8 @@ pub const VOLUME_MUTED: IconName = IconName::VolumeX;
 pub const RECORD_DOT: IconName = IconName::CircleDot;
 pub const STOP_SQUARE: IconName = IconName::Square;
 pub const FOLDER: IconName = IconName::Folder;
+pub const DOWNLOAD: IconName = IconName::Download;
+pub const UPLOAD: IconName = IconName::Upload;
 pub const EYE: IconName = IconName::Eye;
 pub const EYE_OFF: IconName = IconName::EyeOff;
 pub const PLUS: IconName = IconName::Plus;
@@ -102,6 +104,7 @@ gpui::assets::icon_assets!(
         Columns3,
         Copy,
         Disc3,
+        Download,
         Ear,
         Ellipsis,
         ExternalLink,
@@ -143,6 +146,7 @@ gpui::assets::icon_assets!(
         Trash,
         TriangleAlert,
         Unlink,
+        Upload,
         Volume2,
         VolumeX,
         X,
@@ -237,7 +241,7 @@ mod tests {
     use super::*;
     use gpui::AssetSource;
 
-    const ALL: [IconName; 62] = [
+    const ALL: [IconName; 64] = [
         WAVE,
         HEADPHONES,
         IEM_EARPHONE,
@@ -280,6 +284,8 @@ mod tests {
         RECORD_DOT,
         STOP_SQUARE,
         FOLDER,
+        DOWNLOAD,
+        UPLOAD,
         EYE,
         EYE_OFF,
         PLUS,
