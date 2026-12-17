@@ -1,6 +1,7 @@
 //! OS integration: app icons, global hotkeys, persisted user settings, launch-at-startup, system tray.
 
 pub mod app_icons;
+pub mod backup;
 pub mod hotkeys;
 pub mod realtime;
 pub mod settings;

@@ -15,6 +15,7 @@ mod imp {
 
     const RUN_KEY: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
     const VALUE_NAME: PCWSTR = w!("AudTato");
+    const LEGACY_VALUE_NAMES: [PCWSTR; 2] = [w!("AudLink"), w!("Audiorist")];
 
     /// Closes the registry key on drop.
     struct Key(HKEY);
@@ -73,6 +74,23 @@ mod imp {
             )))
         }
     }
+
+    pub fn cleanup_legacy_entries() -> Result<usize> {
+        let key = open(KEY_SET_VALUE)?;
+        let mut removed = 0usize;
+        for name in LEGACY_VALUE_NAMES {
+            // SAFETY: `key` is open with KEY_SET_VALUE and `name` is a static NUL-terminated string.
+            let status = unsafe { RegDeleteValueW(key.0, name) };
+            if status == ERROR_SUCCESS {
+                removed += 1;
+            } else if status != ERROR_FILE_NOT_FOUND {
+                return Err(AudTatoError::Internal(format!(
+                    "cannot delete legacy startup registry value: {status:?}"
+                )));
+            }
+        }
+        Ok(removed)
+    }
 }
 
 /// Run-key command line: `"C:\path\audtato.exe"` plus ` --minimized` when requested.
@@ -94,10 +112,18 @@ pub fn set_startup_enabled(enabled: bool, start_minimized: bool) -> Result<()> {
         let exe = std::env::current_exe().map_err(|e| {
             crate::error::AudTatoError::Internal(format!("cannot resolve current exe: {e}"))
         })?;
-        imp::set_enabled(Some(&startup_command(&exe, start_minimized)))
+        imp::set_enabled(Some(&startup_command(&exe, start_minimized)))?;
+        let _ = cleanup_legacy_startup_entries();
+        Ok(())
     } else {
         imp::set_enabled(None)
     }
+}
+
+/// Removes legacy `AudLink` and `Audiorist` Run registry entries, returning how many were deleted.
+#[cfg(windows)]
+pub fn cleanup_legacy_startup_entries() -> Result<usize> {
+    imp::cleanup_legacy_entries()
 }
 
 #[cfg(not(windows))]
@@ -108,6 +134,12 @@ pub fn is_startup_enabled() -> bool {
 #[cfg(not(windows))]
 pub fn set_startup_enabled(_enabled: bool, _start_minimized: bool) -> Result<()> {
     Ok(())
+}
+
+/// Removes legacy `AudLink` and `Audiorist` Run registry entries, returning how many were deleted.
+#[cfg(not(windows))]
+pub fn cleanup_legacy_startup_entries() -> Result<usize> {
+    Ok(0)
 }
 
 #[cfg(test)]
