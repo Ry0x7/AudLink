@@ -24,7 +24,7 @@ use crate::ui::design::icons::{
     icon, ALERT_TRIANGLE, CHECK, CHEVRON_DOWN, FOLDER, GRIP_VERTICAL, PENCIL, PLUS, REFRESH,
     ROUTING, SHIELD_CHECK, SPARKLES, SPEAKER, TRASH, VOLUME, VOLUME_MUTED,
 };
-use crate::ui::design::theme::{alpha, parse_hex_color, Palette};
+use crate::ui::design::theme::{alpha, ink_on, parse_hex_color, Palette};
 use crate::ui::design::tokens::{RADIUS_CARD, RADIUS_CONTROL, RADIUS_PILL};
 use crate::ui::design::typography::{
     tabular_nums, MONO_FONT_FAMILY, TEXT_CAPTION, TEXT_CONTROL, TEXT_PAGE_TITLE, TEXT_SECTION,
@@ -1532,7 +1532,7 @@ fn matrix_cell(id: ElementId, active: bool, accent: Hsla, p: &Palette) -> gpui::
         .map(|d| {
             if active {
                 d.bg(accent)
-                    .child(icon(CHECK, 13.0, p.white))
+                    .child(icon(CHECK, 13.0, ink_on(accent)))
                     .hover(|s| s.opacity(0.9))
             } else {
                 d.bg(p.bg_inset)

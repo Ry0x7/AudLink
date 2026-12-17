@@ -6,8 +6,7 @@ use std::time::Duration;
 
 use gpui::{
     canvas, div, ease_out_quint, prelude::*, px, relative, Animation, AnimationExt, Bounds,
-    Context, Div, ElementId, FontWeight, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
-    Pixels,
+    Context, Div, ElementId, FontWeight, IntoElement, MouseButton, MouseDownEvent, Pixels,
 };
 
 use crate::domain::models::{
@@ -19,7 +18,8 @@ use crate::domain::models::{
 };
 use crate::ui::components::app_avatar::channel_avatar;
 use crate::ui::components::controls::{
-    button, icon_button, segmented, slider, switch, toggle_pill, SliderInput, ViewAction,
+    button, icon_button, segmented, slider, switch, toggle_pill, ActivePointerDrag, SliderInput,
+    ViewAction,
 };
 use crate::ui::design::icons::WIN_CLOSE;
 use crate::ui::design::theme::{alpha, modal_shadows, opaque, specular_top_rim, Palette};
@@ -717,7 +717,7 @@ impl MixerView {
         };
 
         let bounds = Rc::new(Cell::new(Bounds::<Pixels>::default()));
-        let (b_down, b_move, b_paint) = (bounds.clone(), bounds.clone(), bounds.clone());
+        let (b_down, b_paint) = (bounds.clone(), bounds);
         let (ax, ay) = ip.active_xy();
         let px_ratio = ((ax + 1.0) * 0.5).clamp(0.0, 1.0);
         let py_ratio = ((1.0 - ay) * 0.5).clamp(0.0, 1.0);
@@ -908,7 +908,7 @@ impl MixerView {
                             .rounded(px(RADIUS_PILL))
                             .bg(if ip.enabled { pad_accent } else { p.text_muted })
                             .border_2()
-                            .border_color(p.white)
+                            .border_color(if p.is_dark { p.white } else { p.text_primary })
                             .shadow_sm(),
                     ),
             )
@@ -921,39 +921,31 @@ impl MixerView {
                 MouseButton::Left,
                 cx.listener(move |view, ev: &MouseDownEvent, _, cx| {
                     cx.stop_propagation();
-                    let mut cur = view.channel(id).map(|c| c.intellipan).unwrap_or(ip);
                     if ev.click_count >= 2 {
+                        view.active_drag = None;
+                        let mut cur = view.channel(id).map(|c| c.intellipan).unwrap_or(ip);
                         cur.set_active_xy(0.0, 0.0);
                         view.set_intellipan(id, cur, cx);
                     } else {
-                        let b = b_down.get();
-                        let (x, y) = pad_point_to_xy(
-                            f32::from(ev.position.x - b.origin.x),
-                            f32::from(ev.position.y - b.origin.y),
-                            f32::from(b.size.width),
-                            f32::from(b.size.height),
-                        );
-                        cur.enabled = true;
-                        cur.set_active_xy(x, y);
-                        view.set_intellipan(id, cur, cx);
+                        let b_drag = b_down.clone();
+                        let drag = ActivePointerDrag::new(move |view, pos, cx| {
+                            let b = b_drag.get();
+                            let mut cur = view.channel(id).map(|c| c.intellipan).unwrap_or(ip);
+                            let (x, y) = pad_point_to_xy(
+                                f32::from(pos.x - b.origin.x),
+                                f32::from(pos.y - b.origin.y),
+                                f32::from(b.size.width),
+                                f32::from(b.size.height),
+                            );
+                            cur.enabled = true;
+                            cur.set_active_xy(x, y);
+                            view.set_intellipan(id, cur, cx);
+                        });
+                        drag.apply(view, ev.position, cx);
+                        view.active_drag = Some(drag);
                     }
                 }),
-            )
-            .on_mouse_move(cx.listener(move |view, ev: &MouseMoveEvent, _, cx| {
-                if ev.dragging() {
-                    let b = b_move.get();
-                    let mut cur = view.channel(id).map(|c| c.intellipan).unwrap_or(ip);
-                    let (x, y) = pad_point_to_xy(
-                        f32::from(ev.position.x - b.origin.x),
-                        f32::from(ev.position.y - b.origin.y),
-                        f32::from(b.size.width),
-                        f32::from(b.size.height),
-                    );
-                    cur.enabled = true;
-                    cur.set_active_xy(x, y);
-                    view.set_intellipan(id, cur, cx);
-                }
-            }));
+            );
 
         let readout_text = if is_color {
             format!("Color X {:+.2} · Y {:+.2}", ip.color_x, ip.color_y)

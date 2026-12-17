@@ -16,7 +16,7 @@ use crate::ui::design::icons::{
     brand_mark, icon, BROADCAST, EYE, EYE_OFF, HEADPHONES, MICROPHONE, MINI_WINDOW, PLUS,
     RECORD_DOT, SLIDERS, STOP_SQUARE, VOLUME, VOLUME_MUTED, WIN_CLOSE, WIN_MIN,
 };
-use crate::ui::design::theme::{alpha, parse_hex_color, Palette};
+use crate::ui::design::theme::{alpha, ink_on, parse_hex_color, Palette};
 use crate::ui::design::tokens::{RADIUS_CONTROL, RADIUS_PILL};
 use crate::ui::design::typography::{tabular_nums, MONO_FONT_FAMILY, TEXT_CAPTION, TEXT_CONTROL};
 use crate::ui::model::{format_db, format_duration_ms, format_percent, gain_db_to_ratio};
@@ -63,9 +63,10 @@ impl MixerView {
         let mic_muted = mic_ch.is_some_and(|c| c.all_routed_muted(&visible_mixes));
         let mic_id = mic_ch.map(|c| c.id);
 
-        let win_btn = |id: &'static str, data: IconName, hover: Hsla| {
+        let win_btn = |id: &'static str, data: IconName, hover: Hsla, hover_fg: Hsla| {
             div()
                 .id(id)
+                .group(id)
                 .w(px(34.0))
                 .h_full()
                 .flex()
@@ -74,7 +75,10 @@ impl MixerView {
                 .cursor_pointer()
                 .hover(move |s| s.bg(hover))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(icon(data, 12.5, p.text_secondary))
+                .child(
+                    icon(data, 12.5, p.text_secondary)
+                        .group_hover(id, move |s| s.text_color(hover_fg)),
+                )
         };
 
         let header = div()
@@ -173,11 +177,11 @@ impl MixerView {
                     .child("Expand"),
             )
             .child(
-                win_btn("mini-win-min", WIN_MIN, p.bg_hover)
+                win_btn("mini-win-min", WIN_MIN, p.bg_hover, p.text_primary)
                     .on_click(cx.listener(|view, _, window, cx| view.handle_minimize(window, cx))),
             )
             .child(
-                win_btn("mini-win-close", WIN_CLOSE, p.danger)
+                win_btn("mini-win-close", WIN_CLOSE, p.danger, ink_on(p.danger))
                     .on_click(cx.listener(|view, _, window, cx| view.handle_close(window, cx))),
             );
 
@@ -292,7 +296,7 @@ impl MixerView {
                             mix.name.clone(),
                             mix.gain_db,
                             mix.muted,
-                            parse_hex_color(&mix.color_accent, p.accent),
+                            p.tint_on_surface(parse_hex_color(&mix.color_accent, p.accent)),
                             SLIDERS,
                             MeterSource::CustomMix(id),
                         )
@@ -694,9 +698,10 @@ impl MixerView {
             .cursor_pointer()
             .map(|d| {
                 if rec {
+                    let fg = ink_on(p.danger);
                     d.bg(p.danger)
-                        .text_color(p.white)
-                        .child(icon(STOP_SQUARE, 11.0, p.white))
+                        .text_color(fg)
+                        .child(icon(STOP_SQUARE, 11.0, fg))
                         .child(format_duration_ms(self.recorder.elapsed_ms))
                 } else {
                     d.bg(p.bg_surface)

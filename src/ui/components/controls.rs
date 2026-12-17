@@ -8,7 +8,7 @@ use gpui::assets::IconName;
 use gpui::{
     canvas, div, ease_out_quint, prelude::*, px, relative, Animation, AnimationExt, App, Bounds,
     Context, Div, ElementId, Entity, FontWeight, Hsla, IntoElement, MouseButton, MouseDownEvent,
-    MouseMoveEvent, Pixels, Render, ScrollDelta, ScrollEvent, SharedString, Stateful, Window,
+    Pixels, Point, Render, ScrollDelta, ScrollEvent, SharedString, Stateful, Window,
 };
 use uuid::Uuid;
 
@@ -119,15 +119,81 @@ pub enum SliderInput {
 pub type SliderHandler = Rc<dyn Fn(&mut MixerView, SliderInput, &mut Context<MixerView>)>;
 pub type ViewAction = Rc<dyn Fn(&mut MixerView, &mut Context<MixerView>)>;
 
-pub(crate) type SliderRatioFn = Rc<dyn Fn(Bounds<Pixels>, gpui::Point<Pixels>) -> Option<f32>>;
+pub(crate) type PointerDragHandler =
+    Rc<dyn Fn(&mut MixerView, Point<Pixels>, &mut Context<MixerView>)>;
 
-/// Captured active slider drag so fast cursor drags remain clamped cleanly at `0%`/`100%`
-/// even after the pointer leaves the slider's local painted bounds.
+/// Outcome of routing a window-level pointer move or release through the active drag slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PointerDragDecision {
+    /// Continue dragging: forward the pointer position and stop event propagation.
+    Apply,
+    /// Left button was released or capture was lost: clear the active drag slot.
+    Release,
+    /// No active drag or unrelated mouse button: let the event propagate normally.
+    Ignore,
+}
+
+/// Pure decision rule for window-level `Capture`-phase pointer move events.
+pub(crate) const fn classify_pointer_drag_move(
+    has_active_drag: bool,
+    left_button_held: bool,
+) -> PointerDragDecision {
+    match (has_active_drag, left_button_held) {
+        (true, true) => PointerDragDecision::Apply,
+        (true, false) => PointerDragDecision::Release,
+        (false, _) => PointerDragDecision::Ignore,
+    }
+}
+
+/// Pure decision rule for window-level `Capture`-phase mouse-up events.
+pub(crate) const fn classify_pointer_drag_up(
+    has_active_drag: bool,
+    button: MouseButton,
+) -> PointerDragDecision {
+    if has_active_drag && matches!(button, MouseButton::Left) {
+        PointerDragDecision::Release
+    } else {
+        PointerDragDecision::Ignore
+    }
+}
+
+/// Captured active pointer drag (sliders, faders, 2D pads, EQ graph, scrollbars) dispatched via
+/// `Window::on_mouse_event` in `DispatchPhase::Capture`, so drags never stall when the pointer
+/// leaves the control, crosses an `.occlude()` modal backdrop, or leaves the window bounds.
 #[derive(Clone)]
-pub(crate) struct ActiveSliderDrag {
-    pub handler: SliderHandler,
-    pub bounds: Rc<Cell<Bounds<Pixels>>>,
-    pub to_ratio: SliderRatioFn,
+pub(crate) struct ActivePointerDrag {
+    handler: PointerDragHandler,
+}
+
+impl ActivePointerDrag {
+    pub(crate) fn new(
+        handler: impl Fn(&mut MixerView, Point<Pixels>, &mut Context<MixerView>) + 'static,
+    ) -> Self {
+        Self {
+            handler: Rc::new(handler),
+        }
+    }
+
+    pub(crate) fn from_slider(
+        handler: SliderHandler,
+        bounds: Rc<Cell<Bounds<Pixels>>>,
+        to_ratio: impl Fn(Bounds<Pixels>, Point<Pixels>) -> Option<f32> + 'static,
+    ) -> Self {
+        Self::new(move |view, pos, cx| {
+            if let Some(r) = to_ratio(bounds.get(), pos) {
+                handler(view, SliderInput::Set(r), cx);
+            }
+        })
+    }
+
+    pub(crate) fn apply(
+        &self,
+        view: &mut MixerView,
+        pos: Point<Pixels>,
+        cx: &mut Context<MixerView>,
+    ) {
+        (self.handler)(view, pos, cx);
+    }
 }
 
 const THUMB: f32 = 16.0;
@@ -174,7 +240,11 @@ pub fn slider(
         .rounded(px(RADIUS_PILL))
         .bg(p.bg_inset)
         .border_1()
-        .border_color(p.bg_subtle)
+        .border_color(if p.is_dark {
+            p.bg_subtle
+        } else {
+            p.border_default
+        })
         .child({
             let f = div().absolute().rounded(px(RADIUS_PILL)).bg(fill);
             if vertical {
@@ -205,7 +275,11 @@ pub fn slider(
         .rounded(px(RADIUS_PILL))
         .bg(p.white)
         .border_1()
-        .border_color(alpha(p.text_muted, 0.35))
+        .border_color(if p.is_dark {
+            alpha(p.text_muted, 0.35)
+        } else {
+            p.border_strong
+        })
         .shadow_sm();
     let anchor = div().absolute().flex().items_center().justify_center();
     let anchor = if vertical {
@@ -306,9 +380,13 @@ pub fn console_fader(
     let slot = div()
         .absolute()
         .rounded(px(RADIUS_PILL))
-        .bg(p.bg_canvas)
+        .bg(if p.is_dark { p.bg_canvas } else { p.bg_inset })
         .border_1()
-        .border_color(p.border_subtle)
+        .border_color(if p.is_dark {
+            p.border_subtle
+        } else {
+            p.border_default
+        })
         .child({
             let f = div().absolute().rounded(px(RADIUS_PILL)).bg(fill);
             if vertical {
@@ -420,42 +498,31 @@ pub(crate) fn slider_wheel_step(shift: bool, delta_y: f32) -> Option<f32> {
 
 /// Shared fader gestures: click/drag -> `Set(to_ratio)`, double-click -> `Reset`, Shift + Scroll ->
 /// `Step(±1)`. `bounds` is the painted track rect, captured each frame by a `canvas` prepaint.
+/// Active drags are tracked at the window capture layer so leaving the slider, crossing an
+/// `.occlude()` modal backdrop, or dragging outside the window never stalls the gesture.
 pub(crate) fn slider_gestures(
     el: Stateful<Div>,
     handler: SliderHandler,
     bounds: Rc<Cell<Bounds<Pixels>>>,
-    to_ratio: impl Fn(Bounds<Pixels>, gpui::Point<Pixels>) -> Option<f32> + Clone + 'static,
+    to_ratio: impl Fn(Bounds<Pixels>, Point<Pixels>) -> Option<f32> + Clone + 'static,
     cx: &mut Context<MixerView>,
 ) -> Stateful<Div> {
-    let to_ratio_rc: SliderRatioFn = Rc::new(to_ratio.clone());
-    let (h_down, b_down, r_down) = (handler.clone(), bounds.clone(), to_ratio_rc.clone());
-    let h_move = handler.clone();
+    let (h_down, b_down, r_down) = (handler.clone(), bounds, to_ratio);
     el.on_mouse_down(
         MouseButton::Left,
         cx.listener(move |view, ev: &MouseDownEvent, _, cx| {
             cx.stop_propagation();
             if ev.click_count >= 2 {
-                view.active_slider = None;
+                view.active_drag = None;
                 h_down(view, SliderInput::Reset, cx);
             } else {
-                view.active_slider = Some(ActiveSliderDrag {
-                    handler: h_down.clone(),
-                    bounds: b_down.clone(),
-                    to_ratio: r_down.clone(),
-                });
-                if let Some(r) = r_down(b_down.get(), ev.position) {
-                    h_down(view, SliderInput::Set(r), cx);
-                }
+                let drag =
+                    ActivePointerDrag::from_slider(h_down.clone(), b_down.clone(), r_down.clone());
+                drag.apply(view, ev.position, cx);
+                view.active_drag = Some(drag);
             }
         }),
     )
-    .on_mouse_move(cx.listener(move |view, ev: &MouseMoveEvent, _, cx| {
-        if ev.dragging() && view.active_slider.is_none() {
-            if let Some(r) = to_ratio(bounds.get(), ev.position) {
-                h_move(view, SliderInput::Set(r), cx);
-            }
-        }
-    }))
     .on_scroll(cx.listener(move |view, ev: &ScrollEvent, _, cx| {
         if !ev.modifiers.shift {
             return;
@@ -506,6 +573,9 @@ pub fn switch(
         .when(on, |d| d.justify_end())
         .rounded(px(RADIUS_PILL))
         .bg(if on { accent } else { p.bg_hover })
+        .when(!on && !p.is_dark, |d| {
+            d.border_1().border_color(p.border_default)
+        })
         .cursor_pointer()
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(cx.listener(move |view, _, _, cx| on_toggle(view, cx)))
@@ -514,6 +584,9 @@ pub fn switch(
                 .size(px(16.0))
                 .rounded(px(RADIUS_PILL))
                 .bg(p.white)
+                .when(!p.is_dark, |d| {
+                    d.border_1().border_color(alpha(p.text_primary, 0.25))
+                })
                 .shadow_sm(),
         )
 }
@@ -960,5 +1033,46 @@ mod tests {
         assert_eq!(slider_wheel_step(true, 3.0), Some(1.0));
         assert_eq!(slider_wheel_step(true, -0.02), Some(-1.0));
         assert_eq!(slider_wheel_step(true, -3.0), Some(-1.0));
+    }
+
+    #[test]
+    fn pointer_drag_capture_tracks_outside_hover_and_releases_cleanly() {
+        // Active drag with left button held always applies regardless of hover/occlusion/bounds.
+        assert_eq!(
+            classify_pointer_drag_move(true, true),
+            PointerDragDecision::Apply
+        );
+        // If button is no longer held (e.g. lost focus / capture), release the stuck drag.
+        assert_eq!(
+            classify_pointer_drag_move(true, false),
+            PointerDragDecision::Release
+        );
+        // Without an active drag, moving with left button held must never drive-by scrub a slider.
+        assert_eq!(
+            classify_pointer_drag_move(false, true),
+            PointerDragDecision::Ignore
+        );
+        assert_eq!(
+            classify_pointer_drag_move(false, false),
+            PointerDragDecision::Ignore
+        );
+
+        // Only Left mouse-up ends an active drag; secondary buttons do not cancel it.
+        assert_eq!(
+            classify_pointer_drag_up(true, MouseButton::Left),
+            PointerDragDecision::Release
+        );
+        assert_eq!(
+            classify_pointer_drag_up(true, MouseButton::Right),
+            PointerDragDecision::Ignore
+        );
+        assert_eq!(
+            classify_pointer_drag_up(true, MouseButton::Middle),
+            PointerDragDecision::Ignore
+        );
+        assert_eq!(
+            classify_pointer_drag_up(false, MouseButton::Left),
+            PointerDragDecision::Ignore
+        );
     }
 }

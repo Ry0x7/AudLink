@@ -8,7 +8,7 @@ use std::rc::Rc;
 use gpui::assets::IconName;
 use gpui::{
     canvas, div, prelude::*, px, Bounds, Context, Div, ElementId, FontWeight, MouseButton,
-    MouseDownEvent, MouseMoveEvent, Pixels, ScrollEvent, Stateful, Window,
+    MouseDownEvent, Pixels, ScrollEvent, Stateful, Window,
 };
 
 use crate::audio::app_routing::classify_virtual_sink_name;
@@ -19,8 +19,8 @@ use crate::domain::models::{
 use crate::system::settings::MixerLayout;
 use crate::ui::components::app_avatar::channel_avatar;
 use crate::ui::components::controls::{
-    drag_badge_view, icon_button, segmented_compact, text_input, DragChannel, DragMixColumn,
-    TextFieldId, ViewAction,
+    drag_badge_view, icon_button, segmented_compact, text_input, ActivePointerDrag, DragChannel,
+    DragMixColumn, TextFieldId, ViewAction,
 };
 use crate::ui::components::live_meters::{CapsuleKey, MeterSource};
 use crate::ui::design::icons::{
@@ -622,13 +622,11 @@ impl MixerView {
         let est_track_w = (avail_mixes_w - 64.0).max(40.0);
         let track_bounds: Rc<Cell<Bounds<Pixels>>> = Rc::new(Cell::new(Bounds::default()));
         let b_paint = track_bounds.clone();
-        let b_down = track_bounds.clone();
-        let b_move = track_bounds;
+        let b_down = track_bounds;
         let thumb_ratio = (avail_mixes_w / total_mixes_w.max(1.0)).clamp(0.08, 1.0);
         let (thumb_left, thumb_w) =
             horizontal_scrollbar_thumb(est_track_w, avail_mixes_w, total_mixes_w, offset_x);
         let scroll_down = self.matrix_mix_scroll.clone();
-        let scroll_move = self.matrix_mix_scroll.clone();
 
         let scrub_to = move |scroll: &gpui::ScrollHandle, b: Bounds<Pixels>, x: Pixels| {
             let tw = f32::from(b.size.width);
@@ -683,18 +681,18 @@ impl MixerView {
                     .cursor_pointer()
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |_, ev: &MouseDownEvent, _, cx| {
+                        cx.listener(move |view, ev: &MouseDownEvent, _, cx| {
                             cx.stop_propagation();
-                            scrub_to(&scroll_down, b_down.get(), ev.position.x);
-                            cx.notify();
+                            let scroll_drag = scroll_down.clone();
+                            let b_drag = b_down.clone();
+                            let drag = ActivePointerDrag::new(move |_, pos, cx| {
+                                scrub_to(&scroll_drag, b_drag.get(), pos.x);
+                                cx.notify();
+                            });
+                            drag.apply(view, ev.position, cx);
+                            view.active_drag = Some(drag);
                         }),
                     )
-                    .on_mouse_move(cx.listener(move |_, ev: &MouseMoveEvent, _, cx| {
-                        if ev.dragging() {
-                            scrub_to(&scroll_move, b_move.get(), ev.position.x);
-                            cx.notify();
-                        }
-                    }))
                     .child(
                         div()
                             .relative()
@@ -1185,8 +1183,10 @@ impl MixerView {
                             "System default",
                         ),
                         SLIDERS,
-                        mix.map(|m| parse_hex_color(&m.color_accent, p.text_secondary))
-                            .unwrap_or(p.text_secondary),
+                        mix.map(|m| {
+                            p.tint_on_surface(parse_hex_color(&m.color_accent, p.text_secondary))
+                        })
+                        .unwrap_or(p.text_secondary),
                         audition_target == AuditionTarget::Custom { id },
                         mix.map_or(0.0, |m| m.gain_db),
                         mix.is_some_and(|m| m.muted),

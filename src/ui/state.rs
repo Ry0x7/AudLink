@@ -60,7 +60,7 @@ use crate::system::voicemeeter::detect_voicemeeter_xml_paths;
 use crate::ui::components::app_avatar::{
     clear_negative_process_cache, render_image_for_process, snapshot_window_titles,
 };
-use crate::ui::components::controls::{ActiveSliderDrag, SliderInput, TextFieldId};
+use crate::ui::components::controls::{ActivePointerDrag, SliderInput, TextFieldId};
 use crate::ui::components::live_meters::{MeterStore, MeterViewCache};
 use crate::ui::design::theme::{parse_hex_color, Appearance, Palette};
 use crate::ui::design::tokens::{
@@ -374,7 +374,7 @@ pub struct MixerView {
     _event_task: Task<()>,
     _rec_task: Option<Task<()>>,
     _sessions_task: Option<Task<()>>,
-    pub(crate) active_slider: Option<ActiveSliderDrag>,
+    pub(crate) active_drag: Option<ActivePointerDrag>,
 }
 
 impl MixerView {
@@ -697,7 +697,7 @@ impl MixerView {
             _event_task: event_task,
             _rec_task: None,
             _sessions_task: None,
-            active_slider: None,
+            active_drag: None,
         };
         if let Some(err) = startup_error.or(device_err) {
             view.push_toast(err, ToastKind::Error, cx);
@@ -844,6 +844,7 @@ impl MixerView {
             self.apps_modal_channel = None;
             self.focused_field = None;
             self.recording_hotkey = None;
+            self.active_drag = None;
             match page {
                 NavPage::Soundboard => {
                     self.sound_pads = self.service.sound_pads();
@@ -913,6 +914,7 @@ impl MixerView {
         self.fx_sheet = None;
         self.apps_modal_channel = None;
         self.focused_field = None;
+        self.active_drag = None;
         self.settings.mini_mode = self.mini_mode;
         self.save_user_settings();
         self.sync_selected_spectrum_channel();
@@ -922,6 +924,7 @@ impl MixerView {
         } else {
             size(px(FULL_WINDOW_WIDTH_PX), px(FULL_WINDOW_HEIGHT_PX))
         };
+        crate::ui::sync_window_mini_mode(window, self.mini_mode);
         window.resize(target);
         self.sync_meter_visibility_flag();
         self.sync_sessions_poll_timer(cx);
@@ -1790,7 +1793,8 @@ impl MixerView {
                 view.sessions_refresh_in_flight = false;
                 match res {
                     Ok(sessions) => {
-                        if view.sessions_mutation_epoch == epoch
+                        if view.active_drag.is_none()
+                            && view.sessions_mutation_epoch == epoch
                             && view.endpoint_sessions != sessions
                         {
                             view.endpoint_sessions = sessions;
@@ -3536,6 +3540,7 @@ impl MixerView {
     }
 
     pub(crate) fn close_apps_modal(&mut self, cx: &mut Context<Self>) {
+        self.active_drag = None;
         if self.apps_modal_channel.take().is_some() {
             cx.notify();
         }

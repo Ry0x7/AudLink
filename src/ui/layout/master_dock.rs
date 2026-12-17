@@ -21,7 +21,7 @@ use crate::ui::design::icons::{
     icon, ALERT_TRIANGLE, BROADCAST, CHEVRON_DOWN, HEADPHONES, IEM_EARPHONE, MORE, PLUS,
     RECORD_DOT, SLIDERS, STOP_SQUARE, VOLUME, VOLUME_MUTED,
 };
-use crate::ui::design::theme::{alpha, parse_hex_color, Palette};
+use crate::ui::design::theme::{alpha, ink_on, parse_hex_color, Palette};
 use crate::ui::design::tokens::{RADIUS_CARD, RADIUS_CONTROL, RADIUS_PILL};
 use crate::ui::design::typography::{tabular_nums, MONO_FONT_FAMILY, TEXT_CAPTION};
 use crate::ui::model::{
@@ -255,7 +255,7 @@ impl MixerView {
                     label: mix.map_or_else(|| "Custom Mix".to_owned(), |m| m.name.clone()),
                     glyph: SLIDERS,
                     accent: mix
-                        .map(|m| parse_hex_color(&m.color_accent, p.accent))
+                        .map(|m| p.tint_on_surface(parse_hex_color(&m.color_accent, p.accent)))
                         .unwrap_or(p.accent),
                     is_hardware: mix.is_some_and(|m| m.kind == MixKind::Hardware),
                     device_name: custom_mix_device_label(raw_id, outputs),
@@ -603,9 +603,10 @@ impl MixerView {
             .cursor_pointer()
             .map(|d| {
                 if rec {
+                    let fg = ink_on(p.danger);
                     d.bg(p.danger)
-                        .text_color(p.white)
-                        .child(icon(STOP_SQUARE, 11.0, p.white))
+                        .text_color(fg)
+                        .child(icon(STOP_SQUARE, 11.0, fg))
                         .child(format_duration_ms(self.recorder.elapsed_ms))
                 } else {
                     d.bg(p.bg_surface)
@@ -1790,9 +1791,10 @@ impl MixerView {
             .cursor_pointer()
             .map(|d| {
                 if rec {
+                    let fg = ink_on(p.danger);
                     d.bg(p.danger)
-                        .text_color(p.white)
-                        .child(icon(STOP_SQUARE, 13.0, p.white))
+                        .text_color(fg)
+                        .child(icon(STOP_SQUARE, 13.0, fg))
                         .child(format_duration_ms(self.recorder.elapsed_ms))
                 } else {
                     d.bg(p.bg_elevated)

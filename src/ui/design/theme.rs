@@ -70,24 +70,24 @@ pub const WAVE_CHARCOAL_TOKENS: Tokens = Tokens {
     red: 0xDC4C4C,
 };
 
-/// Studio Light, retuned soft & glare-free: dimmed canvas, ink-tinted hairlines, deep accents.
+/// Studio Light, calm matte daylight console: glare-free stone surfaces, rich ink & crisp icons.
 pub const LIGHT_TOKENS: Tokens = Tokens {
-    canvas: 0xE3E6EC,
-    titlebar: 0xD8DCE4,
-    card: 0xF2F4F8,
-    elevated: 0xD5DAE4,
-    hover: 0xC8CFD9,
-    inset: 0xDDE1E9,
-    hairline_rgba: 0x1A202C2E,
-    subtle_rgba: 0x1A202C18,
-    scrim_rgba: 0x0E121B78,
-    ink: 0x1A1D26,
-    ink2: 0x444B5A,
-    ink3: 0x636B7C,
-    blue: 0x0066D6,
-    mint: 0x1F8A4C,
-    amber: 0xC27803,
-    red: 0xD92D20,
+    canvas: 0xC7CDD6,
+    titlebar: 0xBAC1CC,
+    card: 0xD5DBE3,
+    elevated: 0xC3CAD4,
+    hover: 0xB4BCC8,
+    inset: 0xB8C0CC,
+    hairline_rgba: 0x11162238,
+    subtle_rgba: 0x1116221F,
+    scrim_rgba: 0x0B0F198C,
+    ink: 0x0F141D,
+    ink2: 0x2B3342,
+    ink3: 0x434D60,
+    blue: 0x0052B4,
+    mint: 0x116634,
+    amber: 0x8A4800,
+    red: 0xB91C1C,
 };
 
 pub const MIDNIGHT_SLATE_TOKENS: Tokens = Tokens {
@@ -226,24 +226,24 @@ pub const CATPPUCCIN_FRAPPE_TOKENS: Tokens = Tokens {
     red: 0xE78284,
 };
 
-/// Catppuccin Latte, softened: dimmed canvas so the light theme never glares.
+/// Catppuccin Latte, calm daylight edition: toned-down lavender stone, deep ink & icons.
 pub const CATPPUCCIN_LATTE_TOKENS: Tokens = Tokens {
-    canvas: 0xDCE0E8,
-    titlebar: 0xD2D7E2,
-    card: 0xEFF1F5,
-    elevated: 0xCCD0DA,
-    hover: 0xBCC0CC,
-    inset: 0xE6E9EF,
-    hairline_rgba: 0x4C4F692E,
-    subtle_rgba: 0x4C4F691A,
-    scrim_rgba: 0x0E121B78,
-    ink: 0x2B2E42,
-    ink2: 0x4C4F69,
-    ink3: 0x6C6F85,
-    blue: 0x8839EF,
-    mint: 0x40A02B,
-    amber: 0xDF8E1D,
-    red: 0xD20F39,
+    canvas: 0xC6CBD7,
+    titlebar: 0xB9BFCF,
+    card: 0xD5DAE5,
+    elevated: 0xC2C8D6,
+    hover: 0xB3BACB,
+    inset: 0xB7BECE,
+    hairline_rgba: 0x1E203038,
+    subtle_rgba: 0x1E20301F,
+    scrim_rgba: 0x11111B8C,
+    ink: 0x181A2B,
+    ink2: 0x32364F,
+    ink3: 0x4A4F6B,
+    blue: 0x6E27D9,
+    mint: 0x186622,
+    amber: 0x8A4A00,
+    red: 0xBA1437,
 };
 
 /// Tokyo Night.
@@ -459,11 +459,11 @@ impl Palette {
     pub fn from_tokens(t: &Tokens) -> Self {
         let is_dark = hex_brightness(t.canvas) < 128;
         let text_primary: Hsla = rgb(t.ink).into();
-        let (border_default, border_strong) = if is_dark { (0.14, 0.24) } else { (0.20, 0.34) };
+        let (border_default, border_strong) = if is_dark { (0.14, 0.24) } else { (0.24, 0.40) };
         let accent: Hsla = rgb(t.blue).into();
         let bg_elevated: Hsla = rgb(t.elevated).into();
         let (bg_surface, danger): (Hsla, Hsla) = (rgb(t.card).into(), rgb(t.red).into());
-        let muted_surface = mix(bg_surface, danger, 0.15);
+        let muted_surface = mix(bg_surface, danger, if is_dark { 0.15 } else { 0.18 });
         let toward: Hsla = rgb(if is_dark { 0xFFFFFF } else { 0x000000 }).into();
         let mut pal = Self {
             bg_canvas: rgb(t.canvas).into(),
@@ -515,8 +515,15 @@ impl Palette {
         self.bg_active = mix(
             self.bg_elevated,
             accent,
-            if self.is_dark { 0.12 } else { 0.10 },
+            if self.is_dark { 0.12 } else { 0.14 },
         );
+    }
+
+    /// Nudges an arbitrary accent/channel/mix color toward ink or white so icons and text using it
+    /// stay legible (`>= 4.5:1`) on `bg_surface` in both light and dark themes.
+    pub fn tint_on_surface(&self, color: Hsla) -> Hsla {
+        let toward: Hsla = rgb(if self.is_dark { 0xFFFFFF } else { 0x000000 }).into();
+        nudge_to_contrast(color, toward, self.bg_surface, 4.5)
     }
 }
 
@@ -628,7 +635,7 @@ pub fn specular_top_rim(dark: bool) -> Hsla {
     if dark {
         rgba(0xFFFFFF26).into()
     } else {
-        rgba(0xFFFFFFC8).into()
+        rgba(0xFFFFFF66).into()
     }
 }
 
@@ -682,9 +689,9 @@ mod tests {
         assert_eq!(Appearance::Dark.tokens().elevated, 0x262934);
         assert_eq!(Appearance::Dark.tokens().blue, 0x006EE6);
         assert_eq!(Appearance::Dark.tokens().red, 0xFF453A);
-        assert_eq!(Appearance::Light.tokens().canvas, 0xE3E6EC);
-        assert_eq!(Appearance::Light.tokens().blue, 0x0066D6);
-        assert_eq!(Appearance::Light.tokens().mint, 0x1F8A4C);
+        assert_eq!(Appearance::Light.tokens().canvas, 0xC7CDD6);
+        assert_eq!(Appearance::Light.tokens().blue, 0x0052B4);
+        assert_eq!(Appearance::Light.tokens().mint, 0x116634);
         assert_eq!(Appearance::Dark.toggled(), Appearance::Light);
 
         let dark = Appearance::Dark.palette();
@@ -692,7 +699,7 @@ mod tests {
         assert!((dark.border_subtle.a - 0.08).abs() < 0.005);
         assert!((dark.bg_subtle.a - 0.05).abs() < 0.005);
         assert_eq!(opaque(alpha(dark.bg_surface, 0.3)).a, 1.0);
-        assert!((Appearance::Light.palette().border_subtle.a - 0.18).abs() < 0.005);
+        assert!((Appearance::Light.palette().border_subtle.a - 0.22).abs() < 0.005);
 
         // All 17 curated themes have distinct canvases, opaque surfaces, and a matching is_dark.
         let canvases: Vec<u32> = ThemeId::ALL
@@ -725,7 +732,7 @@ mod tests {
         let latte = tokens_for_theme(ThemeId::CatppuccinLatte);
         assert_eq!(
             (latte.canvas, latte.card, latte.blue),
-            (0xDCE0E8, 0xEFF1F5, 0x8839EF)
+            (0xC6CBD7, 0xD5DAE5, 0x6E27D9)
         );
 
         // ThemeDefault keeps the theme accent; overrides pick the dark/light variant.
@@ -735,7 +742,7 @@ mod tests {
         );
         let mauve_latte =
             Palette::for_theme_and_accent(ThemeId::CatppuccinLatte, AccentColor::Mauve);
-        assert_eq!(mauve_latte.accent, Hsla::from(rgb(0x7C3AED)));
+        assert_eq!(mauve_latte.accent, Hsla::from(rgb(0x6D28D9)));
         assert_eq!(
             mauve_latte.bg_canvas,
             Palette::for_theme(ThemeId::CatppuccinLatte).bg_canvas
@@ -821,6 +828,75 @@ mod tests {
                 (g, b),
                 "Wave Charcoal surface 0x{surface:06X} must be neutral"
             );
+        }
+    }
+
+    #[test]
+    fn light_themes_are_glare_free_with_accessible_text_and_icon_contrast() {
+        for theme in [ThemeId::StudioLight, ThemeId::CatppuccinLatte] {
+            let t = tokens_for_theme(theme);
+            let pal = Palette::for_theme(theme);
+            assert!(!pal.is_dark, "{theme:?} must be light");
+
+            // Calm daylight surfaces: no blinding near-white cards, clear card > canvas > titlebar hierarchy.
+            let card_b = hex_brightness(t.card);
+            let canvas_b = hex_brightness(t.canvas);
+            let title_b = hex_brightness(t.titlebar);
+            assert!(
+                card_b <= 222,
+                "{theme:?} card brightness {card_b} is too bright/glaring"
+            );
+            assert!(
+                card_b > canvas_b && canvas_b > title_b,
+                "{theme:?} surface hierarchy must step card({card_b}) > canvas({canvas_b}) > titlebar({title_b})"
+            );
+
+            // Text & icon ink hierarchy stays crisp on cards, canvas, and titlebar/sidebar.
+            assert!(
+                contrast_ratio(pal.text_primary, pal.bg_surface) >= 9.0,
+                "{theme:?} primary ink on card"
+            );
+            assert!(
+                contrast_ratio(pal.text_secondary, pal.bg_surface) >= 6.5,
+                "{theme:?} secondary ink on card"
+            );
+            assert!(
+                contrast_ratio(pal.text_muted, pal.bg_surface) >= 4.8,
+                "{theme:?} muted ink on card"
+            );
+            assert!(
+                contrast_ratio(pal.text_secondary, pal.bg_sidebar) >= 5.5,
+                "{theme:?} secondary icons on sidebar/titlebar"
+            );
+            assert!(
+                contrast_ratio(pal.text_muted, pal.bg_sidebar) >= 4.0,
+                "{theme:?} muted text on sidebar/titlebar"
+            );
+
+            // Semantic icon colors (accent, success, warn, danger) read cleanly on light cards.
+            for (name, color) in [
+                ("accent", pal.accent),
+                ("success", pal.success),
+                ("warn", pal.warn),
+                ("danger", pal.danger),
+            ] {
+                let ratio = contrast_ratio(color, pal.bg_surface);
+                assert!(
+                    ratio >= 4.5,
+                    "{theme:?} {name} icon contrast on card too low: {ratio:.2}:1"
+                );
+            }
+
+            // Custom pastel hexes (e.g. sky cyan / mint) get deepened cleanly for light surfaces.
+            for hex in ["#38BDF8", "#64D2FF", "#30D158", "#F97316"] {
+                let raw = parse_hex_color(hex, pal.accent);
+                let adapted = pal.tint_on_surface(raw);
+                let ratio = contrast_ratio(adapted, pal.bg_surface);
+                assert!(
+                    ratio >= 4.5,
+                    "{theme:?} tint_on_surface({hex}) contrast too low: {ratio:.2}:1"
+                );
+            }
         }
     }
 }

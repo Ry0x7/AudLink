@@ -12,7 +12,7 @@ use crate::ui::components::controls::{button, danger_icon_button, segmented, Vie
 use crate::ui::design::icons::{
     icon, FOLDER, PLAY, RECORD_DOT, REFRESH, STOP_SQUARE, TAPE_REEL, TRASH,
 };
-use crate::ui::design::theme::{alpha, Palette};
+use crate::ui::design::theme::{alpha, ink_on, Palette};
 use crate::ui::design::tokens::{RADIUS_CARD, RADIUS_CONTROL, RADIUS_PILL};
 use crate::ui::design::typography::{
     tabular_nums, MONO_FONT_FAMILY, TEXT_BODY, TEXT_CAPTION, TEXT_CONTROL, TEXT_PAGE_TITLE,
@@ -171,17 +171,18 @@ impl MixerView {
             .font_weight(FontWeight::SEMIBOLD)
             .cursor_pointer()
             .map(|d| {
+                let fg = ink_on(p.danger);
                 if rec {
                     d.bg(p.danger)
-                        .text_color(p.white)
+                        .text_color(fg)
                         .hover(|s| s.opacity(0.9))
-                        .child(icon(STOP_SQUARE, 16.0, p.white))
+                        .child(icon(STOP_SQUARE, 16.0, fg))
                         .child("Stop Recording")
                 } else {
                     d.bg(p.danger)
-                        .text_color(p.white)
+                        .text_color(fg)
                         .hover(|s| s.opacity(0.9))
-                        .child(icon(RECORD_DOT, 16.0, p.white))
+                        .child(icon(RECORD_DOT, 16.0, fg))
                         .child("Start Recording")
                 }
             })
@@ -532,7 +533,11 @@ impl MixerView {
                     .child(icon(
                         if is_playing { STOP_SQUARE } else { PLAY },
                         12.0,
-                        if is_playing { p.white } else { p.text_primary },
+                        if is_playing {
+                            p.accent_fg
+                        } else {
+                            p.text_primary
+                        },
                     )),
             )
             .child(
