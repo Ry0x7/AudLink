@@ -8,8 +8,8 @@ use std::rc::Rc;
 
 use gpui::{
     bounds, canvas, div, fill, point, prelude::*, px, relative, size, Bounds, Context, Div,
-    ElementId, FontWeight, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, PathBuilder,
-    Pixels, Point, Stateful,
+    ElementId, FontWeight, IntoElement, MouseButton, MouseDownEvent, PathBuilder, Pixels, Point,
+    Stateful,
 };
 
 use crate::domain::models::{
@@ -33,13 +33,13 @@ use crate::dsp::evaluate_eq_response_db;
 use crate::ui::components::app_avatar::channel_avatar;
 use crate::ui::components::controls::{
     button, danger_icon_button, drag_badge_view, gated_skeleton_rows, segmented, segmented_compact,
-    switch, text_input, toggle_pill, DragPluginSlot, TextFieldId, ViewAction,
+    switch, text_input, toggle_pill, ActivePointerDrag, DragPluginSlot, TextFieldId, ViewAction,
 };
 use crate::ui::design::icons::{
     icon, EQ_BANDS, FOLDER, GLOBE, GRIP_VERTICAL, MICROPHONE, PLUG, PLUS, REFRESH, SEARCH, SLIDERS,
     SPARKLES, TRASH,
 };
-use crate::ui::design::theme::{alpha, Palette};
+use crate::ui::design::theme::{alpha, ink_on, Palette};
 use crate::ui::design::tokens::{RADIUS_CARD, RADIUS_CONTROL, RADIUS_PILL};
 use crate::ui::design::typography::{
     tabular_nums, MONO_FONT_FAMILY, TEXT_BODY, TEXT_CAPTION, TEXT_CONTROL, TEXT_PAGE_TITLE,
@@ -657,7 +657,11 @@ impl MixerView {
                                 .font_family(MONO_FONT_FAMILY)
                                 .font_features(tabular_nums())
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(if active { p.white } else { p.text_secondary })
+                                .text_color(if active {
+                                    p.accent_fg
+                                } else {
+                                    p.text_secondary
+                                })
                                 .child(format!("{count} FX")),
                         )
                     }),
@@ -695,11 +699,7 @@ impl MixerView {
 
         // Interactive 8-Band Frequency Response Canvas (20 Hz..20 kHz log, -18..+18 dB)
         let canvas_bounds = Rc::new(Cell::new(Bounds::<Pixels>::default()));
-        let (b_down, b_move, b_paint) = (
-            canvas_bounds.clone(),
-            canvas_bounds.clone(),
-            canvas_bounds.clone(),
-        );
+        let (b_down, b_paint) = (canvas_bounds.clone(), canvas_bounds);
         let eq_for_paint = eq;
         let p_paint = *p;
         let spectrum_backdrop = self.meter_cache.eq_spectrum_backdrop.clone();
@@ -859,10 +859,18 @@ impl MixerView {
                             .rounded(px(RADIUS_PILL))
                             .bg(node_bg)
                             .border_2()
-                            .border_color(if is_sel { p.white } else { p.bg_surface })
+                            .border_color(if is_sel {
+                                if p.is_dark {
+                                    p.white
+                                } else {
+                                    p.text_primary
+                                }
+                            } else {
+                                p.bg_surface
+                            })
                             .text_size(px(9.5))
                             .font_weight(FontWeight::BOLD)
-                            .text_color(p.white)
+                            .text_color(ink_on(node_bg))
                             .shadow_sm()
                             .child(format!("{}", idx + 1)),
                     )
@@ -884,6 +892,7 @@ impl MixerView {
                     );
                     view.selected_eq_band = idx;
                     if ev.click_count >= 2 {
+                        view.active_drag = None;
                         view.mutate_channel_dsp(
                             id,
                             |d| {
@@ -893,41 +902,30 @@ impl MixerView {
                             cx,
                         );
                     } else {
-                        let (freq, gain) = eq_point_to_freq_gain(rx, ry, w, h);
-                        view.mutate_channel_dsp(
-                            id,
-                            |d| {
-                                d.eq.enabled = true;
-                                d.eq.bands[idx].enabled = true;
-                                d.eq.bands[idx].freq_hz = freq;
-                                d.eq.bands[idx].gain_db = gain;
-                            },
-                            cx,
-                        );
+                        let b_drag = b_down.clone();
+                        let drag = ActivePointerDrag::new(move |view, pos, cx| {
+                            let b = b_drag.get();
+                            let w = f32::from(b.size.width).max(1.0);
+                            let h = f32::from(b.size.height).max(1.0);
+                            let rx = f32::from(pos.x - b.origin.x);
+                            let ry = f32::from(pos.y - b.origin.y);
+                            let (freq, gain) = eq_point_to_freq_gain(rx, ry, w, h);
+                            view.mutate_channel_dsp(
+                                id,
+                                |d| {
+                                    d.eq.enabled = true;
+                                    d.eq.bands[idx].enabled = true;
+                                    d.eq.bands[idx].freq_hz = freq;
+                                    d.eq.bands[idx].gain_db = gain;
+                                },
+                                cx,
+                            );
+                        });
+                        drag.apply(view, ev.position, cx);
+                        view.active_drag = Some(drag);
                     }
                 }),
-            )
-            .on_mouse_move(cx.listener(move |view, ev: &MouseMoveEvent, _, cx| {
-                if ev.dragging() {
-                    let b = b_move.get();
-                    let w = f32::from(b.size.width).max(1.0);
-                    let h = f32::from(b.size.height).max(1.0);
-                    let rx = f32::from(ev.position.x - b.origin.x);
-                    let ry = f32::from(ev.position.y - b.origin.y);
-                    let (freq, gain) = eq_point_to_freq_gain(rx, ry, w, h);
-                    let idx = view.selected_eq_band.min(EQ_BAND_COUNT - 1);
-                    view.mutate_channel_dsp(
-                        id,
-                        |d| {
-                            d.eq.enabled = true;
-                            d.eq.bands[idx].enabled = true;
-                            d.eq.bands[idx].freq_hz = freq;
-                            d.eq.bands[idx].gain_db = gain;
-                        },
-                        cx,
-                    );
-                }
-            }));
+            );
 
         // 8 clickable band chips
         let mut band_strip = div().flex().flex_row().gap(px(6.0));
@@ -2987,11 +2985,7 @@ impl MixerView {
 
         // Interactive 360° Soundstage Radar (`gpui::canvas`, zero `.repeat()` animation)
         let radar_bounds = Rc::new(Cell::new(Bounds::<Pixels>::default()));
-        let (b_down, b_move, b_paint) = (
-            radar_bounds.clone(),
-            radar_bounds.clone(),
-            radar_bounds.clone(),
-        );
+        let (b_down, b_paint) = (radar_bounds.clone(), radar_bounds);
         let p_paint = *p;
         let sp_paint = sp;
         let (puck_nx, puck_ny) = spatial_azimuth_depth_to_radar_norm(sp.azimuth_deg, sp.depth);
@@ -3246,7 +3240,7 @@ impl MixerView {
                                 .rounded(px(RADIUS_PILL))
                                 .bg(p.accent)
                                 .border_2()
-                                .border_color(p.white)
+                                .border_color(if p.is_dark { p.white } else { p.text_primary })
                                 .shadow_sm(),
                         ),
                 )
@@ -3284,50 +3278,38 @@ impl MixerView {
                 MouseButton::Left,
                 cx.listener(move |view, ev: &MouseDownEvent, _, cx| {
                     cx.stop_propagation();
-                    let mut next = view.channel(id).map(|c| c.dsp_chain.spatial).unwrap_or(sp);
                     if ev.click_count >= 2 {
+                        view.active_drag = None;
+                        let mut next = view.channel(id).map(|c| c.dsp_chain.spatial).unwrap_or(sp);
                         next.azimuth_deg = 0.0;
                         next.depth = 0.30;
                         view.set_channel_spatial(id, next, cx);
                     } else {
-                        let b = b_down.get();
-                        let (az, depth) = spatial_radar_point_to_azimuth_depth(
-                            f32::from(ev.position.x - b.origin.x),
-                            f32::from(ev.position.y - b.origin.y),
-                            f32::from(b.size.width),
-                            f32::from(b.size.height),
-                        );
-                        if next.mode == SpatialMode::Off {
-                            next.mode = SpatialMode::Spatial3D;
-                        }
-                        if next.mode == SpatialMode::Spatial3D {
-                            next.azimuth_deg = az;
-                        }
-                        next.depth = depth;
-                        view.set_channel_spatial(id, next, cx);
+                        let b_drag = b_down.clone();
+                        let drag = ActivePointerDrag::new(move |view, pos, cx| {
+                            let b = b_drag.get();
+                            let mut next =
+                                view.channel(id).map(|c| c.dsp_chain.spatial).unwrap_or(sp);
+                            let (az, depth) = spatial_radar_point_to_azimuth_depth(
+                                f32::from(pos.x - b.origin.x),
+                                f32::from(pos.y - b.origin.y),
+                                f32::from(b.size.width),
+                                f32::from(b.size.height),
+                            );
+                            if next.mode == SpatialMode::Off {
+                                next.mode = SpatialMode::Spatial3D;
+                            }
+                            if next.mode == SpatialMode::Spatial3D {
+                                next.azimuth_deg = az;
+                            }
+                            next.depth = depth;
+                            view.set_channel_spatial(id, next, cx);
+                        });
+                        drag.apply(view, ev.position, cx);
+                        view.active_drag = Some(drag);
                     }
                 }),
-            )
-            .on_mouse_move(cx.listener(move |view, ev: &MouseMoveEvent, _, cx| {
-                if ev.dragging() {
-                    let b = b_move.get();
-                    let mut next = view.channel(id).map(|c| c.dsp_chain.spatial).unwrap_or(sp);
-                    let (az, depth) = spatial_radar_point_to_azimuth_depth(
-                        f32::from(ev.position.x - b.origin.x),
-                        f32::from(ev.position.y - b.origin.y),
-                        f32::from(b.size.width),
-                        f32::from(b.size.height),
-                    );
-                    if next.mode == SpatialMode::Off {
-                        next.mode = SpatialMode::Spatial3D;
-                    }
-                    if next.mode == SpatialMode::Spatial3D {
-                        next.azimuth_deg = az;
-                    }
-                    next.depth = depth;
-                    view.set_channel_spatial(id, next, cx);
-                }
-            }));
+            );
 
         let make_pattern = |pat: OrbitPattern| -> ViewAction {
             Rc::new(move |v, cx| {

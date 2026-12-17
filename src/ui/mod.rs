@@ -40,11 +40,13 @@ mod win32_window {
     use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, RECT, WPARAM};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetForegroundWindow, GetSystemMetrics, GetWindowRect, IsIconic, IsWindowVisible, IsZoomed,
-        LoadImageW, PostMessageW, SendMessageW, SetClassLongPtrW, SetForegroundWindow, ShowWindow,
-        GCLP_HICON, GCLP_HICONSM, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_SHARED, SC_MAXIMIZE,
-        SC_MINIMIZE, SC_RESTORE, SM_CXICON, SM_CXSMICON, SW_HIDE, SW_RESTORE, SW_SHOW, WM_SETICON,
-        WM_SYSCOMMAND,
+        GetForegroundWindow, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, IsIconic,
+        IsWindowVisible, IsZoomed, LoadImageW, PostMessageW, SendMessageW, SetClassLongPtrW,
+        SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, GCLP_HICON, GCLP_HICONSM,
+        GWL_STYLE, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_SHARED, SC_MAXIMIZE, SC_MINIMIZE,
+        SC_RESTORE, SM_CXICON, SM_CXSMICON, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+        SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW, WM_SETICON, WM_SYSCOMMAND,
+        WS_MAXIMIZEBOX,
     };
 
     pub fn window_hwnd(window: &Window) -> isize {
@@ -184,6 +186,39 @@ mod win32_window {
         }
     }
 
+    /// Prepares the native Win32 window style/state for Mini Mode vs Full Mode:
+    /// - Entering Mini Mode restores any active `WS_MAXIMIZE` state synchronously first (otherwise
+    ///   `window.resize` shrinks the HWND while `WS_MAXIMIZE` stays set, so grabbing the titlebar
+    ///   triggers Windows Aero un-maximize back to `1280x820`), then strips `WS_MAXIMIZEBOX` so
+    ///   titlebar double-clicks and monitor-edge Aero Snap cannot blow Mini Mode up to full size.
+    /// - Leaving Mini Mode restores `WS_MAXIMIZEBOX`.
+    pub fn sync_mini_mode_hwnd(hwnd: isize, mini_mode: bool) {
+        if hwnd == 0 {
+            return;
+        }
+        let h = HWND(hwnd as *mut core::ffi::c_void);
+        // SAFETY: `h` is a live top-level Win32 window handle owned by this process.
+        unsafe {
+            if mini_mode && IsZoomed(h).as_bool() {
+                let _ = ShowWindow(h, SW_RESTORE);
+            }
+            let current = GetWindowLongPtrW(h, GWL_STYLE);
+            let next = super::mini_mode_window_style(current, mini_mode, WS_MAXIMIZEBOX.0 as isize);
+            if next != current {
+                SetWindowLongPtrW(h, GWL_STYLE, next);
+                let _ = SetWindowPos(
+                    h,
+                    None,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
+            }
+        }
+    }
+
     pub fn hide_hwnd(hwnd: isize) {
         if hwnd == 0 {
             return;
@@ -256,6 +291,35 @@ pub(crate) fn is_window_maximized(window: &Window) -> bool {
         }
     }
     window.is_maximized()
+}
+
+/// Pure Win32 `GWL_STYLE` helper: clears `maximize_box_mask` in Mini Mode (preventing Aero Snap
+/// and double-click maximize) and restores it in Full Mode.
+pub(crate) const fn mini_mode_window_style(
+    current_style: isize,
+    mini_mode: bool,
+    maximize_box_mask: isize,
+) -> isize {
+    if mini_mode {
+        current_style & !maximize_box_mask
+    } else {
+        current_style | maximize_box_mask
+    }
+}
+
+/// Synchronizes native window maximize/snap capabilities with Mini Mode before resizing.
+pub(crate) fn sync_window_mini_mode(window: &Window, mini_mode: bool) {
+    #[cfg(windows)]
+    {
+        let hwnd = win32_window::window_hwnd(window);
+        if hwnd != 0 {
+            win32_window::sync_mini_mode_hwnd(hwnd, mini_mode);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (window, mini_mode);
+    }
 }
 
 /// Toggles maximize/restore via Win32 `PostMessageW(WM_SYSCOMMAND, SC_MAXIMIZE/SC_RESTORE)`.
@@ -530,6 +594,9 @@ pub fn run_with_application(
                 let hwnd = win32_window::window_hwnd(window);
                 hwnd_slot_open.set(hwnd);
                 win32_window::apply_window_icon(hwnd);
+                if settings.mini_mode {
+                    win32_window::sync_mini_mode_hwnd(hwnd, true);
+                }
                 if effective_minimized {
                     win32_window::hide_hwnd(hwnd);
                 }
@@ -833,5 +900,31 @@ mod tests {
         assert!(!rect_covers((0, 0, 1200, 1080), (320, 150, 1600, 930)));
         // Degenerate zero-area inner rect is never treated as covered.
         assert!(!rect_covers((0, 0, 1920, 1080), (100, 100, 100, 100)));
+    }
+
+    #[test]
+    fn mini_mode_window_style_strips_and_restores_maximize_box_cleanly() {
+        const MAX_BOX: isize = 0x0001_0000;
+        const OTHER_BITS: isize = 0x10C6_0000;
+        let full_style = OTHER_BITS | MAX_BOX;
+
+        let mini = mini_mode_window_style(full_style, true, MAX_BOX);
+        assert_eq!(mini & MAX_BOX, 0, "Mini Mode must clear WS_MAXIMIZEBOX");
+        assert_eq!(
+            mini & OTHER_BITS,
+            OTHER_BITS,
+            "Mini Mode must preserve non-maximize window style bits"
+        );
+        assert_eq!(
+            mini_mode_window_style(mini, true, MAX_BOX),
+            mini,
+            "Entering Mini Mode is idempotent"
+        );
+
+        let restored = mini_mode_window_style(mini, false, MAX_BOX);
+        assert_eq!(
+            restored, full_style,
+            "Leaving Mini Mode must restore WS_MAXIMIZEBOX"
+        );
     }
 }
