@@ -28,6 +28,7 @@ Want portable? Get the [zip](https://github.com/Ry0x7/AudTato/releases/download/
 - A Wave Link style matrix or a Voicemeeter Potato style console, plus up to 8 custom mixes.
 - Noise removal, EQ, gate, compressor, limiter, auto-gain, ducking, spatial audio, and VST3, VST2 and CLAP plugins.
 - Soundboard, WAV recorder, global hotkeys, mini mode and themes.
+- Portable backup export/import and automatic migration from AudLink.
 - A local [control API](./docs/ARCHITECTURE.md#control-api) for Stream Deck and scripts.
 
 ### Sending a mix to Discord or OBS
