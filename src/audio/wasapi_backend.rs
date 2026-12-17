@@ -164,6 +164,35 @@ fn next_reconnect_backoff_ms(current_ms: u64) -> u64 {
         .min(MAX_RECONNECT_BACKOFF_MS)
 }
 
+/// What the render loop does after reopening the primary for a device or Discord Safe change.
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PrimaryReopen {
+    /// Keep the current primary (nothing changed, or a transient failure we can ride out).
+    Keep,
+    /// Swap in the freshly opened stream.
+    Install,
+    /// Tear down and rebuild the whole stream stack: an in-place reopen can never succeed.
+    RestartEngine,
+}
+
+/// `opened` is `(device_id, exclusive)` of the new stream, or `None` when `open_primary` failed.
+/// Our own Exclusive stream keeps owning the endpoint until it is dropped, so a failed reopen
+/// while `current_exclusive` would otherwise leave the engine stuck in Exclusive mode.
+#[cfg(any(windows, test))]
+fn plan_primary_reopen(
+    current_id: &str,
+    current_exclusive: bool,
+    opened: Option<(&str, bool)>,
+) -> PrimaryReopen {
+    match opened {
+        None if current_exclusive => PrimaryReopen::RestartEngine,
+        None => PrimaryReopen::Keep,
+        Some((id, excl)) if id != current_id || excl != current_exclusive => PrimaryReopen::Install,
+        Some(_) => PrimaryReopen::Keep,
+    }
+}
+
 #[cfg(any(windows, test))]
 fn wait_backoff_or_stop(
     stop: &AtomicBool,
@@ -2170,18 +2199,31 @@ fn run_stream(
                 primary_req = state.master.monitor.output_device_id.clone();
                 prev_discord_safe = state.master.discord_stream_safe;
                 monitor_spec_dirty = true;
-                // On failure keep playing on the current endpoint; BackgroundMonitor reattaches when ready.
-                if let Ok((p, e, combo)) = open_primary(
+                let opened = open_primary(
                     &ctx.enumerator,
                     primary_req.as_deref(),
                     config,
                     &ctx.format,
                     buffer_hns,
                     prefer_excl(config, state),
-                ) {
+                );
+                let plan = plan_primary_reopen(
+                    &ctx.primary_id,
+                    primary.exclusive,
+                    opened
+                        .as_ref()
+                        .ok()
+                        .map(|(p, _, _)| (p.device_id.as_str(), p.exclusive)),
+                );
+                if plan == PrimaryReopen::RestartEngine {
+                    // The outer loop drops every stream and reopens with the latest state.
+                    return Err("primary output mode change needs a stream restart".to_owned());
+                }
+                // On failure keep playing on the current endpoint; BackgroundMonitor reattaches when ready.
+                if let Ok((p, e, combo)) = opened {
                     is_combo_laptop = combo;
                     safe_laptop_mode = config.safe_buffer_mode || is_combo_laptop;
-                    if p.device_id != ctx.primary_id || p.exclusive != primary.exclusive {
+                    if plan == PrimaryReopen::Install {
                         outputs_changed = true;
                         install_primary(
                             p,
@@ -2549,6 +2591,36 @@ pub fn create_audio_backend(mode: &str) -> Arc<dyn AudioBackend> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn primary_reopen_restarts_when_own_exclusive_stream_blocks_the_reopen() {
+        // Discord Safe off after it grabbed Exclusive: the shared reopen fails with DEVICE_IN_USE.
+        assert_eq!(
+            plan_primary_reopen("phones", true, None),
+            PrimaryReopen::RestartEngine
+        );
+        // A shared primary that fails to reopen just keeps playing.
+        assert_eq!(
+            plan_primary_reopen("phones", false, None),
+            PrimaryReopen::Keep
+        );
+        assert_eq!(
+            plan_primary_reopen("phones", false, Some(("phones", true))),
+            PrimaryReopen::Install
+        );
+        assert_eq!(
+            plan_primary_reopen("phones", true, Some(("phones", false))),
+            PrimaryReopen::Install
+        );
+        assert_eq!(
+            plan_primary_reopen("phones", false, Some(("speakers", false))),
+            PrimaryReopen::Install
+        );
+        assert_eq!(
+            plan_primary_reopen("phones", false, Some(("phones", false))),
+            PrimaryReopen::Keep
+        );
+    }
 
     #[test]
     fn list_devices_is_graceful() {
