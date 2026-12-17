@@ -12,8 +12,11 @@ use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
+use axum::extract::{DefaultBodyLimit, FromRef};
 use axum::routing::{delete, get, patch, post, put};
 use axum::Router;
+use parking_lot::RwLock;
+use tokio::sync::mpsc::UnboundedSender;
 use tower_http::cors::CorsLayer;
 use tower_http::trace::TraceLayer;
 use tracing::info;
@@ -24,15 +27,164 @@ pub use dto::{
     PresetRequest, RecorderStartRequest, ReorderRequest, SaveProfileRequest, WsCommand, WsEnvelope,
 };
 
+use crate::domain::models::MixerSnapshot;
 use crate::domain::MixerService;
 use crate::error::{AudTatoError, Result};
+use crate::system::backup::{
+    apply_backup_to_service, build_app_backup, build_app_backup_from_parts,
+    detect_legacy_installations, AppBackup, BackupImportSummary, BackupPaths, ImportSourceKind,
+    LegacyAppInstallation, MAX_BACKUP_BYTES,
+};
+use crate::system::settings::{load_settings, save_settings, UserSettings};
+use crate::system::state_store::{flush_mixer_state, save_workspace_snapshot, MixerWorkspace};
 
-/// Builds the complete control-API router around a shared `MixerService`.
+/// Adapter backing `/api/v1/backup/*`: pure in-memory for tests or `%LOCALAPPDATA%\AudTato` on disk.
+#[derive(Debug)]
+pub struct ApiBackupStore {
+    mode: BackupStoreMode,
+}
+
+#[derive(Debug)]
+enum BackupStoreMode {
+    InMemory(Box<RwLock<InMemoryBackupState>>),
+    Disk {
+        paths: BackupPaths,
+        settings_tx: Option<UnboundedSender<UserSettings>>,
+    },
+}
+
+#[derive(Debug, Default)]
+struct InMemoryBackupState {
+    settings: UserSettings,
+    workspace_wavelink: Option<MixerSnapshot>,
+    workspace_voicemeeter: Option<MixerSnapshot>,
+}
+
+impl ApiBackupStore {
+    /// Deterministic zero-I/O store used by [`build_router`] and integration tests.
+    pub fn in_memory() -> Self {
+        Self {
+            mode: BackupStoreMode::InMemory(Box::new(RwLock::new(InMemoryBackupState::default()))),
+        }
+    }
+
+    /// Disk-backed store targeting `paths` (`settings.json`, `state.json`, workspaces) with an
+    /// optional channel to push newly imported [`UserSettings`] live into the desktop UI.
+    pub fn disk(paths: BackupPaths, settings_tx: Option<UnboundedSender<UserSettings>>) -> Self {
+        Self {
+            mode: BackupStoreMode::Disk { paths, settings_tx },
+        }
+    }
+
+    /// Builds a portable [`AppBackup`] from the store's settings/workspaces and live `service`.
+    pub fn export_backup(&self, service: &MixerService) -> Result<AppBackup> {
+        match &self.mode {
+            BackupStoreMode::InMemory(lock) => {
+                let guard = lock.read();
+                build_app_backup_from_parts(
+                    guard.settings.clone(),
+                    service,
+                    guard.workspace_wavelink.clone(),
+                    guard.workspace_voicemeeter.clone(),
+                )
+            }
+            BackupStoreMode::Disk { paths, .. } => {
+                let settings = load_settings(&paths.settings_path)?;
+                build_app_backup(&settings, service, &paths.state_path)
+            }
+        }
+    }
+
+    /// Applies `backup` to `service` and persists settings, workspaces, and mixer state.
+    pub fn import_backup(
+        &self,
+        service: &MixerService,
+        backup: &AppBackup,
+        kind: ImportSourceKind,
+    ) -> Result<BackupImportSummary> {
+        match &self.mode {
+            BackupStoreMode::InMemory(lock) => {
+                let mut wl_ws = None;
+                let mut vm_ws = None;
+                let summary = apply_backup_to_service(backup, kind, service, &mut |ws, snap| {
+                    match ws {
+                        MixerWorkspace::WaveLink => wl_ws = Some(snap.clone()),
+                        MixerWorkspace::Voicemeeter => vm_ws = Some(snap.clone()),
+                    }
+                    Ok(())
+                })?;
+                let mut guard = lock.write();
+                if let Some(settings) = &backup.settings {
+                    guard.settings = settings.clone();
+                }
+                if let Some(wl) = wl_ws {
+                    guard.workspace_wavelink = Some(wl);
+                }
+                if let Some(vm) = vm_ws {
+                    guard.workspace_voicemeeter = Some(vm);
+                }
+                Ok(summary)
+            }
+            BackupStoreMode::Disk { paths, settings_tx } => {
+                let summary = apply_backup_to_service(backup, kind, service, &mut |ws, snap| {
+                    save_workspace_snapshot(&paths.state_path, ws, snap)
+                })?;
+                if let Some(settings) = &backup.settings {
+                    save_settings(&paths.settings_path, settings)?;
+                    if let Some(tx) = settings_tx {
+                        let _ = tx.send(settings.clone());
+                    }
+                }
+                if backup.state.is_some() || backup.settings.is_some() {
+                    flush_mixer_state(service, &paths.state_path);
+                }
+                Ok(summary)
+            }
+        }
+    }
+
+    /// Lists detected legacy `AudLink` / `Audiorist` data folders (empty in deterministic memory mode).
+    pub fn detect_legacy(&self) -> Vec<LegacyAppInstallation> {
+        match &self.mode {
+            BackupStoreMode::InMemory(_) => Vec::new(),
+            BackupStoreMode::Disk { .. } => detect_legacy_installations(),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct ApiState {
+    service: Arc<MixerService>,
+    backup_store: Arc<ApiBackupStore>,
+}
+
+impl FromRef<ApiState> for Arc<MixerService> {
+    fn from_ref(state: &ApiState) -> Self {
+        state.service.clone()
+    }
+}
+
+impl FromRef<ApiState> for Arc<ApiBackupStore> {
+    fn from_ref(state: &ApiState) -> Self {
+        state.backup_store.clone()
+    }
+}
+
+/// Builds the complete control-API router around a shared `MixerService` using an in-memory
+/// backup store (so tests never touch host `%LOCALAPPDATA%`).
 ///
 /// Layers: `TraceLayer` for request logging and a permissive `CorsLayer`
 /// (any origin/method/header) so localhost dashboards and Stream Deck
 /// tools can call the API from browsers without extra configuration.
 pub fn build_router(service: Arc<MixerService>) -> Router {
+    build_router_with_backup_store(service, Arc::new(ApiBackupStore::in_memory()))
+}
+
+/// Builds the complete control-API router backed by an explicit [`ApiBackupStore`].
+pub fn build_router_with_backup_store(
+    service: Arc<MixerService>,
+    backup_store: Arc<ApiBackupStore>,
+) -> Router {
     Router::new()
         .route("/health", get(routes::health))
         .route("/api/v1/state", get(routes::get_state))
@@ -145,6 +297,15 @@ pub fn build_router(service: Arc<MixerService>) -> Router {
             "/api/v1/profiles/{name}/activate",
             post(routes::activate_profile),
         )
+        .route("/api/v1/backup/export", get(routes::export_backup))
+        .route(
+            "/api/v1/backup/import",
+            post(routes::import_backup).layer(DefaultBodyLimit::max(MAX_BACKUP_BYTES)),
+        )
+        .route(
+            "/api/v1/backup/legacy",
+            get(routes::list_legacy_installations),
+        )
         .route("/api/v1/ws", get(ws::ws_upgrade))
         .layer(TraceLayer::new_for_http())
         .layer(
@@ -153,7 +314,10 @@ pub fn build_router(service: Arc<MixerService>) -> Router {
                 .allow_methods(tower_http::cors::AllowMethods::any())
                 .allow_headers(tower_http::cors::AllowHeaders::any()),
         )
-        .with_state(service)
+        .with_state(ApiState {
+            service,
+            backup_store,
+        })
 }
 
 /// Serves the control API on an already-bound `listener` until `shutdown`
@@ -164,11 +328,27 @@ pub async fn serve_listener(
     service: Arc<MixerService>,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<()> {
+    serve_listener_with_backup_store(
+        listener,
+        service,
+        Arc::new(ApiBackupStore::in_memory()),
+        shutdown,
+    )
+    .await
+}
+
+/// Serves the control API on an already-bound `listener` with a custom [`ApiBackupStore`].
+pub async fn serve_listener_with_backup_store(
+    listener: tokio::net::TcpListener,
+    service: Arc<MixerService>,
+    backup_store: Arc<ApiBackupStore>,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> Result<()> {
     let bound = listener.local_addr().map_err(|err| {
         AudTatoError::Internal(format!("failed to read HTTP listener address: {err}"))
     })?;
     info!("audtato control API listening on http://{bound}");
-    let router = build_router(service);
+    let router = build_router_with_backup_store(service, backup_store);
     axum::serve(listener, router)
         .with_graceful_shutdown(shutdown)
         .await
@@ -183,8 +363,24 @@ pub async fn serve_http(
     service: Arc<MixerService>,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<()> {
+    serve_http_with_backup_store(
+        addr,
+        service,
+        Arc::new(ApiBackupStore::in_memory()),
+        shutdown,
+    )
+    .await
+}
+
+/// Binds `addr` and serves the control API with a custom [`ApiBackupStore`].
+pub async fn serve_http_with_backup_store(
+    addr: SocketAddr,
+    service: Arc<MixerService>,
+    backup_store: Arc<ApiBackupStore>,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> Result<()> {
     let listener = tokio::net::TcpListener::bind(addr).await.map_err(|err| {
         AudTatoError::Internal(format!("failed to bind HTTP listener on {addr}: {err}"))
     })?;
-    serve_listener(listener, service, shutdown).await
+    serve_listener_with_backup_store(listener, service, backup_store, shutdown).await
 }

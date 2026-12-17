@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::Json;
 
 use crate::api::dto::{
@@ -17,6 +17,7 @@ use crate::api::dto::{
     PlayRecordingRequest, PluginPatchRequest, PresetRequest, RecorderStartRequest, ReorderRequest,
     SaveProfileRequest,
 };
+use crate::api::ApiBackupStore;
 use crate::audio::soundboard::{delete_recording as remove_recording_file, recording_path};
 use crate::audio::{list_recordings as list_recording_files, DEFAULT_RECORDINGS_DIR};
 use crate::domain::models::{
@@ -30,6 +31,9 @@ use crate::domain::models::{
 use crate::domain::MixerService;
 use crate::error::AudTatoError;
 use crate::plugins::scan_plugins as scan_plugin_dirs;
+use crate::system::backup::{
+    parse_backup_json, AppBackup, BackupImportSummary, LegacyAppInstallation,
+};
 
 type SharedService = State<Arc<MixerService>>;
 
@@ -548,4 +552,33 @@ pub async fn open_plugin_editor(
     let id = parse_channel_id(&id)?;
     service.open_plugin_editor(id, parse_slot_id(&slot_id)?)?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn export_backup(
+    State(service): SharedService,
+    State(store): State<Arc<ApiBackupStore>>,
+) -> ApiResult<(HeaderMap, Json<AppBackup>)> {
+    let backup = store.export_backup(&service)?;
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_DISPOSITION,
+        HeaderValue::from_static("attachment; filename=\"audtato-backup.json\""),
+    );
+    Ok((headers, Json(backup)))
+}
+
+pub async fn import_backup(
+    State(service): SharedService,
+    State(store): State<Arc<ApiBackupStore>>,
+    body: axum::body::Bytes,
+) -> ApiResult<Json<BackupImportSummary>> {
+    let (backup, kind) = parse_backup_json(&body)?;
+    let summary = store.import_backup(&service, &backup, kind)?;
+    Ok(Json(summary))
+}
+
+pub async fn list_legacy_installations(
+    State(store): State<Arc<ApiBackupStore>>,
+) -> Json<Vec<LegacyAppInstallation>> {
+    Json(store.detect_legacy())
 }
