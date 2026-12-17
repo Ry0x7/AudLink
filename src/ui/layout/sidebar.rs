@@ -100,7 +100,7 @@ impl MixerView {
                 .rounded(px(RADIUS_CONTROL))
                 .cursor_pointer()
                 .hover(|s| s.bg(p.bg_hover))
-                .child(icon(SLIDERS, 19.0, p.text_muted))
+                .child(icon(SLIDERS, 19.0, p.text_secondary))
         } else {
             div()
                 .id("sb-profile")
@@ -114,7 +114,7 @@ impl MixerView {
                 .text_color(p.text_secondary)
                 .cursor_pointer()
                 .hover(|s| s.bg(p.bg_hover).text_color(p.text_primary))
-                .child(icon(SLIDERS, 19.0, p.text_muted))
+                .child(icon(SLIDERS, 19.0, p.text_secondary))
                 .child(
                     div()
                         .flex_1()
@@ -142,7 +142,7 @@ impl MixerView {
 
         let support_tile = rail_tile(
             "sb-support",
-            icon(HEART, 20.0, p.text_muted).into_any_element(),
+            icon(HEART, 20.0, p.text_secondary).into_any_element(),
             "Support",
             collapsed,
             &p,
@@ -165,7 +165,7 @@ impl MixerView {
             .child(
                 rail_tile(
                     "sb-wizard",
-                    icon(SPARKLES, 20.0, p.text_muted).into_any_element(),
+                    icon(SPARKLES, 20.0, p.text_secondary).into_any_element(),
                     "Setup Wizard",
                     collapsed,
                     &p,
@@ -177,7 +177,7 @@ impl MixerView {
             .child(
                 rail_tile(
                     "sb-help",
-                    icon(HELP_CIRCLE, 20.0, p.text_muted).into_any_element(),
+                    icon(HELP_CIRCLE, 20.0, p.text_secondary).into_any_element(),
                     "Help & Guide",
                     collapsed,
                     &p,
@@ -217,7 +217,7 @@ impl MixerView {
         } else if rec_live {
             p.danger
         } else {
-            p.text_muted
+            p.text_secondary
         };
 
         let group: SharedString = format!("nav-{page:?}").into();

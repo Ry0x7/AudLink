@@ -182,14 +182,14 @@ impl AccentColor {
     pub const fn resolve_hex(self, is_dark: bool) -> Option<u32> {
         let (dark, light) = match self {
             Self::ThemeDefault => return None,
-            Self::ElectricBlue => (0x006EE6, 0x0058C7),
-            Self::Mauve => (0xCBA6F7, 0x7C3AED),
-            Self::SakuraPink => (0xF5A3C7, 0xC2185B),
-            Self::Mint => (0x5EE6A8, 0x047857),
-            Self::Cyan => (0x67E8F9, 0x0E7490),
-            Self::Peach => (0xFAB387, 0xC2410C),
-            Self::Amber => (0xFBBF24, 0xB45309),
-            Self::Crimson => (0xFF5A6E, 0xB91C1C),
+            Self::ElectricBlue => (0x006EE6, 0x004EB3),
+            Self::Mauve => (0xCBA6F7, 0x6D28D9),
+            Self::SakuraPink => (0xF5A3C7, 0xAD1457),
+            Self::Mint => (0x5EE6A8, 0x065F46),
+            Self::Cyan => (0x67E8F9, 0x0C627A),
+            Self::Peach => (0xFAB387, 0xA93608),
+            Self::Amber => (0xFBBF24, 0x964405),
+            Self::Crimson => (0xFF5A6E, 0xA81616),
         };
         Some(if is_dark { dark } else { light })
     }

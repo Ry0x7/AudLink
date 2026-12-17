@@ -11,7 +11,7 @@ use crate::ui::design::icons::{
     brand_mark, icon, ARROW_DOWN, EYE, HEART, HELP_CIRCLE, MENU, MINI_WINDOW, MOON, PLUS, SUN,
     WIN_CLOSE, WIN_MAX, WIN_MIN, WIN_RESTORE,
 };
-use crate::ui::design::theme::alpha;
+use crate::ui::design::theme::{alpha, ink_on};
 use crate::ui::design::tokens::{
     CONTROL_MD_PX, RADIUS_CONTROL, RADIUS_PILL, SIDEBAR_COLLAPSED_PX, SPACE_1, SPACE_2, SPACE_3,
     TITLEBAR_HEIGHT_PX,
@@ -220,9 +220,10 @@ impl MixerView {
                     .on_click(cx.listener(|view, _, _, cx| view.toggle_appearance(cx))),
             );
 
-        let win_btn = |id: &'static str, data: IconName, hover: Hsla| {
+        let win_btn = |id: &'static str, data: IconName, hover: Hsla, hover_fg: Hsla| {
             div()
                 .id(id)
+                .group(id)
                 .w(px(46.0))
                 .h_full()
                 .flex()
@@ -231,7 +232,10 @@ impl MixerView {
                 .cursor_pointer()
                 .hover(move |s| s.bg(hover))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(icon(data, 16.0, p.text_secondary))
+                .child(
+                    icon(data, 16.0, p.text_secondary)
+                        .group_hover(id, move |s| s.text_color(hover_fg)),
+                )
         };
         let max_icon = if crate::ui::is_window_maximized(window) {
             WIN_RESTORE
@@ -242,11 +246,11 @@ impl MixerView {
             .flex()
             .h_full()
             .child(
-                win_btn("win-min", WIN_MIN, p.bg_hover)
+                win_btn("win-min", WIN_MIN, p.bg_hover, p.text_primary)
                     .on_click(cx.listener(|view, _, window, cx| view.handle_minimize(window, cx))),
             )
             .child(
-                win_btn("win-max", max_icon, p.bg_hover).on_click(cx.listener(
+                win_btn("win-max", max_icon, p.bg_hover, p.text_primary).on_click(cx.listener(
                     |_, _, window, cx| {
                         crate::ui::toggle_maximize_window(window);
                         cx.notify();
@@ -254,7 +258,7 @@ impl MixerView {
                 )),
             )
             .child(
-                win_btn("win-close", WIN_CLOSE, p.danger)
+                win_btn("win-close", WIN_CLOSE, p.danger, ink_on(p.danger))
                     .on_click(cx.listener(|view, _, window, cx| view.handle_close(window, cx))),
             );
 

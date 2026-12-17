@@ -17,7 +17,7 @@ use crate::ui::components::controls::{
 use crate::ui::design::icons::{
     icon, BROADCAST, HEADPHONES, PAD_GRID, PLAY, PLUS, REFRESH, STOP_SQUARE, TRASH,
 };
-use crate::ui::design::theme::{alpha, parse_hex_color, Palette};
+use crate::ui::design::theme::{alpha, ink_on, parse_hex_color, Palette};
 use crate::ui::design::tokens::{RADIUS_CARD, RADIUS_CONTROL, RADIUS_PILL};
 use crate::ui::design::typography::{
     tabular_nums, MONO_FONT_FAMILY, TEXT_BODY, TEXT_CAPTION, TEXT_CONTROL, TEXT_PAGE_TITLE,
@@ -133,14 +133,14 @@ impl MixerView {
                             .gap(px(6.0))
                             .rounded(px(RADIUS_CONTROL))
                             .bg(p.danger)
-                            .text_color(p.white)
+                            .text_color(ink_on(p.danger))
                             .text_size(px(TEXT_CONTROL))
                             .font_weight(FontWeight::SEMIBOLD)
                             .cursor_pointer()
                             .hover(|s| s.opacity(0.9))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(|view, _, _, cx| view.stop_soundboard(cx)))
-                            .child(icon(STOP_SQUARE, 13.0, p.white))
+                            .child(icon(STOP_SQUARE, 13.0, ink_on(p.danger)))
                             .child("Stop All"),
                     ),
             );
@@ -215,7 +215,15 @@ impl MixerView {
                     .rounded(px(RADIUS_PILL))
                     .bg(color)
                     .border_2()
-                    .border_color(if active { p.white } else { alpha(color, 0.3) })
+                    .border_color(if active {
+                        if p.is_dark {
+                            p.white
+                        } else {
+                            p.text_primary
+                        }
+                    } else {
+                        alpha(color, 0.35)
+                    })
                     .cursor_pointer()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |view, _, _, cx| {
@@ -492,7 +500,7 @@ impl MixerView {
                                     HEADPHONES,
                                     11.0,
                                     if pad.route_to_monitor {
-                                        p.white
+                                        ink_on(p.accent)
                                     } else {
                                         p.text_muted
                                     },
@@ -516,7 +524,7 @@ impl MixerView {
                                     BROADCAST,
                                     11.0,
                                     if pad.route_to_stream {
-                                        p.white
+                                        ink_on(p.success)
                                     } else {
                                         p.text_muted
                                     },

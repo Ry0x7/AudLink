@@ -63,6 +63,11 @@ pub(crate) fn kind_badge(kind: ChannelKind, size: f32, p: &Palette) -> Div {
     let (data, tint) = kind_visual(kind, p);
     let radius = (size * 0.24).clamp(5.0, 11.0);
     let icon_size = (size * 0.5).round().max(12.0);
+    let (bg_a, border_a) = if p.is_dark {
+        (0.14, 0.30)
+    } else {
+        (0.16, 0.38)
+    };
     div()
         .flex_none()
         .size(px(size))
@@ -70,9 +75,9 @@ pub(crate) fn kind_badge(kind: ChannelKind, size: f32, p: &Palette) -> Div {
         .items_center()
         .justify_center()
         .rounded(px(radius))
-        .bg(alpha(tint, 0.14))
+        .bg(alpha(tint, bg_a))
         .border_1()
-        .border_color(alpha(tint, 0.30))
+        .border_color(alpha(tint, border_a))
         .child(icon(data, icon_size, tint))
 }
 
@@ -395,7 +400,7 @@ fn hairline_app_slider(
         .mt(px(-1.5))
         .h(px(3.0))
         .rounded(px(RADIUS_PILL))
-        .bg(alpha(p.border_strong, 0.55))
+        .bg(alpha(p.border_strong, if p.is_dark { 0.55 } else { 0.78 }))
         .child(
             div()
                 .absolute()
@@ -412,7 +417,11 @@ fn hairline_app_slider(
         .rounded(px(RADIUS_PILL))
         .bg(p.white)
         .border_1()
-        .border_color(alpha(p.text_muted, 0.35))
+        .border_color(if p.is_dark {
+            alpha(p.text_muted, 0.35)
+        } else {
+            p.border_strong
+        })
         .shadow_sm();
     let anchor = div()
         .absolute()

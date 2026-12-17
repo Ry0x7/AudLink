@@ -80,14 +80,35 @@ pub(crate) fn paint_capsule(
     let (start, len) = travel_with(b, thumb_sz);
     let thumb_x = start + ratio * len;
 
-    fill(
-        window,
+    let track_bg = if p.is_dark { p.bg_elevated } else { p.bg_inset };
+    let track_border = if p.is_dark {
+        Hsla::transparent_black()
+    } else {
+        p.border_default
+    };
+    window.paint_quad(quad(
         rect(ox, cy - track_h / 2.0, w, track_h),
-        track_h / 2.0,
-        p.bg_elevated,
-    );
+        Corners::all(px(track_h / 2.0)),
+        track_bg,
+        if p.is_dark {
+            Edges::default()
+        } else {
+            Edges::all(px(1.0))
+        },
+        track_border,
+        BorderStyle::Solid,
+    ));
     // Quiet volume wash up to the thumb keeps the setting readable when the source is silent.
-    let wash = alpha(p.text_primary, if dimmed { 0.04 } else { 0.08 });
+    let wash = alpha(
+        p.text_primary,
+        if dimmed {
+            0.05
+        } else if p.is_dark {
+            0.08
+        } else {
+            0.13
+        },
+    );
     fill(
         window,
         rect(ox, cy - track_h / 2.0, thumb_x - ox, track_h),
@@ -131,14 +152,22 @@ pub(crate) fn paint_capsule(
         window,
         rect(unity_x - 1.0, cy - tick_h / 2.0, 2.0, tick_h),
         1.0,
-        alpha(p.text_primary, 0.45),
+        alpha(p.text_primary, if p.is_dark { 0.45 } else { 0.55 }),
     );
 
-    let thumb = mix(
-        p.bg_elevated,
-        p.text_primary,
-        if dimmed { 0.35 } else { 0.62 },
-    );
+    let thumb = if p.is_dark {
+        mix(
+            p.bg_elevated,
+            p.text_primary,
+            if dimmed { 0.35 } else { 0.62 },
+        )
+    } else {
+        mix(
+            p.bg_surface,
+            p.text_primary,
+            if dimmed { 0.45 } else { 0.80 },
+        )
+    };
     fill(
         window,
         rect(
