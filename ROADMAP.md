@@ -7,6 +7,7 @@
 
 ## Done
 
+- **v0.2.8:** smooth window-wide slider and pad dragging, Mini Mode stays compact when dragged, softer light themes with stronger text and icon contrast.
 - **v0.2.7:** Discord Stream Safe no longer leaves audio delayed and looping after you turn it off.
 - **v0.2.6:** full app backup export and import, automatic and 1-click AudLink migration, setup wizard footer fix.
 - **v0.2.5:** steadier audio on laptops and earphones, Discord Stream Safe, auto-gain, voice and audio enhancers, mic ducking, better app volume sliders.
