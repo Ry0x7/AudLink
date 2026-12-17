@@ -17,13 +17,22 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tower::ServiceExt;
 
-use audtato::api::{build_router, serve_listener, WsCommand};
+use audtato::api::{
+    build_router, build_router_with_backup_store, serve_listener, ApiBackupStore, WsCommand,
+};
 use audtato::audio::MockAudioBackend;
 use audtato::domain::ports::{AudioBackend, ProfileRepository};
 use audtato::domain::{
-    ChannelConfig, ChannelId, ChannelKind, MixerService, MixerState, OutputBus, Profile,
+    ChannelConfig, ChannelId, ChannelKind, MixerService, MixerState, OutputBus, Profile, SoundPad,
 };
 use audtato::storage::{InMemoryProfileRepository, JsonFileProfileRepository};
+use audtato::system::backup::{
+    AppBackup, BackupPaths, BACKUP_SAFETY_PROFILE, BACKUP_SCHEMA_VERSION,
+};
+use audtato::system::settings::{load_settings, ThemeId, UserSettings};
+use audtato::system::state_store::{
+    load_mixer_state, load_workspace_snapshot, MixerWorkspace, PersistedState,
+};
 
 fn make_service(state: MixerState, profiles: Arc<dyn ProfileRepository>) -> Arc<MixerService> {
     let backend = Arc::new(MockAudioBackend::new());
@@ -1437,4 +1446,220 @@ async fn discord_stream_safe_preset_route_protects_voice_and_toggles() {
     .await;
     assert_eq!(safe_off.status, StatusCode::OK, "{}", safe_off.text);
     assert_eq!(safe_off.json["enabled"], false);
+}
+
+#[tokio::test]
+async fn backup_export_and_import_roundtrips_channels_profiles_and_settings() {
+    let source_service = default_service();
+    let ch0 = source_service.list_channels()[0].id;
+    source_service
+        .rename_channel(ch0, "Exported Mic")
+        .expect("rename");
+    source_service.save_profile("StreamRig").expect("profile");
+    let mut pads = SoundPad::builtin_pads();
+    pads[0].volume_db = -9.5;
+    source_service.set_sound_pads(pads.clone()).expect("pads");
+
+    let source_router = build_router(source_service);
+    let export_req = Request::builder()
+        .method(Method::GET)
+        .uri("/api/v1/backup/export")
+        .body(Body::empty())
+        .unwrap();
+    let export_resp = source_router.oneshot(export_req).await.unwrap();
+    assert_eq!(export_resp.status(), StatusCode::OK);
+    let disposition = export_resp
+        .headers()
+        .get("content-disposition")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_owned();
+    assert!(
+        disposition.contains("audtato-backup.json"),
+        "unexpected disposition: {disposition}"
+    );
+    let export_bytes = export_resp.into_body().collect().await.unwrap().to_bytes();
+    let mut exported: AppBackup = serde_json::from_slice(&export_bytes).expect("parse AppBackup");
+    let mut s = exported.settings.unwrap_or_default();
+    s.sample_rate = 96_000;
+    s.buffer_frames = 512;
+    s.set_theme(ThemeId::Nord);
+    exported.settings = Some(s);
+
+    let dest_service = default_service();
+    let dest_router = build_router(dest_service.clone());
+    let imported = call(
+        dest_router.clone(),
+        Method::POST,
+        "/api/v1/backup/import",
+        Some(&serde_json::to_string(&exported).unwrap()),
+    )
+    .await;
+    assert_eq!(imported.status, StatusCode::OK, "{}", imported.text);
+    assert_eq!(imported.json["source_kind"], "full_backup");
+    assert_eq!(imported.json["imported_settings"], true);
+    assert_eq!(imported.json["imported_mixer_state"], true);
+    assert_eq!(imported.json["profiles_imported"], 1);
+
+    let live = dest_service.state_snapshot();
+    assert_eq!(live.channels[0].name, "Exported Mic");
+    assert_eq!(live.engine.sample_rate, 96_000);
+    assert_eq!(live.engine.buffer_frames, 512);
+    assert_eq!(dest_service.sound_pads(), pads);
+    assert!(dest_service
+        .find_profile_snapshot(BACKUP_SAFETY_PROFILE)
+        .unwrap()
+        .is_some());
+    assert!(dest_service
+        .find_profile_snapshot("StreamRig")
+        .unwrap()
+        .is_some());
+
+    let legacy = call(dest_router, Method::GET, "/api/v1/backup/legacy", None).await;
+    assert_eq!(legacy.status, StatusCode::OK);
+    assert_eq!(legacy.json, json!([]));
+}
+
+#[tokio::test]
+async fn backup_import_accepts_standalone_settings_without_clobbering_channels() {
+    let service = default_service();
+    let ch0 = service.list_channels()[0].id;
+    service.rename_channel(ch0, "Live Studio Mic").unwrap();
+
+    let router = build_router(service.clone());
+    let resp = call(
+        router,
+        Method::POST,
+        "/api/v1/backup/import",
+        Some(r#"{"theme_id":"tokyo_night","low_resource_mode":true,"sample_rate":48000,"buffer_frames":256}"#),
+    )
+    .await;
+    assert_eq!(resp.status, StatusCode::OK, "{}", resp.text);
+    assert_eq!(resp.json["source_kind"], "standalone_settings");
+    assert_eq!(resp.json["imported_settings"], true);
+    assert_eq!(resp.json["imported_mixer_state"], false);
+    assert_eq!(service.state_snapshot().channels[0].name, "Live Studio Mic");
+}
+
+#[tokio::test]
+async fn backup_import_rejects_invalid_or_unrelated_payloads_with_400() {
+    let service = default_service();
+    let ch0 = service.list_channels()[0].id;
+    service.rename_channel(ch0, "Untouched Mic").unwrap();
+    let router = build_router(service.clone());
+
+    let mut bad_gain_mixer = MixerState::default_studio();
+    bad_gain_mixer.channels[0].monitor_gain_db = 999.0;
+    let bad_state_json = serde_json::to_string(&PersistedState {
+        mixer: bad_gain_mixer,
+        sound_pads: SoundPad::builtin_pads(),
+    })
+    .unwrap();
+
+    for payload in [
+        "{}",
+        r#"{"name":"unrelated-package","version":"1.0.0"}"#,
+        r#"{"schema_version":99,"settings":{}}"#,
+        r#"{"sample_rate":12345}"#,
+        &bad_state_json,
+    ] {
+        let resp = call(
+            router.clone(),
+            Method::POST,
+            "/api/v1/backup/import",
+            Some(payload),
+        )
+        .await;
+        assert_eq!(
+            resp.status,
+            StatusCode::BAD_REQUEST,
+            "{payload}: {}",
+            resp.text
+        );
+        assert_eq!(resp.json["error"]["code"], "validation_error");
+    }
+
+    assert_eq!(service.state_snapshot().channels[0].name, "Untouched Mic");
+}
+
+#[tokio::test]
+async fn disk_backed_api_backup_store_persists_settings_state_and_workspaces() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = BackupPaths::in_dir(dir.path());
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let store = Arc::new(ApiBackupStore::disk(paths.clone(), Some(tx)));
+
+    let service = default_service();
+    let router = build_router_with_backup_store(service, store);
+
+    let mut mixer = MixerState::default_studio();
+    mixer.channels[0].name = "Disk Persisted Mic".into();
+    let mut vm_mixer = MixerState::voicemeeter_potato_preset(&[]);
+    vm_mixer.channels[0].name = "Potato Hardware 1".into();
+    let mut settings = UserSettings {
+        sample_rate: 44_100,
+        buffer_frames: 128,
+        ..UserSettings::default()
+    };
+    settings.set_theme(ThemeId::Dracula);
+
+    let bundle = AppBackup {
+        schema_version: BACKUP_SCHEMA_VERSION,
+        app: "AudLink".into(),
+        app_version: "0.2.0".into(),
+        exported_at_ms: 42,
+        settings: Some(settings.clone()),
+        state: Some(PersistedState {
+            mixer: mixer.clone(),
+            sound_pads: SoundPad::builtin_pads(),
+        }),
+        workspace_wavelink: Some(mixer.to_snapshot()),
+        workspace_voicemeeter: Some(vm_mixer.to_snapshot()),
+        profiles: Vec::new(),
+    };
+
+    let import_resp = call(
+        router.clone(),
+        Method::POST,
+        "/api/v1/backup/import",
+        Some(&serde_json::to_string(&bundle).unwrap()),
+    )
+    .await;
+    assert_eq!(import_resp.status, StatusCode::OK, "{}", import_resp.text);
+    assert_eq!(import_resp.json["workspaces_imported"], 2);
+
+    let pushed_settings = rx.try_recv().expect("settings forwarded to UI channel");
+    assert_eq!(pushed_settings, settings);
+    assert_eq!(load_settings(&paths.settings_path).unwrap(), settings);
+    assert_eq!(
+        load_mixer_state(&paths.state_path)
+            .unwrap()
+            .unwrap()
+            .mixer
+            .channels[0]
+            .name,
+        "Disk Persisted Mic"
+    );
+    assert_eq!(
+        load_workspace_snapshot(&paths.state_path, MixerWorkspace::WaveLink)
+            .unwrap()
+            .unwrap()
+            .channels[0]
+            .name,
+        "Disk Persisted Mic"
+    );
+    assert_eq!(
+        load_workspace_snapshot(&paths.state_path, MixerWorkspace::Voicemeeter)
+            .unwrap()
+            .unwrap()
+            .channels[0]
+            .name,
+        "Potato Hardware 1"
+    );
+
+    let export_resp = call(router, Method::GET, "/api/v1/backup/export", None).await;
+    assert_eq!(export_resp.status, StatusCode::OK);
+    assert_eq!(export_resp.json["settings"]["sample_rate"], 44_100);
+    assert!(export_resp.json["workspace_wavelink"].is_object());
+    assert!(export_resp.json["workspace_voicemeeter"].is_object());
 }

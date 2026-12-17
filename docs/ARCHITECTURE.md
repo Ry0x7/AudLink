@@ -10,7 +10,7 @@ src/
 ├── dsp/      per-channel processing
 ├── plugins/  VST3, VST2 and CLAP scanner, rack and editor windows
 ├── audio/    WASAPI engine, per-app loopback, soundboard, recorder, mock backend
-├── system/   tray, hotkeys, realtime priority, startup, updater, settings
+├── system/   tray, hotkeys, realtime priority, startup, updater, settings, backup
 ├── storage/  in-memory and JSON file profiles
 ├── api/      Axum REST and WebSocket server
 └── ui/       design system, components, layout, pages, overlays
@@ -75,6 +75,7 @@ Listens on `127.0.0.1:1824`. Errors look like `{ "error": { "code", "message", "
 | `GET`, `POST`, `DELETE` | `/api/v1/soundboard/*`, `/api/v1/recorder/*` | Soundboard and recordings |
 | `PUT` | `/api/v1/master/{audition,dual-output}`, `/engine/config` | Outputs and engine |
 | `GET`, `POST`, `PUT`, `DELETE` | `/api/v1/profiles*` | Profiles |
+| `GET`, `POST` | `/api/v1/backup/{export,import,legacy}` | App backups and AudLink migration |
 | `GET` | `/api/v1/ws` | Live state, meters and commands |
 
 ## Environment variables

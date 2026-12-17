@@ -1475,6 +1475,35 @@ impl MixerService {
             .map(|p| p.snapshot))
     }
 
+    /// Exports all persisted profiles with full mixer snapshots for backup portability.
+    pub fn export_profiles(&self) -> Result<Vec<Profile>> {
+        let summaries = self.profiles.list_profiles()?;
+        let mut profiles = Vec::with_capacity(summaries.len());
+        for summary in summaries {
+            if let Some(profile) = self.profiles.get_profile(&summary.name)? {
+                profiles.push(profile);
+            }
+        }
+        Ok(profiles)
+    }
+
+    /// Validates and persists a single imported profile (stripping stale application PIDs).
+    pub fn import_profile(&self, mut profile: Profile) -> Result<ProfileSummary> {
+        profile.name = validate_profile_name(&profile.name)?;
+        for ch in &mut profile.snapshot.channels {
+            if let AudioSource::Application { pid, .. } = &mut ch.source {
+                *pid = None;
+            }
+        }
+        validate_mixer_snapshot(&profile.snapshot)?;
+        if profile.updated_at_ms == 0 {
+            profile.updated_at_ms = unix_timestamp_ms();
+        }
+        let summary = ProfileSummary::from(&profile);
+        self.profiles.save_profile(profile)?;
+        Ok(summary)
+    }
+
     /// Atomically swaps workspace channels, master, custom mixes, and mix order from `snapshot`
     /// while keeping `state.engine` intact, resetting `selected_spectrum_channel`, and releasing
     /// only displaced isolated app endpoints not identically present in `snapshot`.
@@ -5306,5 +5335,44 @@ mod tests {
         assert!(!after_excl.discord_feedback_risk);
         assert!(!after_excl.discord_screenshare_voice_leak_risk);
         assert!(after_excl.primary_exclusive_active);
+    }
+
+    #[test]
+    fn export_and_import_profiles_validate_names_and_strip_stale_pids() {
+        let (svc, _) = make_service(MixerState::default_studio());
+
+        let mut snap = MixerState::default_studio().to_snapshot();
+        snap.channels[0].source = AudioSource::Application {
+            process_name: "Spotify.exe".into(),
+            pid: Some(9001),
+            isolated_device_id: None,
+            isolated_device_name: None,
+        };
+        let summary = svc
+            .import_profile(Profile {
+                name: "  Streaming  ".into(),
+                updated_at_ms: 0,
+                snapshot: snap,
+            })
+            .unwrap();
+        assert_eq!(summary.name, "Streaming");
+        assert!(summary.updated_at_ms > 0);
+
+        let exported = svc.export_profiles().unwrap();
+        assert_eq!(exported.len(), 1);
+        assert_eq!(exported[0].name, "Streaming");
+        assert!(matches!(
+            exported[0].snapshot.channels[0].source,
+            AudioSource::Application { pid: None, .. }
+        ));
+
+        // Rejects path traversal and invalid snapshot values.
+        assert!(svc
+            .import_profile(Profile {
+                name: "../evil".into(),
+                updated_at_ms: 1,
+                snapshot: MixerState::default_studio().to_snapshot(),
+            })
+            .is_err());
     }
 }

@@ -404,12 +404,16 @@ pub fn run_with_application(
     settings: UserSettings,
     start_minimized: bool,
     startup_error: Option<String>,
+    startup_notice: Option<String>,
     shutdown_tx: Option<oneshot::Sender<()>>,
     activate_rx: Option<tokio::sync::mpsc::UnboundedReceiver<()>>,
+    api_settings_rx: Option<tokio::sync::mpsc::UnboundedReceiver<UserSettings>>,
 ) {
     let shutdown_slot = Rc::new(RefCell::new(shutdown_tx));
     let shutdown_on_quit = shutdown_slot.clone();
     let audio_on_quit = audio.clone();
+    let startup_notice_slot = RefCell::new(startup_notice);
+    let api_settings_slot = RefCell::new(api_settings_rx);
 
     app.run(move |cx: &mut App| {
         let close_to_tray_flag = Rc::new(Cell::new(settings.close_to_tray));
@@ -542,6 +546,8 @@ pub fn run_with_application(
             });
 
             let hwnd_for_view = hwnd_slot_open.clone();
+            let startup_notice_for_view = startup_notice_slot.borrow_mut().take();
+            let api_settings_for_view = api_settings_slot.borrow_mut().take();
             let entity = cx.new(|cx| {
                 let view = MixerView::new(
                     service,
@@ -553,6 +559,8 @@ pub fn run_with_application(
                     hwnd_for_view,
                     hotkeys_for_view,
                     startup_error,
+                    startup_notice_for_view,
+                    api_settings_for_view,
                     cx,
                 );
                 if !effective_minimized {
@@ -710,8 +718,10 @@ pub fn run_app(
     settings: UserSettings,
     start_minimized: bool,
     startup_error: Option<String>,
+    startup_notice: Option<String>,
     shutdown_tx: Option<oneshot::Sender<()>>,
     activate_rx: Option<tokio::sync::mpsc::UnboundedReceiver<()>>,
+    api_settings_rx: Option<tokio::sync::mpsc::UnboundedReceiver<UserSettings>>,
 ) -> Result<()> {
     run_with_application(
         gpui::platform::application().with_assets(design::icons::AppIcons),
@@ -721,8 +731,10 @@ pub fn run_app(
         settings,
         start_minimized,
         startup_error,
+        startup_notice,
         shutdown_tx,
         activate_rx,
+        api_settings_rx,
     );
     Ok(())
 }
