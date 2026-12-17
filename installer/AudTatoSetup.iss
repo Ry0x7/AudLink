@@ -1,11 +1,11 @@
 ; AudTatoSetup.iss -- Inno Setup 6 script for AudTato
 ; Produces dist\AudTato-Setup-<ver>-x64.exe (build via build-installer.ps1, or
-; ISCC "/DMyAppVersion=0.2.5" installer\AudTatoSetup.iss).
+; ISCC "/DMyAppVersion=0.2.6" installer\AudTatoSetup.iss).
 ; Installs per-user (%LOCALAPPDATA%\Programs\AudTato, no UAC) by default; the dialog
 ; lets the user choose an all-users install instead.
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.2.5"
+  #define MyAppVersion "0.2.6"
 #endif
 #define MyAppName "AudTato"
 #define MyAppExeName "audtato.exe"
